@@ -25,6 +25,16 @@ class ReusableModel:
 
 
 class InteractiveTests(unittest.TestCase):
+    def test_help_lists_commands_on_separate_lines(self):
+        with (patch("builtins.input", side_effect=["/help", "/quit"]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            cli.run_interactive(ReusableModel(), backend="stub")
+        entries = [line.split(":", 1)[0] for line in output.getvalue().splitlines() if line.startswith("/")]
+        self.assertEqual(entries[-9:], [
+            "/chat", "/code", "/research [off|shadow|enforce [threshold]]",
+            "/new", "/sessions", "/session delete ID|all", "/resume ID", "/stats [ID]", "/quit",
+        ])
+
     def test_load_once_fresh_tasks_and_separate_timing(self):
         model = ReusableModel()
         output = io.StringIO()

@@ -213,7 +213,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
     if runner is None:
         print("Interactive mode: /models, /model, /effort, /chat, /code, /research, /search, /download, /new, /status, /help, /quit. Each task starts fresh (tracing disabled).")
     else:
-        print("Interactive mode: /models, /model, /effort, /chat, /code, /research, /search, /download, /new, /status, /sessions, /resume ID, /stats [ID], /help, /quit.")
+        print("Interactive mode: /models, /model, /effort, /chat, /code, /research, /search, /download, /new, /status, /sessions, /session delete ID|all, /resume ID, /stats [ID], /help, /quit.")
         if runner.sid:
             print(f"Resumed session {runner.sid}; enter a new request to continue. No tools were replayed.")
     pending = initial_request.strip()
@@ -258,9 +258,15 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         print('/search [--mlx|--gguf] TERM: find local models on Hugging Face')
                         print('/download OWNER/REPO [FILENAME]: cache a Hugging Face model or file')
                         print('/status: show the active engine, model, and mode')
-                        print('/chat: text chat; /code: general agent with tools')
-                        print('/sessions delete ID|all: delete a saved session or all saved sessions')
-                        print('/research [off|shadow|enforce [threshold]]: switch to research; /new: clean conversation in default mode; /sessions: list saved sessions; /resume ID: restore a completed checkpoint; /stats [ID]: run outcomes and timings; /quit: exit.')
+                        print('/chat: text chat')
+                        print('/code: general agent with tools')
+                        print('/research [off|shadow|enforce [threshold]]: switch to research')
+                        print('/new: clean conversation in default mode')
+                        print('/sessions: list saved sessions')
+                        print('/session delete ID|all: delete a saved session or all saved sessions')
+                        print('/resume ID: restore a completed checkpoint')
+                        print('/stats [ID]: run outcomes and timings')
+                        print('/quit: exit')
                         continue
                     if command == '/status':
                         if arguments:
@@ -324,27 +330,28 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                     if store is None:
                         raise ValueError('Session commands require tracing; restart without --no-trace.')
                     if command == '/sessions':
-                        if not arguments:
-                            sessions = store.list_sessions()
-                            print('Saved sessions:' if sessions else 'No saved sessions.')
-                            for session in sessions:
-                                title = ' '.join(session['title'].split())
-                                print(f"{session['id']}  {session['backend']} / {session['model']}  [{session['mode']}] {title}")
-                        elif len(arguments) == 2 and arguments[0] == 'delete':
-                            if arguments[1] == 'all':
-                                count = store.delete_all_sessions()
-                                for cached in runners.values():
-                                    cached.sid = None
-                                noun = 'session' if count == 1 else 'sessions'
-                                print(f'Deleted {count} saved {noun}.')
-                            else:
-                                sid = store.delete_session(arguments[1])
-                                for cached in runners.values():
-                                    if cached.sid == sid:
-                                        cached.sid = None
-                                print(f'Deleted session {sid}.')
+                        if arguments:
+                            raise ValueError('Use /sessions to list or /session delete ID|all to delete.')
+                        sessions = store.list_sessions()
+                        print('Saved sessions:' if sessions else 'No saved sessions.')
+                        for session in sessions:
+                            title = ' '.join(session['title'].split())
+                            print(f"{session['id']}  {session['backend']} / {session['model']}  [{session['mode']}] {title}")
+                    elif command == '/session':
+                        if len(arguments) != 2 or arguments[0] != 'delete':
+                            raise ValueError('Usage: /session delete ID|all')
+                        if arguments[1] == 'all':
+                            count = store.delete_all_sessions()
+                            for cached in runners.values():
+                                cached.sid = None
+                            noun = 'session' if count == 1 else 'sessions'
+                            print(f'Deleted {count} saved {noun}.')
                         else:
-                            raise ValueError('Usage: /sessions or /sessions delete ID|all')
+                            sid = store.delete_session(arguments[1])
+                            for cached in runners.values():
+                                if cached.sid == sid:
+                                    cached.sid = None
+                            print(f'Deleted session {sid}.')
                     elif command == '/resume' and len(arguments) == 1:
                         if models.model is None:
                             raise ValueError('No active model. Choose an engine with /model.')

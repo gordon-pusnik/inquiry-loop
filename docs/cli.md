@@ -78,11 +78,12 @@ Use the Left and Right arrow keys to move within a question before submitting it
 | `/research [off\|shadow\|enforce [threshold]]` | Switch to research in the current session. With no argument, use `shadow`. |
 | `/new` | Start a clean session in the general agent mode while keeping the model loaded. |
 | `/sessions` | List saved sessions and backend identities. |
-| `/sessions delete ID` | Delete one saved session by full ID or unique prefix, including its runs and trace events. |
-| `/sessions delete all` | Delete every saved session and its traces from the current database. |
+| `/session delete ID` | Delete one saved session by full ID or unique prefix, including its runs and trace events. |
+| `/session delete all` | Delete every saved session and its traces from the current database. |
 | `/resume ID` | Restore a completed conversation checkpoint using a full session ID or unique prefix. |
 | `/stats [ID]` | Inspect run statuses, durations, model calls, and token throughput. |
-| `/help`, `/quit` | List commands or exit. |
+| `/help` | List interactive commands, one entry per line. |
+| `/quit` | Exit the interactive session. |
 
 For example, with a local GGUF loaded:
 

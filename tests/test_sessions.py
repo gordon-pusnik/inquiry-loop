@@ -285,14 +285,16 @@ class SessionTests(unittest.TestCase):
         unrelated = self.run_task(request='old inactive history')
         model = Model()
         output = io.StringIO()
-        commands = ['/sessions delete ' + first.session_id[:12], '/stats', 'fresh after single',
-                    '/sessions delete all', '/stats', '/sessions',
+        commands = ['/sessions delete all', '/session delete', '/session delete ' + first.session_id[:12],
+                    '/stats', 'fresh after single', '/session delete all', '/stats', '/sessions',
                     '/resume ' + unrelated.session_id, 'fresh after all', '/quit']
         with (patch('inquiry_loop.cli.create_model', return_value=model),
               patch('builtins.input', side_effect=commands), contextlib.redirect_stdout(output)):
             self.assertEqual(cli.main(['--llm=mlx', '--db', str(self.path), '--interactive',
                                        '--resume', first.session_id]), 0)
         self.assertEqual([len(history) for history in model.histories], [2, 2])
+        self.assertIn('Use /sessions to list or /session delete ID|all to delete.', output.getvalue())
+        self.assertIn('Usage: /session delete ID|all', output.getvalue())
         self.assertIn(f'Deleted session {first.session_id}.', output.getvalue())
         self.assertIn('Deleted 2 saved sessions.', output.getvalue())
         self.assertEqual(output.getvalue().count('No active session.'), 2)
