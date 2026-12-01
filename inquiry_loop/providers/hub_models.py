@@ -1,10 +1,13 @@
 """Interactive model discovery and downloads through the Hugging Face Hub."""
 
+from dataclasses import dataclass
 from itertools import zip_longest
+import json
+from pathlib import Path
 import re
 
 import httpx
-from huggingface_hub import HfApi
+from huggingface_hub import HfApi, constants
 from huggingface_hub.errors import (
     GatedRepoError, HfHubHTTPError, LocalEntryNotFoundError, OfflineModeIsEnabled,
 )
@@ -13,7 +16,173 @@ from huggingface_hub.errors import (
 SEARCH_LIMIT = 5
 _GGUF_SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})(\.gguf)", re.IGNORECASE)
 _GGUF_AUXILIARY = re.compile(r"(?:^|[-_.])mmproj(?:[-_.]|$)|(?:^|[-_.])imatrix\.gguf$")
+_MLX_SHARD = re.compile(r"(.+)-(\d+)-of-(\d+)(\.safetensors)")
 _SEARCH_FORMATS = {"--mlx": "mlx", "--gguf": "gguf"}
+
+
+@dataclass(frozen=True)
+class CachedModel:
+    repo_id: str
+    revision: str
+    filename: str
+    path: Path
+    size: int
+
+
+def _gguf_files(filename, files):
+    shard = _GGUF_SHARD.fullmatch(filename)
+    if shard is None:
+        return [filename]
+    stem, index, count, extension = shard.groups()
+    if not 1 <= int(index) <= int(count) <= len(files):
+        return []
+    names = [f"{stem}-{part:05d}-of-{count}{extension}" for part in range(1, int(count) + 1)]
+    return names if all(name in files for name in names) else []
+
+
+def _is_model_gguf(filename):
+    basename = filename.rsplit("/", 1)[-1].lower()
+    return basename.endswith(".gguf") and not _GGUF_AUXILIARY.search(basename)
+
+
+def _weight_set_sizes(files, shard_pattern):
+    """Yield one size per standalone file or shard set; None means unknown."""
+    shards = {}
+    for item in files:
+        size = getattr(item, "size", None)
+        size = size if isinstance(size, int) and size > 0 else None
+        match = shard_pattern.fullmatch(item.rfilename)
+        if match is None:
+            yield size
+            continue
+        stem, index, count, extension = match.groups()
+        shards.setdefault((stem, int(count), extension), {})[int(index)] = size
+
+    for (_, count, _), parts in shards.items():
+        if (count > 0 and len(parts) == count and min(parts) == 1
+                and max(parts) == count and None not in parts.values()):
+            yield sum(parts.values())
+        else:
+            yield None
+
+
+def format_gib(size):
+    gib = size / (1024 ** 3)
+    return "<0.1" if gib < 0.1 else f"{gib:.1f}"
+
+
+def _local_size(path):
+    try:
+        return path.stat().st_size if path.is_file() else 0
+    except OSError:
+        return 0
+
+
+def _mlx_weight_size(path):
+    if not _local_size(path / "config.json"):
+        return 0
+    if not (any(_local_size(path / name) for name in ("tokenizer.json", "tokenizer.model", "vocab.txt"))
+            or all(_local_size(path / name) for name in ("vocab.json", "merges.txt"))):
+        return 0
+    weights = list(path.glob("model*.safetensors"))
+    sizes = [(_MLX_SHARD.fullmatch(file.name), _local_size(file)) for file in weights]
+    if not sizes or any(not size for _, size in sizes):
+        return 0
+    groups = {}
+    for shard, _ in sizes:
+        if shard:
+            part, count = int(shard[2]), int(shard[3])
+            if not 1 <= part <= count <= len(weights):
+                return 0
+            groups.setdefault((shard[1], count), set()).add(part)
+    if any(len(parts) != count for (_, count), parts in groups.items()):
+        return 0
+    index = path / "model.safetensors.index.json"
+    if index.exists() or index.is_symlink():
+        try:
+            mapping = json.loads(index.read_text())["weight_map"]
+            if not isinstance(mapping, dict) or not mapping or set(mapping.values()) != {file.name for file in weights}:
+                return 0
+        except (OSError, ValueError, TypeError, KeyError):
+            return 0
+    return sum(size for _, size in sizes)
+
+
+def validate_local_model(backend, path):
+    if backend == "mlx":
+        if not _mlx_weight_size(path):
+            raise ValueError(f"Expected a complete local MLX snapshot with config, tokenizer, and weights: {path}")
+        return path
+    if not _is_model_gguf(path.name):
+        raise ValueError(f"Expected an existing GGUF model file: {path}")
+    names = {file.name for file in path.parent.glob("*") if _local_size(file)}
+    files = _gguf_files(path.name, names)
+    if path.name not in names or not files:
+        raise ValueError(f"GGUF file or required shards are missing: {path}")
+    return path.with_name(files[0])
+
+
+def cached_models(backend, term):
+    cache = Path(constants.HF_HUB_CACHE).expanduser()
+    term = term.casefold()
+    # The Hub scanner drops a whole repo for a broken link. Check each
+    # snapshot independently so its other revisions and variants stay visible.
+    results = []
+    for snapshot in sorted(cache.glob("models--*/snapshots/*")):
+        if not snapshot.is_dir():
+            continue
+        repo_id = snapshot.parents[1].name.removeprefix("models--").replace("--", "/")
+        revision = snapshot.name
+        label = f"{repo_id} {revision}".casefold()
+        if backend == "mlx":
+            if term in label and (size := _mlx_weight_size(snapshot)):
+                results.append(CachedModel(repo_id, revision, "", snapshot, size))
+            continue
+        weights = {}
+        for file in snapshot.rglob("*"):
+            filename = file.relative_to(snapshot).as_posix()
+            if _is_model_gguf(filename) and (size := _local_size(file)):
+                weights[filename] = size
+        for filename in sorted(weights):
+            if term not in f"{label} {filename.casefold()}":
+                continue
+            files = _gguf_files(filename, weights)
+            if files and files[0] == filename:
+                results.append(CachedModel(repo_id, revision, filename, snapshot / filename,
+                                           sum(weights[name] for name in files)))
+    return results
+
+
+def _vram_estimate(api, repo_id, model_format):
+    unknown = "est. VRAM: unknown"
+    try:
+        files = api.model_info(repo_id, files_metadata=True).siblings or []
+    except (HfHubHTTPError, httpx.RequestError, LocalEntryNotFoundError,
+            OfflineModeIsEnabled, OSError, RuntimeError):
+        # A missing or inaccessible repo must not hide the rest of the shortlist.
+        return unknown
+
+    if model_format == "mlx":
+        weights = (item for item in files if "/" not in item.rfilename
+                   and item.rfilename.endswith(".safetensors")
+                   and not item.rfilename.startswith("adapter"))
+        sizes = list(_weight_set_sizes(weights, _MLX_SHARD))
+        if not sizes or None in sizes:
+            return unknown
+        low = high = sum(sizes)
+        qualifier = "weights only"
+    else:
+        weights = (item for item in files if _is_model_gguf(item.rfilename))
+        sizes = list(_weight_set_sizes(weights, _GGUF_SHARD))
+        known = [size for size in sizes if size is not None]
+        if not known:
+            return unknown
+        low, high = min(known), max(known)
+        qualifier = "weights only; some variants unknown" if None in sizes else "weights only"
+
+    bounds = format_gib(low), format_gib(high)
+    estimate = bounds[0] if bounds[0] == bounds[1] else "–".join(bounds)
+    return f"est. VRAM: {estimate} GiB ({qualifier})"
 
 
 def _search(api, arguments):
@@ -38,7 +207,7 @@ def _search(api, arguments):
                 continue
             repo_id, model_format = match
             shown.add(repo_id)
-            print(f"{len(shown)}. {repo_id} ({model_format})")
+            print(f"{len(shown)}. {repo_id} ({model_format}) — {_vram_estimate(api, repo_id, model_format)}")
             if len(shown) == SEARCH_LIMIT:
                 return
     if not shown:
@@ -48,11 +217,10 @@ def _search(api, arguments):
 def _choose_gguf(files, repo_id):
     candidates = []
     for filename in files:
-        basename = filename.rsplit("/", 1)[-1].lower()
-        if not basename.endswith(".gguf") or _GGUF_AUXILIARY.search(basename):
+        if not _is_model_gguf(filename):
             continue
-        shard = _GGUF_SHARD.fullmatch(filename)
-        if shard is None or shard[2] == "00001":
+        variant = _gguf_files(filename, files)
+        if variant and filename == variant[0]:
             candidates.append(filename)
     if len(candidates) > 1:
         print(f"{repo_id} contains multiple GGUF variants. Choose one with /download {repo_id} FILENAME:")
@@ -80,20 +248,20 @@ def _download(api, repo_id, filename=None):
         print(f"Downloading {repo_id} to the Hugging Face cache...", flush=True)
         path = api.snapshot_download(repo_id, revision=model.sha)
         print(f"Cached model: {path}")
+        if _mlx_weight_size(Path(path)):
+            return "mlx", path
         return
 
-    shard = _GGUF_SHARD.fullmatch(filename)
-    filenames = [filename]
-    if shard:
-        stem, _, count, extension = shard.groups()
-        filenames = [f"{stem}-{index:05d}-of-{count}{extension}" for index in range(1, int(count) + 1)]
-        if not filenames or not files.issuperset(filenames):
-            raise ValueError(f"{repo_id} is missing one or more shards for {filename}.")
+    filenames = _gguf_files(filename, files)
+    if not filenames:
+        raise ValueError(f"{repo_id} is missing one or more shards for {filename}.")
     print(f"Downloading {repo_id}/{filenames[0]} to the Hugging Face cache...", flush=True)
     path = api.hf_hub_download(repo_id, filenames[0], revision=model.sha)
     for other in filenames[1:]:
         api.hf_hub_download(repo_id, other, revision=model.sha)
     print(f"Cached file: {path}")
+    if _is_model_gguf(filename):
+        return "llama", path
 
 
 def run_model_command(command, arguments):
@@ -105,7 +273,7 @@ def run_model_command(command, arguments):
             raise ValueError("Usage: /download OWNER/REPO [FILENAME]")
         else:
             filename = " ".join(arguments[1:]) or None
-            _download(api, arguments[0], filename)
+            return _download(api, arguments[0], filename)
     except GatedRepoError:
         raise ValueError("Access is gated. Request access on Hugging Face and sign in with hf auth login.") from None
     except HfHubHTTPError as exc:

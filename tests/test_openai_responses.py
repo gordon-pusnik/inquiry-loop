@@ -40,6 +40,11 @@ class ResponsesTests(unittest.TestCase):
             http_client=httpx.Client(transport=httpx.MockTransport(self.handle_request)))))
 
     def handle_request(self, request):
+        if request.url.path == "/v1/models":
+            return httpx.Response(200, json={"object": "list", "data": [
+                {"id": model, "object": "model", "created": 0, "owned_by": "test"}
+                for model in (SOL, "gpt-4o-mini", ASTRA)
+            ]})
         self.assertEqual(request.url.path, "/v1/responses")
         payload = json.loads(request.content)
         self.assertIs(payload["store"], False)
@@ -122,6 +127,20 @@ class ResponsesTests(unittest.TestCase):
                          ["public hosted request"])
         self.assertNotIn("local-only-fixture.txt", str(request["input"]))
         self.assertIn("local-only-fixture.txt", str(local.respond.call_args.args[0]))
+
+    def test_list_and_switch_explicit_models_preserving_effort_and_mode(self):
+        self.replies = [([message("Reply.")], {})] * 3
+        commands = ["/chat", "/effort high", "first", "/models openai GPT-6.2", "/model 2",
+                    "second", "/model openai " + ASTRA, "third", "/quit"]
+        with (patch("builtins.input", side_effect=commands),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["--llm=openai", "--model", ASTRA, "--interactive", "--no-trace"]), 0)
+        self.assertIn(f"1. {ASTRA}\n2. {SOL}", output.getvalue())
+        self.assertNotIn("gpt-4o-mini", output.getvalue())
+        self.assertEqual([request["model"] for request in self.requests], [ASTRA, SOL, ASTRA])
+        self.assertEqual([request["reasoning"]["effort"] for request in self.requests],
+                         ["high", "medium", "high"])
+        self.assertTrue(all("tools" not in request for request in self.requests))
 
     def test_research_planner_and_synthesis_use_independent_tool_free_requests(self):
         self.replies = [

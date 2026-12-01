@@ -64,16 +64,22 @@ Use the Left and Right arrow keys to move within a question before submitting it
 
 | Command | Behavior |
 | --- | --- |
+| `/models openai\|mlx\|llama [TERM]` | List OpenAI project model IDs or cached local models. Optionally filter the results. |
+| `/model NUMBER` | Select an entry from the latest successful `/models` list. |
+| `/model openai MODEL_ID` | Select a specific model ID on the configured OpenAI API project. |
+| `/model mlx SNAPSHOT_PATH` or `/model llama GGUF_PATH` | Load a local snapshot or GGUF. Quote paths containing spaces. |
 | `/model openai\|mlx\|llama` | Switch to that engine's configured model and keep the active research settings. |
 | `/effort [low\|medium\|high\|max]` | Show or set reasoning effort for a supported OpenAI model. |
 | `/chat` | Enter text chat and restore its conversation for the current model. Chat makes a single model call per turn and uses no tools. |
 | `/code` | Enter the general agent and restore its tool-using conversation. This is the default at launch. |
 | `/search [--mlx\|--gguf] TERM` | Find up to five local models on Hugging Face. |
-| `/download OWNER/REPO [FILENAME]` | Save a model snapshot or selected file to the Hugging Face cache. |
-| `/status` | Show the active engine, model ID or local file path, mode, and reasoning effort. Works with `--no-trace`. |
+| `/download OWNER/REPO [FILENAME]` | Cache a model snapshot or selected file and print its load command when available. |
+| `/status` | Show the active engine, model, cached revision where available, mode, and reasoning effort. Works with `--no-trace`. |
 | `/research [off\|shadow\|enforce [threshold]]` | Switch to research in the current session. With no argument, use `shadow`. |
 | `/new` | Start a clean session in the general agent mode while keeping the model loaded. |
 | `/sessions` | List saved sessions and backend identities. |
+| `/sessions delete ID` | Delete one saved session by full ID or unique prefix, including its runs and trace events. |
+| `/sessions delete all` | Delete every saved session and its traces from the current database. |
 | `/resume ID` | Restore a completed conversation checkpoint using a full session ID or unique prefix. |
 | `/stats [ID]` | Inspect run statuses, durations, model calls, and token throughput. |
 | `/help`, `/quit` | List commands or exit. |
@@ -90,27 +96,35 @@ Reasoning effort: unavailable
 
 For llama.cpp, `/status` shows the path selected by `--model-path` or `LLAMA_MODEL_PATH`, including the GGUF filename when it comes from a Hugging Face snapshot. For MLX, it shows the model repository ID or local model directory.
 
-Use `/model openai`, `/model mlx`, or `/model llama` to switch without exiting. The command keeps the current mode and uses the selected engine's `.env` settings. Launch flags such as `--model-path` apply to the initial load. The CLI keeps a local model resident during a switch to OpenAI and unloads it before loading a different local model. Traced conversations stay with the backend, model, and mode that created them. Returning to that combination restores its active conversation.
+Use `/model` to switch without exiting. It keeps the current mode. An engine name alone selects its configured default from `.env`. An explicit ID or path applies to the running process. The CLI keeps a local model resident during a switch to OpenAI and unloads it before loading a different local model. Traced conversations stay with the backend, model, cached revision, and mode that created them. Returning to that combination restores its active conversation.
 
 The default database is `.agent/sessions.sqlite3`. Use `--db PATH` to choose another location or `--no-trace` to work without persistence. With tracing disabled, mode switches still work and each request starts with fresh history. Resume requires the original backend, model identity, and working directory. It restores the mode and last completed checkpoint without replaying tool calls. Research resumes in shadow mode in a new CLI process. From the command line, use `python3 agent.py --resume ID --interactive`, or give `--resume ID` a follow-up request. Select the original backend and model if they differ from the defaults.
+
+Deletion takes effect immediately. If a session targeted for deletion is running in another process, the command fails and keeps all saved sessions. After you delete the active session, your next request starts a fresh conversation in the current mode.
 
 Each run’s timing summary starts with the selected backend (for example, `mlx processed request in …`) and reports elapsed time and tokens per second when available. Interactive mode reports model initialization separately. Local decode speed and API request throughput use different timing bases.
 
 ### Compare a local model with OpenAI
 
-With your MLX model configured and `AGENT_MODEL=gpt-6.2-sol` set in `.env`, start with `python3 agent.py --llm=mlx --interactive`. Enter the same prompt on both engines.
+Start with `python3 agent.py --stub --interactive` to pick models from the prompt. Use the numbers shown by your cache listing. The OpenAI listing uses your project's configured endpoint and credentials. It shows the IDs available to that project. Individual models may support different modes or tools.
 
 ```text
 You> /chat
+You> /models mlx Qwen
+You> /model 1
 You> Explain SQLite transactions in two sentences.
-You> /model openai
+You> /models openai gpt-6.2
+You> /model openai gpt-6.2-sol
 You> /effort low
 You> Explain SQLite transactions in two sentences.
-You> /model mlx
+You> /model openai gpt-6.2-astra
+You> Explain SQLite transactions in two sentences.
+You> /models mlx Qwen
+You> /model 1
 You> /status
 ```
 
-After the final switch you are back in your MLX chat. Any follow-up uses that chat's history. Use a fresh `/research` question for a cited comparison. Each research request uses only that question and its retrieved evidence.
+After the final switch you are back in your MLX chat. OpenAI reasoning effort is remembered per model during the process. To start directly with an OpenAI model, pass `--llm=openai --model MODEL_ID`. Use a fresh `/research` question for a cited comparison. Each research request uses only that question and its retrieved evidence.
 
 ## Find and download models
 
@@ -122,11 +136,13 @@ You> /download mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit
 You> /search --gguf Qwen3-30B-A3B-Instruct-2507
 You> /download bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF
 You> /download bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF Qwen_Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf
+You> /models llama Qwen3
+You> /model 1
 ```
 
-A repo with multiple GGUF variants lists filenames so you can select a quantization in the next command. For split GGUFs, the selected variant's shards download together and the command prints the first shard's path. Other model repos download as snapshots unless you specify a file. Downloads go to the Hugging Face cache, normally `~/.cache/huggingface/hub`. For a gated repo, request access on Hugging Face and authenticate with `hf auth login`.
+A repo with multiple GGUF variants lists filenames so you can select a quantization in the next command. For split GGUFs, the selected variant's shards download together and the load command uses the first shard. Other model repos download as snapshots unless you specify a file. Downloads go to the Hugging Face cache, normally `~/.cache/huggingface/hub`. The local `/models` commands read this cache offline and show complete candidates with their revision and weight size. To use a different cache for downloads and listings, export `HF_HUB_CACHE` before launching the CLI. For a gated repo, request access on Hugging Face and authenticate with `hf auth login`.
 
-For your next session, set `LLAMA_MODEL_PATH` to the printed GGUF path and start with `--llm=llama`, or set `MLX_MODEL` to the MLX repo ID and start with `--llm=mlx`.
+After downloading, run the printed `/model` command or pick the model from the cache list. To start a future session with the same snapshot, pass its path with `--llm=llama --model-path PATH` or `--llm=mlx --model-path PATH`. Keep using the original `--llm=mlx --model OWNER/REPO` selection when resuming a legacy session saved with the repository ID.
 
 Outside Inquiry Loop, use `hf models ls --search TERM --filter mlx --limit 5` (or `--filter gguf`) and `hf download OWNER/REPO [FILENAME]`. [Hugging Face CLI guide](https://huggingface.co/docs/huggingface_hub/guides/cli)
 
@@ -147,10 +163,10 @@ For Strata, set `STRATA_BASE_URL` and `STRATA_MODEL` in `.env`, or pass `--base-
 
 ### OpenAI models and reasoning effort
 
-Set `AGENT_MODEL=gpt-6.2-sol` or `AGENT_MODEL=gpt-6.2-astra` in `.env`. Both use the OpenAI Responses API for chat, coding tools, and research synthesis. The default `gpt-4o-mini` uses Chat Completions. [OpenAI model guide](https://developers.openai.com/api/docs/guides/latest-model)
+Choose `gpt-6.2-sol` or `gpt-6.2-astra` with `--model` at startup or with `/model openai MODEL_ID` during a session. Both use the OpenAI Responses API for chat, coding tools, and research synthesis. The default `gpt-4o-mini` uses Chat Completions. Set `AGENT_MODEL` in `.env` to change the startup default. [OpenAI model guide](https://developers.openai.com/api/docs/guides/latest-model)
 
 ```bash
-AGENT_MODEL=gpt-6.2-sol OPENAI_REASONING_EFFORT=medium python3 agent.py --llm=openai --interactive
+OPENAI_REASONING_EFFORT=medium python3 agent.py --llm=openai --model gpt-6.2-sol --interactive
 ```
 
 Use `/effort` to see the current effort and `/effort low`, `/effort medium`, `/effort high`, or `/effort max` to change it. The setting applies to subsequent requests and persists when you switch away from the model and back in the same process. Local models and legacy OpenAI models report effort as unavailable.
@@ -167,7 +183,7 @@ python3 agent.py --llm=llama --model-path /path/to/model.gguf --interactive
 python3 agent.py --llm=llama --model-path /path/to/model.gguf --research --evidence-check enforce "What is the population of Phoenix?"
 ```
 
-Set `LLAMA_MODEL_PATH` in `.env` to omit `--model-path`. Saved sessions use the resolved file path to identify the model. Set `LLAMA_CONTEXT_SIZE` (default `8192`), `LLAMA_MAX_TOKENS` (default `2048`), `LLAMA_GPU_LAYERS` (default `999`, use `0` for CPU), or `LLAMA_TIMEOUT` (default `300` seconds) to suit the model and hardware.
+Set `LLAMA_MODEL_PATH` in `.env` to omit `--model-path`. Saved sessions use the Hugging Face snapshot path for cached GGUFs and the resolved file path for other GGUFs. Older sessions keyed by the resolved file path can still be resumed with the corresponding model. Set `LLAMA_CONTEXT_SIZE` (default `8192`), `LLAMA_MAX_TOKENS` (default `2048`), `LLAMA_GPU_LAYERS` (default `999`, use `0` for CPU), or `LLAMA_TIMEOUT` (default `300` seconds) to suit the model and hardware.
 
 When a llama.cpp request runs out of context, Inquiry Loop retries with fewer complete prior conversation turns. It keeps the current request and its tool results together and reports how many turns it omitted. The full history stays in the saved session. If the current task alone exceeds the window, narrow the task or increase `LLAMA_CONTEXT_SIZE`.
 

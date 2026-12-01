@@ -358,7 +358,11 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             if call["name"] not in TOOLS and observation is None:
                 args, observation = {}, {"error": f"unknown tool: {call['name']}"}
             if verbose:
-                print(f"[step {step + 1}] {call['name']}({args})", flush=True)
+                display_args = args
+                if call["name"] == "write_file":
+                    # Show only the destination; leave the execution arguments intact.
+                    display_args = {"path": args["path"]} if isinstance(args, dict) and "path" in args else {}
+                print(f"[step {step + 1}] {call['name']}({display_args})", flush=True)
             if observation is None:
                 try:
                     observation = TOOLS[call["name"]](**args)
@@ -408,4 +412,4 @@ def create_model(llm: str = "openai", *, stub: bool = False, model_path=None,
                  base_url=None, model=None):
     """Load the selected backend with the CLI agent's tool descriptions."""
     return create_engine_model(llm, stub=stub, model_path=model_path, base_url=base_url,
-                               model=None if llm == "openai" else model, tool_schemas=TOOL_SCHEMAS)
+                               model=model, tool_schemas=TOOL_SCHEMAS)

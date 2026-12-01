@@ -138,6 +138,37 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.get_session('')
 
+    def test_delete_session_removes_only_its_runs_and_events(self):
+        first = self.run_task(request='first')
+        self.runner.new()
+        second = self.run_task(request='second')
+        with self.assertRaisesRegex(ValueError, 'ambiguous'):
+            self.store.delete_session('')
+        self.assertEqual(self.store.delete_session(first.session_id[:12]), first.session_id)
+        self.assertEqual(self.store.runs(first.session_id), [])
+        self.assertEqual(self.store.events(first.run_id), [])
+        with self.assertRaisesRegex(ValueError, 'not found'):
+            self.store.get_session(first.session_id)
+        self.assertEqual(self.store.runs(second.session_id)[0]['id'], second.run_id)
+        self.assertTrue(self.store.events(second.run_id))
+
+    def test_delete_all_is_atomic_if_a_target_is_locked(self):
+        first = self.run_task(request='first')
+        self.runner.new()
+        second = self.run_task(request='second')
+        with contextlib.closing(SessionStore(self.path)) as other:
+            with other.session_lock(max(first.session_id, second.session_id)):
+                with self.assertRaisesRegex(ValueError, 'running in another process'):
+                    self.store.delete_all_sessions()
+                with self.assertRaisesRegex(ValueError, 'running in another process'):
+                    self.store.delete_session(max(first.session_id, second.session_id))
+        self.assertEqual(len(self.store.list_sessions()), 2)
+        self.assertEqual(self.store.delete_all_sessions(), 2)
+        self.assertEqual(self.store.delete_all_sessions(), 0)
+        for result in (first, second):
+            self.assertEqual(self.store.runs(result.session_id), [])
+            self.assertEqual(self.store.events(result.run_id), [])
+
     def test_stats_include_status_model_kind_and_weighted_rate(self):
         result = self.run_task()
         text = self.runner.stats_text()
@@ -247,6 +278,28 @@ class SessionTests(unittest.TestCase):
             with self.subTest(arguments=arguments), patch('inquiry_loop.cli.create_model', return_value=model), patch('builtins.input', side_effect=commands), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(['--llm=mlx', '--interactive', '--db', str(self.path), *arguments]), 0)
             self.assertEqual(model.histories, [])
+
+    def test_cli_delete_session_and_all_restart_the_active_conversation(self):
+        first = self.run_task(request='old active history')
+        self.runner.new()
+        unrelated = self.run_task(request='old inactive history')
+        model = Model()
+        output = io.StringIO()
+        commands = ['/sessions delete ' + first.session_id[:12], '/stats', 'fresh after single',
+                    '/sessions delete all', '/stats', '/sessions',
+                    '/resume ' + unrelated.session_id, 'fresh after all', '/quit']
+        with (patch('inquiry_loop.cli.create_model', return_value=model),
+              patch('builtins.input', side_effect=commands), contextlib.redirect_stdout(output)):
+            self.assertEqual(cli.main(['--llm=mlx', '--db', str(self.path), '--interactive',
+                                       '--resume', first.session_id]), 0)
+        self.assertEqual([len(history) for history in model.histories], [2, 2])
+        self.assertIn(f'Deleted session {first.session_id}.', output.getvalue())
+        self.assertIn('Deleted 2 saved sessions.', output.getvalue())
+        self.assertEqual(output.getvalue().count('No active session.'), 2)
+        self.assertIn('No saved sessions.', output.getvalue())
+        self.assertIn('Session ID not found', output.getvalue())
+        self.assertEqual([session['title'] for session in self.store.list_sessions()], ['fresh after all'])
+        model.close.assert_called_once()
 
     def test_failed_cli_request_exits_nonzero_and_saves_failure(self):
         model = Model([ValueError('bad output')])

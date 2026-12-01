@@ -1,5 +1,5 @@
 """SQLite conversation checkpoints and append-only execution traces."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -135,6 +135,26 @@ class SessionStore:
         return [dict(r) for r in self.db.execute(
             'SELECT id,created_at,updated_at,title,backend,model,cwd,mode FROM sessions ORDER BY updated_at DESC,id')]
 
+    def delete_session(self, prefix):
+        sid = self.get_session(prefix)['id']
+        with self.session_lock(sid), self.db:
+            self.db.execute('DELETE FROM events WHERE run_id IN (SELECT id FROM runs WHERE session_id=?)',
+                            (sid,))
+            self.db.execute('DELETE FROM runs WHERE session_id=?', (sid,))
+            if not self.db.execute('DELETE FROM sessions WHERE id=?', (sid,)).rowcount:
+                raise ValueError('Session no longer exists.')
+        return sid
+
+    def delete_all_sessions(self):
+        with ExitStack() as locks, self.db:
+            # Freeze the set of sessions and keep their locks until commit.
+            self.db.execute('BEGIN IMMEDIATE')
+            for row in self.db.execute('SELECT id FROM sessions ORDER BY id'):
+                locks.enter_context(self.session_lock(row['id']))
+            self.db.execute('DELETE FROM events')
+            self.db.execute('DELETE FROM runs')
+            return self.db.execute('DELETE FROM sessions').rowcount
+
     def start_run(self, sid, request):
         rid = uuid4().hex
         stamp = now()
@@ -174,20 +194,22 @@ class SessionStore:
 
 
 class SessionRunner:
-    def __init__(self, store, backend, model, sid=None, *, mode='code'):
+    def __init__(self, store, backend, model, sid=None, *, mode='code', legacy_model=None):
         self.store, self.backend, self.model = store, backend, model
         self.mode = mode
         self.sid = None
         if sid:
-            self.resume(sid)
+            self.resume(sid, legacy_model=legacy_model)
 
     def new(self):
         self.sid = self.store.create_session(self.backend, self.model, mode=self.mode)
         return self.sid
 
-    def resume(self, prefix):
+    def resume(self, prefix, *, legacy_model=None):
         session = self.store.get_session(prefix)
-        if (session['backend'], session['model']) != (self.backend, self.model):
+        matching_model = session['model'] == self.model or (legacy_model is not None and
+                                                           session['model'] == legacy_model)
+        if session['backend'] != self.backend or not matching_model:
             raise ValueError(f"Session uses {session['backend']} / {session['model']}; restart with that backend/model or use /new.")
         if session['cwd'] != os.path.realpath(os.getcwd()):
             raise ValueError(f"Session working directory differs: {session['cwd']}; restart there or use /new.")

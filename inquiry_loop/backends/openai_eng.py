@@ -15,6 +15,22 @@ def configured_openai_model(model=None):
     return model or os.environ.get("AGENT_MODEL", "gpt-4o-mini")
 
 
+def available_models(term):
+    from openai import APIConnectionError, APIStatusError, OpenAI, OpenAIError
+
+    configured_openai_model()  # Load the same environment as the inference adapters.
+    term = term.casefold()
+    try:
+        with OpenAI() as client:
+            return sorted({model.id for model in client.models.list() if term in model.id.casefold()})
+    except APIStatusError as exc:
+        raise ValueError(f"OpenAI rejected the model listing (HTTP {exc.status_code}). Check API project access.") from None
+    except APIConnectionError:
+        raise ValueError("Could not reach OpenAI to list models. Check the API endpoint and connectivity.") from None
+    except OpenAIError:
+        raise ValueError("Could not initialize the OpenAI model listing. Check the API credentials and endpoint.") from None
+
+
 class OpenAIModel:
     def __init__(self, *, tool_schemas, model=None):
         from openai import OpenAI

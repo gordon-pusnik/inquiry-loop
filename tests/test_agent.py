@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
@@ -51,6 +53,28 @@ class ToolTests(unittest.TestCase):
     def test_read_exact_limit_is_not_truncated(self):
         with patch("builtins.open", mock_open(read_data="x" * 4000)):
             self.assertFalse(agent.read_file("exact.txt")["truncated"])
+
+    def test_verbose_write_shows_only_path_and_preserves_contents(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "output.txt"
+            content = "First line\nSecond line\n"
+            arguments = json.dumps({"path": str(path), "content": content})
+            model = Mock()
+            model.respond.side_effect = [
+                ([{"id": "write", "function": {"name": "write_file", "arguments": arguments}}], ""),
+                ([], "Done."),
+            ]
+            output = io.StringIO()
+
+            with redirect_stdout(output):
+                answer = agent.run_agent("Write a file", model)
+
+            self.assertEqual(answer, "Done.")
+            expected_args = {"path": str(path)}
+            self.assertEqual(output.getvalue(), f"[step 1] write_file({expected_args})\n")
+            self.assertEqual(path.read_text(encoding="utf-8"), content)
+            transcript = model.respond.call_args.args[0]
+            self.assertEqual(transcript[-2]["tool_calls"][0]["function"]["arguments"], arguments)
 
     def test_utf8_byte_count(self):
         with tempfile.TemporaryDirectory() as directory:

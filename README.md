@@ -35,7 +35,7 @@ python3 agent.py --interactive
 
 At the interactive prompt, use `/chat` for text chat, `/code` for the general agent with tools, or `/research` for cited web research. Type `/status` to see the engine, model, mode, and reasoning effort. Use `/model openai`, `/model mlx`, or `/model llama` to switch engines and stay in the same mode. With tracing enabled, returning to a model restores its conversation for that mode. [Interactive commands](docs/cli.md#interactive-sessions)
 
-Set `AGENT_MODEL=gpt-6.2-sol` or `AGENT_MODEL=gpt-6.2-astra` in `.env` to use OpenAI Responses for chat, coding tools, and research synthesis. Use `/effort` to see the current setting or `/effort high` to change it for the running session. [OpenAI configuration](docs/cli.md#openai-models-and-reasoning-effort)
+Use `/models openai gpt-6.2` to see matching models available to your API project, then `/model openai MODEL_ID` to switch. For startup, pass `--model MODEL_ID` or set the automatic default with `AGENT_MODEL` in `.env`. Use `/effort high` to set reasoning effort for the current supported model. [OpenAI configuration](docs/cli.md#openai-models-and-reasoning-effort)
 
 ### Run a local GGUF with llama.cpp
 
@@ -54,9 +54,11 @@ After installing the Python dependencies, run `python3 agent.py --stub --no-trac
 ```text
 You> /search Qwen3-30B-A3B-Instruct-2507
 You> /download mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit
+You> /models mlx Qwen3
+You> /model 1
 ```
 
-Search returns up to five MLX and GGUF matches. Use `/search --mlx TERM` or `/search --gguf TERM` to filter. Downloads go to `~/.cache/huggingface/hub` by default. If a GGUF repository offers multiple variants, use `/download OWNER/REPO FILENAME` to choose one. For a downloaded GGUF, set `LLAMA_MODEL_PATH` to the printed path and start a session with `python3 agent.py --llm=llama --interactive`. [Model discovery and downloads](docs/cli.md#find-and-download-models)
+Search returns up to five MLX and GGUF matches. Use `/search --mlx TERM` or `/search --gguf TERM` to filter. Downloads go to `~/.cache/huggingface/hub` by default and print the command to load the model. If a GGUF repository offers multiple variants, use `/download OWNER/REPO FILENAME` to choose one. Use `/models mlx` or `/models llama` to list cached models offline and `/model NUMBER` to load one. [Model discovery and downloads](docs/cli.md#find-and-download-models)
 
 ### Run cited web research
 

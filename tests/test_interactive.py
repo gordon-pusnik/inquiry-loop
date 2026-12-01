@@ -288,6 +288,66 @@ class InteractiveTests(unittest.TestCase):
         self.assertIn("Cached model: /cache/snapshots/revision", output.getvalue())
         self.assertEqual(model.histories, [])
 
+    def test_cached_selection_is_pinned_and_does_not_unload_for_stale_entries(self):
+        cache = Path(self.enterContext(tempfile.TemporaryDirectory())) / "cache with spaces"
+        self.enterContext(patch("inquiry_loop.providers.hub_models.constants.HF_HUB_CACHE", str(cache)))
+        models = [ReusableModel(), ReusableModel(), ReusableModel()]
+        paths = []
+        blob = cache / "blob"
+        cache.mkdir()
+        blob.write_bytes(b"weights")
+        for revision in ("first", "second", "stale"):
+            path = cache / "models--owner--model" / "snapshots" / revision / "Q4_K_M.gguf"
+            path.parent.mkdir(parents=True)
+            path.symlink_to(blob)
+            paths.append(path)
+
+        def load(backend, model_path=None, *, stub=False):
+            if model_path is None:
+                return models[0]
+            index = paths.index(Path(model_path))
+            model = models[1 + index]
+            model.model_path = paths[index]
+            model.model_id = str(blob)
+            if index == 1:
+                models[1].close.assert_called_once()
+            return model
+
+        output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch("inquiry_loop.backends.llama_eng.resolve_server"))
+        self.enterContext(patch("inquiry_loop.cli.create_model", side_effect=load))
+        store = SessionStore(str(cache / "sessions.sqlite3"))
+        self.addCleanup(store.close)
+        legacy = store.create_session("llama", str(blob), mode="chat")
+        commands = iter(["/chat", "/models llama", "/model 1", "/resume " + legacy, "first request",
+                         f'/model llama "{paths[1]}"', "second request", "/model 3",
+                         "still on second", "/status", "/quit"])
+
+        def respond(_):
+            command = next(commands)
+            if command == "/model 3":
+                paths[2].unlink()
+            return command
+
+        self.enterContext(patch("builtins.input", side_effect=respond))
+        self.assertEqual(cli.main(["--db", str(cache / "sessions.sqlite3"), "--stub", "-i"]), 0)
+        self.assertIn(f"Resumed session {legacy}", output.getvalue())
+        self.assertIn("GGUF file or required shards are missing", output.getvalue())
+        self.assertIn("Revision: second\nMode: chat", output.getvalue())
+        self.assertEqual([msg["content"] for msg in models[2].histories[1]],
+                         ["second request", "Answer to second request", "still on second"])
+        self.assertIn(str(paths[1]), [entry["model"] for entry in store.list_sessions()])
+
+    def test_download_prints_load_command_for_path_with_spaces(self):
+        model = ReusableModel()
+        output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        self.enterContext(patch("builtins.input", side_effect=["/download owner/model", "/quit"]))
+        hub = self.enterContext(patch("inquiry_loop.providers.hub_models.HfApi")).return_value
+        hub.model_info.return_value = SimpleNamespace(sha="revision", siblings=[SimpleNamespace(rfilename="Q4.gguf")])
+        hub.hf_hub_download.return_value = "/path with spaces/Q4.gguf"
+        cli.run_interactive(model, backend="stub")
+        self.assertIn("Load it with /model llama '/path with spaces/Q4.gguf'", output.getvalue())
+
     def test_request_failure_does_not_end_session_or_reuse_metrics(self):
         model = ReusableModel()
         output = io.StringIO()
