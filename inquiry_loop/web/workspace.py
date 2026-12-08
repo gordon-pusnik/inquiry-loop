@@ -1,0 +1,106 @@
+"""Filesystem and command tools for a browser-selected local workspace."""
+
+import os
+from pathlib import Path
+import re
+import shlex
+import stat
+
+from inquiry_loop import agent
+
+
+def _protected(parts):
+    parts = (part.casefold() for part in parts)
+    return any(part in {".git", ".agent"} or part == ".env" or part.startswith(".env.")
+               for part in parts)
+
+
+def workspace_tools(root, *, db=None):
+    root = root.resolve()
+    database = Path(db).expanduser().resolve() if db not in (None, ":memory:") else None
+
+    def path_in_workspace(value):
+        path = root / value
+        resolved = path.resolve()
+        if not resolved.is_relative_to(root):
+            raise ValueError("Path must stay inside the workspace.")
+        if _protected(path.relative_to(root).parts) or _protected(resolved.relative_to(root).parts):
+            raise ValueError("Path is reserved for service configuration or metadata.")
+        if database and (resolved == database or
+                         resolved.is_relative_to(database.with_name(database.name + ".locks")) or
+                         (resolved.parent == database.parent and resolved.name.startswith(database.name + "-"))):
+            raise ValueError("Path is reserved for session storage.")
+        return resolved
+
+    def invoke(tool, path=".", **kwargs):
+        target = path_in_workspace(path)
+        if tool == "list_dir":
+            return {"path": str(target), "entries": sorted(
+                name for name in os.listdir(target) if not _protected((name,)))}
+        try:
+            info = target.stat()
+        except FileNotFoundError:
+            if tool != "write_file":
+                raise
+        else:
+            if not stat.S_ISREG(info.st_mode) or (tool == "write_file" and info.st_nlink != 1):
+                raise ValueError("This action requires a regular workspace file.")
+        return agent.TOOLS[tool](str(target), **kwargs)
+
+    def run_shell(command):
+        argv = shlex.split(command)
+        if not argv:
+            raise ValueError("Enter a supported command.")
+        name, *args = argv
+        environment = {"PATH": os.defpath, "LANG": "en_US.UTF-8"}
+        if name == "git":
+            git_dir = root / ".git"
+            if not git_dir.is_dir() or git_dir.is_symlink() or (git_dir / "config").is_symlink():
+                raise ValueError("Select the root of a local Git repository.")
+            if not args or args[0] not in {"status", "log", "diff", "show"}:
+                raise ValueError("Browser Git tools support status, log, diff, and show.")
+            operation, *flags = args
+            allowed = {"status": {"--short", "--branch", "--porcelain", "-s", "-b"},
+                       "log": {"--oneline", "--all", "--stat", "--name-only"},
+                       "diff": {"--stat", "--cached", "--staged", "--name-only"},
+                       "show": {"--stat", "--name-only", "--oneline"}}[operation]
+            if any(flag not in allowed and not re.fullmatch(r"-[1-9][0-9]?|[0-9a-f]{4,40}|HEAD[~^]?[0-9]*", flag)
+                   for flag in flags):
+                raise ValueError("Use supported Git options and commit IDs.")
+            environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
+                               GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
+            git = ["--git-dir", str(git_dir), "--work-tree", str(root)]
+            config = agent.run_shell(shlex.join(["git", *git, "config", "--local", "--no-includes",
+                                                 "--name-only", "--list"]), cwd=root, env=environment)
+            if config["exit_code"] or config["output_limit_exceeded"] or any(
+                key.casefold().startswith(("filter.", "include.", "includeif.", "extensions.worktreeconfig"))
+                for key in config["stdout"].splitlines()
+            ):
+                raise ValueError("Browser Git requires a standalone repository without config includes or filters.")
+            args = [*git, "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null",
+                    "-c", "core.pager=cat", operation, *flags]
+            if operation in {"diff", "show", "log"}:
+                args.extend(["--no-ext-diff", "--no-textconv"])
+        elif name == "ls":
+            args = [arg if arg in {"-l", "-a", "-la", "-al", "-1"}
+                    else str(path_in_workspace(arg)) for arg in args]
+        elif name in {"cat", "wc", "head", "tail", "mkdir"}:
+            paths = [path_in_workspace(arg) for arg in args]
+            if name != "mkdir" and any(not path.is_file() for path in paths):
+                raise ValueError("Use regular workspace files for this command.")
+            args = [str(path) for path in paths]
+        elif name not in {"pwd", "echo", "date"} or (args and name != "echo"):
+            raise ValueError("Use the supported workspace commands or file tools.")
+        return agent.run_shell(shlex.join([name, *args]), cwd=root, env=environment)
+
+    return {
+        "list_dir": lambda path=".": invoke("list_dir", path),
+        "read_file": lambda path, offset=0, limit=agent.FILE_PREVIEW_LIMIT:
+            invoke("read_file", path, offset=offset, limit=limit),
+        "search_file": lambda path, query, max_results=10:
+            invoke("search_file", path, query=query, max_results=max_results),
+        "write_file": lambda path, content, old_text=None:
+            invoke("write_file", path, content=content, old_text=old_text),
+        "run_shell": run_shell,
+        "search_web": agent.search_web,
+    }

@@ -11,6 +11,7 @@ from huggingface_hub import HfApi, constants
 from huggingface_hub.errors import (
     GatedRepoError, HfHubHTTPError, LocalEntryNotFoundError, OfflineModeIsEnabled,
 )
+from inquiry_loop.providers.cache_locks import cache_mutation
 
 
 SEARCH_LIMIT = 5
@@ -18,6 +19,14 @@ _GGUF_SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})(\.gguf)", re.IGNORECASE)
 _GGUF_AUXILIARY = re.compile(r"(?:^|[-_.])mmproj(?:[-_.]|$)|(?:^|[-_.])imatrix\.gguf$")
 _MLX_SHARD = re.compile(r"(.+)-(\d+)-of-(\d+)(\.safetensors)")
 _SEARCH_FORMATS = {"--mlx": "mlx", "--gguf": "gguf"}
+
+
+@dataclass(frozen=True)
+class CacheKey:
+    backend: str
+    repo_id: str
+    revision: str
+    filename: str
 
 
 @dataclass(frozen=True)
@@ -45,12 +54,16 @@ def _is_model_gguf(filename):
     return basename.endswith(".gguf") and not _GGUF_AUXILIARY.search(basename)
 
 
+def _metadata_size(item):
+    size = getattr(item, "size", None)
+    return size if type(size) is int and size > 0 else None
+
+
 def _weight_set_sizes(files, shard_pattern):
     """Yield one size per standalone file or shard set; None means unknown."""
     shards = {}
     for item in files:
-        size = getattr(item, "size", None)
-        size = size if isinstance(size, int) and size > 0 else None
+        size = _metadata_size(item)
         match = shard_pattern.fullmatch(item.rfilename)
         if match is None:
             yield size
@@ -185,7 +198,7 @@ def _vram_estimate(api, repo_id, model_format):
     return f"est. VRAM: {estimate} GiB ({qualifier})"
 
 
-def _search(api, arguments):
+def _search(api, arguments, output, observe):
     formats = ("mlx", "gguf")
     if arguments and arguments[0] in _SEARCH_FORMATS:
         formats = (_SEARCH_FORMATS[arguments[0]],)
@@ -207,47 +220,63 @@ def _search(api, arguments):
                 continue
             repo_id, model_format = match
             shown.add(repo_id)
-            print(f"{len(shown)}. {repo_id} ({model_format}) — {_vram_estimate(api, repo_id, model_format)}")
+            estimate = _vram_estimate(api, repo_id, model_format)
+            rank = len(shown)
+            if observe is None:
+                output(f"{rank}. {repo_id} ({model_format}) — {estimate}")
+            else:
+                observe("search_match", {"rank": rank, "repo": repo_id, "format": model_format,
+                                         "estimate": estimate})
             if len(shown) == SEARCH_LIMIT:
                 return
     if not shown:
-        print("No matching Hugging Face models found.")
+        output("No matching Hugging Face models found.")
 
 
-def _choose_gguf(files, repo_id):
-    candidates = []
+def _choose_gguf(files, repo_id, output, observe):
+    candidates = {}
     for filename in files:
         if not _is_model_gguf(filename):
             continue
         variant = _gguf_files(filename, files)
         if variant and filename == variant[0]:
-            candidates.append(filename)
+            candidates[filename] = variant
     if len(candidates) > 1:
-        print(f"{repo_id} contains multiple GGUF variants. Choose one with /download {repo_id} FILENAME:")
-        for filename in sorted(candidates):
-            print(f"  {filename}")
+        variants = []
+        for filename, shards in sorted(candidates.items()):
+            sizes = [_metadata_size(files[shard]) for shard in shards]
+            variants.append({"filename": filename, "size_gib": format_gib(sum(sizes)) if None not in sizes else None})
+        if observe is None:
+            output(f"{repo_id} contains multiple GGUF variants. Choose one with /download {repo_id} FILENAME:")
+            for variant in variants:
+                size = variant["size_gib"]
+                size_label = f"{size} GiB" if size is not None else "size unknown"
+                output(f"  {variant['filename']} — {size_label}")
+        else:
+            observe("variants", {"repo": repo_id, "variants": variants})
         return None
     if candidates:
-        return candidates[0]
+        return next(iter(candidates))
     if any(name.lower().endswith(".gguf") for name in files):
         raise ValueError("No complete GGUF entry file found. Select a file explicitly with /download OWNER/REPO FILENAME.")
     return ""
 
 
-def _download(api, repo_id, filename=None):
-    model = api.model_info(repo_id)
-    files = {item.rfilename for item in model.siblings or []}
+def _download(api, repo_id, filename, output, observe):
+    metadata = {"files_metadata": True} if filename is None else {}
+    model = api.model_info(repo_id, **metadata)
+    files = {item.rfilename: item for item in model.siblings or []}
     if filename is None:
-        filename = _choose_gguf(files, repo_id)
+        filename = _choose_gguf(files, repo_id, output, observe)
         if filename is None:
             return
     elif filename not in files:
         raise ValueError(f"File {filename!r} was not found in {repo_id}.")
 
     if not filename:
-        print(f"Downloading {repo_id} to the Hugging Face cache...", flush=True)
+        output(f"Downloading {repo_id} to the Hugging Face cache...", flush=True)
         path = api.snapshot_download(repo_id, revision=model.sha)
-        print(f"Cached model: {path}")
+        output(f"Cached model: {path}")
         if _mlx_weight_size(Path(path)):
             return "mlx", path
         return
@@ -255,25 +284,26 @@ def _download(api, repo_id, filename=None):
     filenames = _gguf_files(filename, files)
     if not filenames:
         raise ValueError(f"{repo_id} is missing one or more shards for {filename}.")
-    print(f"Downloading {repo_id}/{filenames[0]} to the Hugging Face cache...", flush=True)
+    output(f"Downloading {repo_id}/{filenames[0]} to the Hugging Face cache...", flush=True)
     path = api.hf_hub_download(repo_id, filenames[0], revision=model.sha)
     for other in filenames[1:]:
         api.hf_hub_download(repo_id, other, revision=model.sha)
-    print(f"Cached file: {path}")
+    output(f"Cached file: {path}")
     if _is_model_gguf(filename):
         return "llama", path
 
 
-def run_model_command(command, arguments):
+def run_model_command(command, arguments, *, output=print, observe=None):
     api = HfApi()
     try:
         if command == "/search":
-            _search(api, arguments)
+            _search(api, arguments, output, observe)
         elif not arguments or arguments[0].count("/") != 1:
             raise ValueError("Usage: /download OWNER/REPO [FILENAME]")
         else:
             filename = " ".join(arguments[1:]) or None
-            return _download(api, arguments[0], filename)
+            with cache_mutation():
+                return _download(api, arguments[0], filename, output, observe)
     except GatedRepoError:
         raise ValueError("Access is gated. Request access on Hugging Face and sign in with hf auth login.") from None
     except HfHubHTTPError as exc:

@@ -30,9 +30,9 @@ class InteractiveTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO()) as output):
             cli.run_interactive(ReusableModel(), backend="stub")
         entries = [line.split(":", 1)[0] for line in output.getvalue().splitlines() if line.startswith("/")]
-        self.assertEqual(entries[-9:], [
-            "/chat", "/code", "/research [off|shadow|enforce [threshold]]",
-            "/new", "/sessions", "/session delete ID|all", "/resume ID", "/stats [ID]", "/quit",
+        self.assertEqual(entries[-10:], [
+            "/chat", "/code", "/research [off|shadow [threshold]|enforce [threshold]]",
+            "/new", "/sessions", '/session ID rename "TITLE"', "/session delete ID|all", "/resume ID", "/stats [ID]", "/quit",
         ])
 
     def test_load_once_fresh_tasks_and_separate_timing(self):
@@ -98,7 +98,30 @@ class InteractiveTests(unittest.TestCase):
             self.assertEqual(cli.main(["--llm=llama", "--no-trace", "--interactive"]), 0)
         self.assertIn("Error: Usage: /status", output.getvalue())
         self.assertIn("Engine: llama\nModel: /models/example.gguf", output.getvalue())
+        self.assertIn("Mode: code\n", output.getvalue())
         self.assertEqual(model.histories, [])
+
+    def test_research_entry_and_status_show_evidence_mode_and_threshold(self):
+        cases = [
+            ("/research", "shadow, threshold: n/a"),
+            ("/research off", "off, threshold: n/a"),
+            ("/research enforce", "enforce, threshold: 0.6"),
+            ("/research enforce 0.875", "enforce, threshold: 0.875"),
+            ("/research shadow 0.5", "shadow, threshold: 0.5"),
+            ("/research shadow", "shadow, threshold: n/a"),
+        ]
+        commands = [command for entry, _ in cases for command in (entry, "/status")]
+        with (patch("inquiry_loop.cli._research_workflow"),
+              patch("builtins.input", side_effect=[*commands, "/quit"]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            cli.run_interactive(ReusableModel(), backend="openai")
+        self.assertEqual(
+            [line for line in output.getvalue().splitlines() if line.startswith(("Research mode", "Mode:"))],
+            [line for _, label in cases for line in (
+                f"Research mode (evidence check: {label}). Enter a standalone public question.",
+                f"Mode: research ({label})",
+            )],
+        )
 
     def test_model_switch_reuses_parked_local_and_keeps_history_separate(self):
         mlx, hosted = ReusableModel(), ReusableModel()

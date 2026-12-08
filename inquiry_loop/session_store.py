@@ -8,6 +8,7 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from inquiry_loop.cancellation import RequestCancelled
 from inquiry_loop.response_types import RunContext, RunResult, RunStatus
 
 from inquiry_loop.paths import STATE_DIR
@@ -48,7 +49,8 @@ class SessionStore:
                 id TEXT PRIMARY KEY, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
                 title TEXT NOT NULL, backend TEXT NOT NULL, model TEXT NOT NULL,
                 cwd TEXT NOT NULL, history_json TEXT NOT NULL DEFAULT '[]',
-                mode TEXT NOT NULL DEFAULT 'code', replay_items_json TEXT NOT NULL DEFAULT '{}');
+                mode TEXT NOT NULL DEFAULT 'code', replay_items_json TEXT NOT NULL DEFAULT '{}',
+                title_customized INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
                 status TEXT NOT NULL, request TEXT NOT NULL, started_at TEXT NOT NULL,
@@ -59,12 +61,12 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS runs_session ON runs(session_id, started_at);
             CREATE INDEX IF NOT EXISTS events_run ON events(run_id, id);
         '''
-        if self.db.execute('PRAGMA user_version').fetchone()[0] == 3:
+        if self.db.execute('PRAGMA user_version').fetchone()[0] == 4:
             return
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             version = self.db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2, 3):
+            if version not in (0, 1, 2, 3, 4):
                 raise ValueError(f'Unsupported session database schema: {version}')
             if version == 0:
                 for statement in schema.strip().rstrip(';').split(';'):
@@ -74,7 +76,9 @@ class SessionStore:
                 self.db.execute("ALTER TABLE sessions ADD COLUMN mode TEXT NOT NULL DEFAULT 'code'")
             if 'replay_items_json' not in columns:
                 self.db.execute("ALTER TABLE sessions ADD COLUMN replay_items_json TEXT NOT NULL DEFAULT '{}'")
-            self.db.execute('PRAGMA user_version=3')
+            if 'title_customized' not in columns:
+                self.db.execute('ALTER TABLE sessions ADD COLUMN title_customized INTEGER NOT NULL DEFAULT 0')
+            self.db.execute('PRAGMA user_version=4')
 
     @contextmanager
     def session_lock(self, sid):
@@ -135,6 +139,18 @@ class SessionStore:
         return [dict(r) for r in self.db.execute(
             'SELECT id,created_at,updated_at,title,backend,model,cwd,mode FROM sessions ORDER BY updated_at DESC,id')]
 
+    def rename_session(self, prefix, title):
+        title = title.strip()
+        if not title or not title.isprintable():
+            raise ValueError('Enter a nonempty, single-line session title.')
+        if not prefix:
+            raise ValueError('Enter a session ID or unique prefix.')
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            sid = self.get_session(prefix)['id']
+            self.db.execute('UPDATE sessions SET title=?, title_customized=1 WHERE id=?', (title, sid))
+        return sid, title
+
     def delete_session(self, prefix):
         sid = self.get_session(prefix)['id']
         with self.session_lock(sid), self.db:
@@ -161,7 +177,8 @@ class SessionStore:
         with self.db:
             self.db.execute('INSERT INTO runs(id,session_id,status,request,started_at) VALUES(?,?,?,?,?)',
                             (rid, sid, RunStatus.RUNNING.value, request, stamp))
-            self.db.execute('UPDATE sessions SET updated_at=?, title=CASE WHEN title=? THEN ? ELSE title END WHERE id=?',
+            self.db.execute('UPDATE sessions SET updated_at=?, '
+                            'title=CASE WHEN title_customized=0 AND title=? THEN ? ELSE title END WHERE id=?',
                             (stamp, 'New session', request[:100], sid))
         return rid
 
@@ -192,17 +209,31 @@ class SessionStore:
     def events(self, rid):
         return [dict(r) for r in self.db.execute('SELECT * FROM events WHERE run_id=? ORDER BY id', (rid,))]
 
+    def completed_run_events(self, sid, kind):
+        """Return matching event payloads per completed run, including empty groups."""
+        grouped = {}
+        for row in self.db.execute(
+                'SELECT runs.id, events.payload_json FROM runs '
+                'LEFT JOIN events ON events.run_id=runs.id AND events.kind=? '
+                'WHERE runs.session_id=? AND runs.status=? ORDER BY runs.started_at,runs.id,events.id',
+                (kind, sid, RunStatus.COMPLETED.value)):
+            payloads = grouped.setdefault(row['id'], [])
+            if row['payload_json'] is not None:
+                payloads.append(json.loads(row['payload_json']))
+        return grouped.values()
+
 
 class SessionRunner:
-    def __init__(self, store, backend, model, sid=None, *, mode='code', legacy_model=None):
+    def __init__(self, store, backend, model, sid=None, *, mode='code', legacy_model=None, cwd=None):
         self.store, self.backend, self.model = store, backend, model
         self.mode = mode
+        self.cwd = cwd
         self.sid = None
         if sid:
             self.resume(sid, legacy_model=legacy_model)
 
     def new(self):
-        self.sid = self.store.create_session(self.backend, self.model, mode=self.mode)
+        self.sid = self.store.create_session(self.backend, self.model, cwd=self.cwd, mode=self.mode)
         return self.sid
 
     def resume(self, prefix, *, legacy_model=None):
@@ -211,27 +242,33 @@ class SessionRunner:
                                                            session['model'] == legacy_model)
         if session['backend'] != self.backend or not matching_model:
             raise ValueError(f"Session uses {session['backend']} / {session['model']}; restart with that backend/model or use /new.")
-        if session['cwd'] != os.path.realpath(os.getcwd()):
+        if session['cwd'] != os.path.realpath(self.cwd or os.getcwd()):
             raise ValueError(f"Session working directory differs: {session['cwd']}; restart there or use /new.")
         self.sid = session['id']
         self.mode = session['mode']
         return self.sid
 
-    def run(self, request, model, run_fn, metrics, max_steps, *, run_settings=None):
+    def run(self, request, model, run_fn, metrics, max_steps, *, run_settings=None, on_event=None, cancellation=None):
         if self.sid is None:
             self.new()
         with self.store.session_lock(self.sid):
             self.store.recover_unfinished(self.sid)
-            return self._run_locked(request, model, run_fn, metrics, max_steps, run_settings)
+            return self._run_locked(request, model, run_fn, metrics, max_steps, run_settings, on_event, cancellation)
 
-    def _run_locked(self, request, model, run_fn, metrics, max_steps, run_settings):
+    def _run_locked(self, request, model, run_fn, metrics, max_steps, run_settings, on_event, cancellation):
         session = self.store.get_session(self.sid)
         rid = self.store.start_run(self.sid, request)
+        def emit(kind, payload):
+            self.store.event(rid, kind, payload)
+            if on_event is not None:
+                on_event(kind, payload)
+
         context = RunContext(previous_messages=json.loads(session['history_json']),
                              replay_items=json.loads(session['replay_items_json']),
-                             emit=lambda kind, payload: self.store.event(rid, kind, payload))
+                             emit=emit, cancellation=cancellation)
         settings = {name: getattr(model, name) for name in (
-            'max_tokens', 'max_context_tokens', 'prefill_step_size', 'enable_thinking'
+            'max_tokens', 'max_context_tokens', 'prefill_step_size', 'enable_thinking', 'reasoning_budget',
+            'timeout_seconds'
         ) if type(getattr(model, name, None)) in (int, float, bool)}
         if self.backend == 'openai' and isinstance(getattr(model, 'reasoning_effort', None), str):
             settings['reasoning_effort'] = model.reasoning_effort
@@ -242,7 +279,10 @@ class SessionRunner:
         started = time.monotonic()
         answer, error = '', None
         try:
+            context.check_cancelled()
             answer = run_fn(request, model, max_steps=max_steps, metrics=metrics, context=context)
+        except RequestCancelled:
+            context.status = RunStatus.INTERRUPTED
         except KeyboardInterrupt:
             context.status = RunStatus.INTERRUPTED
             error = 'Interrupted by user; tool effects may already have occurred.'
@@ -251,6 +291,8 @@ class SessionRunner:
             context.status = RunStatus.FAILED
             error = f'{type(exc).__name__}: {exc}'
         finally:
+            if cancellation is not None and cancellation.seal():
+                context.status, answer, error = RunStatus.INTERRUPTED, '', None
             result = RunResult(rid, self.sid, context.status, answer,
                                time.monotonic() - started, metrics.as_dict(), error)
             self.store.finish_run(result, context.messages, context.replay_items)

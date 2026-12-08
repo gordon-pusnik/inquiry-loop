@@ -102,12 +102,24 @@ class HubModelTests(unittest.TestCase):
             "3. owner/known (mlx) — est. VRAM: 4.0 GiB (weights only)",
         ])
 
-    def test_multiple_ggufs_require_a_selection(self):
-        self.set_files("Q4_K_M.gguf", "Q5_K_M.gguf", "README.md")
+    def test_multiple_ggufs_print_download_sizes_and_require_a_selection(self):
+        self.api.model_info.return_value.siblings = [
+            weight("Q4_K_M.gguf", 4 * GIB),
+            weight("Q5_K_M.gguf", None),
+            weight("quant/Q8-00001-of-00002.gguf", 5 * GIB),
+            weight("quant/Q8-00002-of-00002.gguf", 3 * GIB),
+            weight("README.md", 1024),
+        ]
         run_model_command("/download", ["owner/model"])
-        self.assertIn("/download owner/model FILENAME", self.output.getvalue())
-        self.assertIn("Q4_K_M.gguf", self.output.getvalue())
-        self.assertTrue(self.api.hf_hub_download.call_count == 0)
+        self.api.model_info.assert_called_once_with("owner/model", files_metadata=True)
+        heading, *variants = self.output.getvalue().splitlines()
+        self.assertIn("/download owner/model FILENAME", heading)
+        self.assertEqual(variants, [
+            "  Q4_K_M.gguf — 4.0 GiB",
+            "  Q5_K_M.gguf — size unknown",
+            "  quant/Q8-00001-of-00002.gguf — 8.0 GiB",
+        ])
+        self.api.hf_hub_download.assert_not_called()
         self.api.snapshot_download.assert_not_called()
 
     def test_single_variant_uses_one_file_and_excludes_projector(self):

@@ -1,6 +1,7 @@
 """Run a local GGUF with a private llama.cpp server for the model's lifetime."""
 
 import json
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +12,8 @@ import time
 from uuid import uuid4
 
 from inquiry_loop.paths import ENV_FILE
-from inquiry_loop.response_types import ModelResponse
+from inquiry_loop.providers.cache_locks import model_cache_lease
+from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError
 
 
 def resolve_server(model_path=None):
@@ -35,9 +37,9 @@ def resolve_server(model_path=None):
 
 
 class LlamaModel:
-    def __init__(self, *, tool_schemas, model_path=None):
-        import httpx
+    supports_cancellation = True
 
+    def __init__(self, *, tool_schemas, model_path=None):
         path, binary = resolve_server(model_path)
         server_command = [binary]
         if Path(binary).stem.lower() == "llama":
@@ -48,6 +50,13 @@ class LlamaModel:
         self.tool_schemas = tool_schemas
         self.max_tokens = int(os.environ.get("LLAMA_MAX_TOKENS", "2048"))
         self.max_context_tokens = int(os.environ.get("LLAMA_CONTEXT_SIZE", "8192"))
+        budget = os.environ.get("LLAMA_REASONING_BUDGET")
+        try:
+            self.reasoning_budget = int(budget) if budget is not None else None
+        except ValueError:
+            raise ValueError("LLAMA_REASONING_BUDGET must be -1 or a nonnegative integer.") from None
+        if self.reasoning_budget is not None and self.reasoning_budget < -1:
+            raise ValueError("LLAMA_REASONING_BUDGET must be -1 or a nonnegative integer.")
         gpu_layers = int(os.environ.get("LLAMA_GPU_LAYERS", "999"))
         timeout = int(os.environ.get("LLAMA_TIMEOUT", "300"))
         if not 0 < self.max_tokens < self.max_context_tokens or gpu_layers < 0 or timeout <= 0:
@@ -56,6 +65,19 @@ class LlamaModel:
 
         self.last_stats = {}
         self._process = self._client = None
+        self._launch_args = (server_command, gpu_layers, timeout)
+        self._restart_required = False
+        self._cache_lease = ExitStack()
+        try:
+            self._cache_lease.enter_context(model_cache_lease(self.model_path))
+            self._launch(*self._launch_args)
+        except BaseException:
+            self.close()
+            raise
+
+    def _launch(self, server_command, gpu_layers, timeout):
+        import httpx
+
         self._alias = f"inquiry-loop-{uuid4().hex}"
         key = uuid4().hex
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -69,6 +91,8 @@ class LlamaModel:
             "--ctx-size", str(self.max_context_tokens), "--gpu-layers", str(gpu_layers), "--no-context-shift",
             "--log-verbosity", "2",
         ]
+        if self.reasoning_budget is not None:
+            command.extend(["--reasoning-budget", str(self.reasoning_budget)])
         with tempfile.TemporaryFile() as log:
             try:
                 self._process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
@@ -79,14 +103,14 @@ class LlamaModel:
                 )
                 self._wait_until_ready(timeout)
             except RuntimeError as exc:
-                self.close()
+                self._stop_server()
                 log.seek(max(0, log.seek(0, os.SEEK_END) - 2048))
                 detail = log.read().decode(errors="replace").strip()
                 if detail:
                     raise RuntimeError(f"{exc}\nllama-server: {detail.replace(key, '[redacted]')}") from exc
                 raise
             except BaseException:
-                self.close()
+                self._stop_server()
                 raise
 
     def _wait_until_ready(self, timeout):
@@ -146,7 +170,45 @@ class LlamaModel:
                         and prompt + generated >= self.max_context_tokens - 1)
         return False
 
-    def respond(self, messages, *, allow_tools=True):
+    def _token_limit_error(self, message, body):
+        usage = body.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        prompt = usage.get("prompt_tokens")
+        generated = usage.get("completion_tokens")
+        error = body.get("error")
+        if type(prompt) is not int and isinstance(error, dict):
+            prompt = error.get("n_prompt_tokens")
+        return ModelTokenLimitError(
+            message,
+            prompt_tokens=prompt if type(prompt) is int and prompt >= 0 else None,
+            completion_tokens=generated if type(generated) is int and generated >= 0 else None,
+            max_tokens=self.max_tokens,
+            context_size=self.max_context_tokens,
+        )
+
+    def respond(self, messages, *, allow_tools=True, cancellation=None):
+        if cancellation is not None:
+            cancellation.check()
+        if self._restart_required:
+            self._launch(*self._launch_args)
+            self._restart_required = False
+        if cancellation is None:
+            return self._respond(messages, allow_tools)
+        try:
+            with cancellation.interrupt_with(self._abort_completion):
+                return self._respond(messages, allow_tools)
+        finally:
+            if self._restart_required:
+                self._stop_server()
+            cancellation.check()
+
+    def _abort_completion(self):
+        # This process is private to the model. Terminating it also stops GPU work.
+        if self._process is not None:
+            self._restart_required = True
+            self._process.kill()
+
+    def _respond(self, messages, allow_tools):
         self.last_stats = {}
         if self._process is None or self._process.poll() is not None:
             raise RuntimeError("llama-server is not running.")
@@ -168,8 +230,9 @@ class LlamaModel:
                     if not self._context_exceeded(reply, result):
                         break
             if self._context_exceeded(reply, result):
-                raise ValueError("The current request and its tool results exceed the llama.cpp context window. "
-                                 "Narrow the task or increase LLAMA_CONTEXT_SIZE.")
+                raise self._token_limit_error(
+                    "The current request and its tool results exceed the llama.cpp context window. "
+                    "Narrow the task or increase LLAMA_CONTEXT_SIZE.", result)
         if not reply.is_success:
             raise RuntimeError(f"llama-server rejected the completion (HTTP {reply.status_code}). "
                                "Check the model's chat template and context budget.")
@@ -180,8 +243,9 @@ class LlamaModel:
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
             raise ValueError("llama-server returned an invalid chat completion. No tool was executed.") from exc
         if finish == "length":
-            raise ValueError("llama-server reached its output or context limit. "
-                             "Partial text and tool calls were discarded. Adjust LLAMA_MAX_TOKENS or LLAMA_CONTEXT_SIZE.")
+            raise self._token_limit_error(
+                "llama-server reached its output or context limit. Partial text and tool calls were discarded. "
+                "Adjust LLAMA_MAX_TOKENS or LLAMA_CONTEXT_SIZE.", result)
         try:
             text = message.get("content")
             calls = message.get("tool_calls")
@@ -211,7 +275,7 @@ class LlamaModel:
                                    speed_kind="generation")
         return ModelResponse.from_parts(valid_calls, text or "", self.last_stats, finish)
 
-    def close(self):
+    def _stop_server(self):
         client, self._client = self._client, None
         process, self._process = self._process, None
         try:
@@ -225,6 +289,13 @@ class LlamaModel:
                 except subprocess.TimeoutExpired:
                     process.kill()
                     process.wait()
+
+    def close(self):
+        self._restart_required = False
+        try:
+            self._stop_server()
+        finally:
+            self._cache_lease.close()
 
 
 def _validate_calls(calls):

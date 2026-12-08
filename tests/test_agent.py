@@ -83,6 +83,25 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(result["bytes_written"], len(path.read_bytes()))
             self.assertEqual(path.read_text(), "é🙂\n")
 
+    def test_write_file_replaces_unique_excerpt_and_preserves_line_endings(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "draft.txt"
+            original = b"Heading\r\nOld\r\nText\r\nFooter\r\n"
+            path.write_bytes(original)
+            result = agent.write_file(str(path), "New\nLines", old_text="Old\nText")
+            self.assertEqual(path.read_bytes(), b"Heading\r\nNew\r\nLines\r\nFooter\r\n")
+            self.assertEqual(result["bytes_written"], len(path.read_bytes()))
+
+    def test_write_file_rejects_missing_or_repeated_excerpt_without_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "draft.txt"
+            original = b"before before\n"
+            path.write_bytes(original)
+            for excerpt in ("", "missing", "before"):
+                with self.subTest(excerpt=excerpt), self.assertRaises(ValueError):
+                    agent.write_file(str(path), "after", old_text=excerpt)
+                self.assertEqual(path.read_bytes(), original)
+
     @unittest.skipUnless(os.name == "posix", "uses /dev/zero")
     def test_infinite_output_is_stopped(self):
         result = agent.run_shell("cat /dev/zero")

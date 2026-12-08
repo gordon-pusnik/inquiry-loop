@@ -152,6 +152,22 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.store.runs(second.session_id)[0]['id'], second.run_id)
         self.assertTrue(self.store.events(second.run_id))
 
+    def test_custom_session_title_survives_first_run_even_if_it_matches_default(self):
+        sid = self.runner.new()
+        for prefix, title in ((sid, "  "), ("", "A title"), (sid, "Line one\nLine two")):
+            with self.subTest(prefix=prefix, title=title), self.assertRaises(ValueError):
+                self.store.rename_session(prefix, title)
+        self.assertEqual(self.store.rename_session(sid[:12], "  New session  "), (sid, "New session"))
+        result = self.run_task(request="This should not become the title")
+        before = self.store.get_session(sid)
+        self.assertEqual(before["title"], "New session")
+        self.store.rename_session(sid, "A different title")
+        after = self.store.get_session(sid)
+        self.assertEqual(after["title"], "A different title")
+        self.assertEqual(after["history_json"], before["history_json"])
+        self.assertEqual(after["updated_at"], before["updated_at"])
+        self.assertEqual(self.store.runs(sid)[0]["id"], result.run_id)
+
     def test_delete_all_is_atomic_if_a_target_is_locked(self):
         first = self.run_task(request='first')
         self.runner.new()
@@ -221,7 +237,7 @@ class SessionTests(unittest.TestCase):
             db.execute('INSERT INTO events VALUES(?,?,?,?,?)',
                        (1, 'legacy-run', 'date', 'run_finished', '{}'))
         with contextlib.closing(SessionStore(path)) as migrated:
-            self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 3)
+            self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 4)
             runner = SessionRunner(migrated, 'mlx', 'test-model', 'legacy-session')
             self.assertEqual(runner.mode, 'code')
             self.assertEqual(json.loads(migrated.get_session(runner.sid)['history_json']), checkpoint)
@@ -270,6 +286,33 @@ class SessionTests(unittest.TestCase):
         self.assertIn('Unknown command', output.getvalue())
         model.close.assert_called_once()
 
+    def test_cli_code_mode_saves_a_model_requested_edit(self):
+        path = Path(self.directory.name) / "draft.txt"
+        path.write_text("Keep this. Change this.\n")
+        model = Model([ModelResponse([tool("write_file", path=str(path), old_text="Change this.",
+                                           content="Edited.")], ""), ModelResponse([], "Saved.")])
+        with (patch('inquiry_loop.cli.create_model', return_value=model),
+              patch('builtins.input', side_effect=['/code', 'Edit the draft', '/quit']),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(cli.main(['--llm=mlx', '--db', str(self.path), '--interactive']), 0)
+        self.assertEqual(path.read_text(), "Keep this. Edited.\n")
+
+    def test_cli_tool_call_toggle_hides_steps_but_keeps_tools_and_traces(self):
+        model = Model([ModelResponse([tool()], ""), ModelResponse([], "Done.")] * 2)
+        list_dir = Mock(return_value={"entries": []})
+        commands = ["/tool_calls off", "Hidden run", "/tool_calls on", "Visible run", "/quit"]
+        with (patch("inquiry_loop.cli.create_model", return_value=model),
+              patch.dict(agent.TOOLS, {"list_dir": list_dir}),
+              patch("builtins.input", side_effect=commands), contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["--llm=mlx", "--db", str(self.path), "--interactive"]), 0)
+        hidden, visible = output.getvalue().split("Tool calls: on")
+        self.assertNotIn("[step 1]", hidden)
+        self.assertIn("[step 1] list_dir", visible)
+        self.assertEqual(list_dir.call_count, 2)
+        session, = self.store.list_sessions()
+        for run in self.store.runs(session["id"]):
+            self.assertIn("tool_result", [event["kind"] for event in self.store.events(run["id"])])
+
     def test_cli_resume_command_and_flag_wait_for_new_input(self):
         result = self.run_task(request='original')
         for arguments, commands in ((['--resume', result.session_id], ['/quit']),
@@ -302,6 +345,16 @@ class SessionTests(unittest.TestCase):
         self.assertIn('Session ID not found', output.getvalue())
         self.assertEqual([session['title'] for session in self.store.list_sessions()], ['fresh after all'])
         model.close.assert_called_once()
+
+    def test_cli_renames_a_session_and_lists_the_new_title(self):
+        first = self.run_task()
+        output = io.StringIO()
+        commands = [f'/session {first.session_id[:12]} rename "Alex\'s research"', '/sessions', '/quit']
+        with (patch('inquiry_loop.cli.create_model', return_value=Model()),
+              patch('builtins.input', side_effect=commands), contextlib.redirect_stdout(output)):
+            self.assertEqual(cli.main(['--llm=mlx', '--db', str(self.path), '--interactive']), 0)
+        self.assertIn(f"Renamed session {first.session_id} to Alex's research.", output.getvalue())
+        self.assertIn(f"{first.session_id}  mlx / test-model  [code] Alex's research", output.getvalue())
 
     def test_failed_cli_request_exits_nonzero_and_saves_failure(self):
         model = Model([ValueError('bad output')])

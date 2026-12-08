@@ -37,7 +37,7 @@ class ResearchTests(unittest.TestCase):
             outputs.append(research.run_research(QUESTION, model, judge=judge, search_fn=search,
                                                  context=context, metrics=metrics, as_of="2025-08-05"))
             prompts.append(model.respond.call_args.args[0])
-            search.assert_called_once_with(QUESTION, max_results=5, provider="tavily")
+            search.assert_called_once_with(QUESTION, max_results=8, provider="tavily")
             self.assertEqual(context.status, RunStatus.COMPLETED)
             self.assertEqual(context.messages[0]["content"], "private prior turn")
             self.assertEqual(metrics.calls, 1)
@@ -65,10 +65,57 @@ class ResearchTests(unittest.TestCase):
         judge.assert_not_called()
         model.respond.assert_not_called()
 
+    def test_live_search_filters_dead_links_before_jev_and_citations(self):
+        dead = {**GPT_NAMES, "url": "https://example.org/missing"}
+        sources = [{**GPT_NAMES, "url": f"https://example.org/source/{index}"} for index in range(1, 6)]
+        observation = {"status": "ok", "results": [dead, *sources]}
+        judgment = Mock(return_value={"status": "error", "error_code": "timeout"})
+        model = Mock()
+        model.respond.return_value = ModelResponse([], "The announcement names two models [S5].", {})
+        trace = Mock()
+        with (patch.object(research, "search", return_value=observation) as search,
+              patch.object(research, "excluded_source_links", return_value={dead["url"]: "HTTP 404"}) as check):
+            answer = research.run_research(QUESTION, model, judge=judgment, context=RunContext(emit=trace))
+        search.assert_called_once_with(QUESTION, max_results=8, provider="tavily")
+        check.assert_called_once_with([row["url"] for row in observation["results"]])
+        self.assertEqual([row["url"] for row in judgment.call_args.args[2]], [row["url"] for row in sources])
+        self.assertNotIn(dead["url"], str(model.respond.call_args))
+        self.assertNotIn(dead["url"], answer)
+        self.assertIn(sources[-1]["url"], answer)
+        trace.assert_any_call("source_links_filtered", {
+            "attempt": 1, "excluded": {dead["url"]: "HTTP 404"},
+            "message": "Skipped 1 unavailable research source.",
+        })
+
+    def test_cli_tool_call_toggle_hides_search_steps_and_skipped_sources(self):
+        dead = {**GPT_NAMES, "url": "https://example.org/missing"}
+        model = Mock()
+        model.respond.return_value = ModelResponse([], "The announcement names two models [S1].", {})
+        judge = Mock(configured=True)
+        judge.judge.return_value = {
+            "status": "ok", "label": "supported", "probabilities": {"supported": 0.9}, "model": "jev-test",
+        }
+        commands = ["/research", "/tool_calls off", QUESTION, "/tool_calls on", QUESTION, "/quit"]
+        with (patch.object(research, "search", return_value={"status": "ok", "results": [dead, GPT_NAMES]}) as search,
+              patch.object(research, "excluded_source_links", return_value={dead["url"]: "HTTP 404"}),
+              patch("inquiry_loop.providers.jev_eng.JevClient", return_value=judge),
+              patch("builtins.input", side_effect=commands), contextlib.redirect_stdout(io.StringIO()) as output):
+            cli.run_interactive(model, backend="openai")
+        hidden, visible = output.getvalue().split("Tool calls: on")
+        self.assertNotIn("[step 1]", hidden)
+        self.assertNotIn("Skipped 1 unavailable research source", hidden)
+        self.assertIn("Jev evidence check (shadow) — supported", hidden)
+        self.assertIn("[step 1] search_web", visible)
+        self.assertIn("Skipped 1 unavailable research source", visible)
+        self.assertEqual(search.call_count, 2)
+        self.assertEqual(judge.judge.call_count, 2)
+
     def test_synthesis_rejects_unknown_citations_urls_and_tool_calls(self):
         model = Mock()
         search = Mock(return_value=OBSERVATION)
-        for text in ("No citations", "Wrong source [S2].", "[S1] https://example.org", "[S1] [other](/tmp)"):
+        for text in ("No citations", "Wrong source [S2].", "[S1, S2].", "[S1] https://example.org",
+                     "[S1] [other](/tmp)", "Valid citation [S1].\n\n[other]: /tmp",
+                     "Valid citation [S1].\n\n[S1, S1]: /tmp"):
             with self.subTest(text=text), self.assertRaisesRegex(ValueError, "citation IDs"):
                 model.respond.return_value = ModelResponse([], text, {})
                 research.run_research(QUESTION, model, search_fn=search)
@@ -188,7 +235,7 @@ class ResearchTests(unittest.TestCase):
                 second_settings = json.loads(store.events(resumed["id"])[0]["payload_json"])["settings"]
                 self.assertEqual(first_settings, {"evidence_check": "enforce", "supported_cutoff": 0.60})
                 self.assertEqual(second_settings, {"evidence_check": "shadow"})
-        self.assertIn("Mode: research (shadow)", output.getvalue())
+        self.assertIn("Mode: research (shadow, threshold: n/a)", output.getvalue())
         self.assertNotIn(QUESTION, str(model.respond.call_args_list[1]))
 
 

@@ -82,13 +82,32 @@ def search_file(path: str, query: str, max_results: int = 10) -> Dict[str, Any]:
             "scan_truncated": scan_truncated, "scanned_characters": len(text)}
 
 
-def write_file(path: str, content: str) -> Dict[str, Any]:
-    with open(path, "w", encoding="utf-8", newline="") as f:
-        f.write(content)
-    return {"path": path, "bytes_written": len(content.encode("utf-8"))}
+def write_file(path: str, content: str, *, old_text: str | None = None) -> Dict[str, Any]:
+    """Save UTF-8 text, or replace one exact match in an existing file."""
+    if old_text is None:
+        data = content.encode("utf-8")
+        with open(path, "wb") as f:
+            f.write(data)
+    else:
+        if not isinstance(old_text, str) or not old_text:
+            raise ValueError("old_text must be a nonempty string.")
+        with open(path, "r+b") as f:
+            original = f.read().decode("utf-8")
+            # read_file presents CRLF as LF. Keep the file's line endings on save.
+            if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
+                old_text = old_text.replace("\r\n", "\n").replace("\n", "\r\n")
+                content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+            start = original.find(old_text)
+            if start < 0 or original.find(old_text, start + 1) >= 0:
+                raise ValueError("old_text must match exactly once. Read the file again and use a unique excerpt.")
+            data = (original[:start] + content + original[start + len(old_text):]).encode("utf-8")
+            f.seek(0)
+            f.write(data)
+            f.truncate()
+    return {"path": path, "bytes_written": len(data)}
 
 
-def run_shell(command: str) -> Dict[str, Any]:
+def run_shell(command: str, *, cwd=None, env=None) -> Dict[str, Any]:
     allowed = {"ls", "cat", "wc", "head", "tail", "echo", "pwd", "date", "mkdir", "git"}
     try:
         argv = shlex.split(command)
@@ -105,7 +124,10 @@ def run_shell(command: str) -> Dict[str, Any]:
     # concurrently, retaining bounded previews and stopping excessive output.
     output: Dict[str, str] = {}
     output_limit_exceeded = threading.Event()
-    with subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL,
+    options = {} if cwd is None else {"cwd": cwd}
+    if env is not None:
+        options["env"] = env
+    with subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, **options,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         def collect(stream, name: str, limit: int) -> None:
             decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
@@ -218,10 +240,14 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Write text to a file (creates or overwrites).",
+            "description": "Save UTF-8 text to a file. For an edit, provide old_text and content to replace one exact match. Without old_text, content becomes the complete file.",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string", "description": "Replacement text, or complete file contents if old_text is omitted"},
+                    "old_text": {"type": "string", "description": "Optional existing text that must occur exactly once"},
+                },
                 "required": ["path", "content"],
             },
         },
@@ -276,10 +302,12 @@ def _read_scope_note(reads) -> str:
 
 
 def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = True,
-              metrics: RequestMetrics | None = None, context: RunContext | None = None) -> str:
+              metrics: RequestMetrics | None = None, context: RunContext | None = None, *,
+              tools=None) -> str:
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
     context = context if context is not None else RunContext()
+    tools = TOOLS if tools is None else tools
     messages: List[Dict[str, Any]] = [
         {
             "role": "system",
@@ -288,6 +316,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 "Call one tool at a time, use its result, and answer only when the task is done. "
                 "Before your final answer, review the original request and all tool observations. "
                 "Saved conversation observations may be stale; verify current file contents before making changes. "
+                "When asked to change a file, read the relevant text and use write_file to save the requested edit. "
+                "Use old_text for a targeted edit and only report a saved change after the write succeeds. "
                 "Report the result of every part the user requested, including earlier results, not just the last tool's result. "
                 "Use clear Markdown headings for separate requested results, bullet lists for directory entries, "
                 "and properly closed fenced code blocks only when the user asks to see file contents. "
@@ -322,7 +352,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         prompt = messages if history_offset == 1 else [messages[0], *messages[history_offset:]]
         context.emit('model_started', {'step': step + 1, 'message_count': len(prompt)})
         model_started = time.monotonic()
-        raw_response = model.respond(context.model_messages(model, prompt))
+        raw_response = context.respond(model, context.model_messages(model, prompt))
         response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
         omitted = response.stats.get("history_messages_omitted") if isinstance(response.stats, dict) else None
         if type(omitted) is int and 0 < omitted <= len(context.previous_messages) + 1 - history_offset:
@@ -344,6 +374,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             return context.finish(status, f"Stopped: reached {reason} without an answer; no further tools were executed." + _read_scope_note(reads), messages)
 
         for raw_call in tool_calls:
+            context.check_cancelled()
             call = _normalize(raw_call)
             context.emit('tool_started', {'step': step + 1, 'call': call})
             tool_started = time.monotonic()
@@ -355,7 +386,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             else:
                 observation = None
 
-            if call["name"] not in TOOLS and observation is None:
+            if call["name"] not in tools and observation is None:
                 args, observation = {}, {"error": f"unknown tool: {call['name']}"}
             if verbose:
                 display_args = args
@@ -364,8 +395,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     display_args = {"path": args["path"]} if isinstance(args, dict) and "path" in args else {}
                 print(f"[step {step + 1}] {call['name']}({display_args})", flush=True)
             if observation is None:
+                context.check_cancelled()
                 try:
-                    observation = TOOLS[call["name"]](**args)
+                    observation = tools[call["name"]](**args)
                 except Exception as exc:  # a failed tool is an observation, not a crash
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
 
@@ -385,7 +417,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 if observation["eof"]:
                     coverage["end"] = end
             if not failed and call["name"] == "write_file":
-                path = os.path.realpath(args["path"])
+                path = os.path.realpath(observation["path"])
                 if path in reads:
                     reads[path] = {"ranges": [], "end": None}
 

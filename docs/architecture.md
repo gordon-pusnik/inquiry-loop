@@ -1,20 +1,20 @@
 # Architecture
 
-The CLI offers two inference workflows. The **general agent** follows a propose → execute → observe loop for tasks such as reading files, searching source code, and looking up web sources. **Research mode** searches Tavily and asks the selected LLM for a cited answer. TypeSafe Jev assesses evidence coverage in shadow mode by default; opt-in enforcement can use that judgment to run one focused follow-up search. Both workflows share the model adapters and session store.
+The CLI and local FastAPI web app share the chat, general agent, and research workflows. Tool-free chat uses one model call per turn. The **general agent** follows a propose → execute → observe loop for tasks such as reading files, searching source code, and looking up web sources. **Research mode** searches Tavily and asks the selected LLM for a cited answer. TypeSafe Jev assesses evidence coverage in shadow mode by default; opt-in enforcement can use that judgment to run one focused follow-up search. Both workflows share the model adapters and session store.
 
 ```mermaid
 flowchart TD
-    CLI["Python CLI: single request or interactive"]
-    CLI --> Agent["General agent loop"]
-    CLI --> Research["Research workflow"]
-    CLI -->|"/search and /download"| Hub["Hugging Face Hub"]
+    Clients["Python CLI and FastAPI web app"]
+    Clients --> Agent["General agent loop"]
+    Clients --> Research["Research workflow"]
+    Clients -->|"/search and /download"| Hub["Hugging Face Hub"]
     Hub -->|Weights and model files| Cache[("Local Hugging Face cache")]
 
     Agent -->|Request tool| Tools["File, command, and web tools"]
     Tools -->|Return observation| Agent
     Tools -->|Default web search| Web["Tavily Search API"]
     Agent <--> Models["OpenAI, MLX-LM, llama.cpp, Strata, AirLLM, and offline stub"]
-    Agent -->|Final answer| Output["Terminal: answer, evidence judgment when available, and timing"]
+    Agent -->|Final answer| Output["Answer, evidence judgment when available, and run metrics"]
 
     Research -->|Initial search| Tavily["Tavily Search API"]
     Tavily -->|Up to five usable excerpts| Evidence["Question and source excerpts"]
@@ -26,10 +26,10 @@ flowchart TD
     Jev -.->|Enforce mode: low coverage| Followup["Plan one focused follow-up"]
     Followup -->|If valid and distinct| Tavily
 
-    CLI -.->|Run events and completed history| SQLite[("Local SQLite session store")]
+    Clients -.->|Run events and completed history| SQLite[("Local SQLite session store")]
 ```
 
-The Python application controls tool execution and request budgets. Research uses one Tavily search in `off` and `shadow` modes; in `enforce` mode Python can authorize one additional search, never a loop. Only the general agent executes model tool calls. Research validates citation IDs against the retained links; it does not verify that each link supports the claim. Tavily and TypeSafe are called through HTTP APIs, not MCP.
+The Python application controls tool execution and request budgets. Research uses one Tavily search in `off` and `shadow` modes; in `enforce` mode Python can authorize one additional search, never a loop. Only the general agent executes model tool calls. Research drops confirmed dead links before evidence selection and validates citation IDs against the retained links. Jev assesses evidence coverage for the question. Tavily and TypeSafe are called through HTTP APIs, not MCP.
 
 The llama.cpp adapter starts a loopback server for the selected GGUF, sends chat completions to it, and stops the process when the session closes. The shared agent loop executes any tools the model requests. [llama.cpp setup](cli.md#local-gguf-models-with-llamacpp)
 
@@ -42,6 +42,7 @@ The interactive `/search` and `/download` commands call Hugging Face through its
 | [`agent.py`](../agent.py) | Root launcher; use `python3 agent.py`. |
 | [`inquiry_loop/cli.py`](../inquiry_loop/cli.py), [`inquiry_loop/agent.py`](../inquiry_loop/agent.py) | Argument parsing, backend selection, interactive sessions, and the general agent loop and tools. |
 | [`inquiry_loop/engine.py`](../inquiry_loop/engine.py) | Shared backend construction and tool-free text chat for product callers. |
+| [`inquiry_loop/actions.py`](../inquiry_loop/actions.py), [`inquiry_loop/web/`](../inquiry_loop/web/) | Shared workflow setup and model actions, plus the local FastAPI service and browser UI. |
 | [`inquiry_loop/research.py`](../inquiry_loop/research.py) | Bounded search and cited synthesis, with optional Jev evidence checks. |
 | [`inquiry_loop/request_metrics.py`](../inquiry_loop/request_metrics.py), [`inquiry_loop/response_types.py`](../inquiry_loop/response_types.py) | Token-throughput reporting and shared model response types. |
 | [`inquiry_loop/session_store.py`](../inquiry_loop/session_store.py), [`inquiry_loop/paths.py`](../inquiry_loop/paths.py) | SQLite sessions, execution events, checkpoints and process locks; shared repository paths. `.env` and `.agent/` stay at the root. |
@@ -54,4 +55,4 @@ The interactive `/search` and `/download` commands call Hugging Face through its
 
 The incident workflows are benchmark-only: they replay frozen evidence, not live incidents. See the [benchmark guide](benchmarks.md) for module entry points and results.
 
-See the [product architecture and milestones](../PRODUCT_MILESTONES.md) for the FastAPI service and worker design.
+The browser service runs the shared Python workflows in one native inference thread and streams run events over a same-origin connection. It uses a separate SQLite database by default and checks that Code tools operate within the configured workspace. See the [web guide](web.md).

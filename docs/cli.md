@@ -1,6 +1,6 @@
 # CLI guide
 
-Run these commands from the repository root. See the [quickstart](../README.md#quickstart) for installation, or run `python3 agent.py --help` for all options.
+Run these commands from the repository root. See the [Getting Started](../README.md#getting-started) for installation, or run `python3 agent.py --help` for all options.
 
 ## Configuration
 
@@ -25,6 +25,8 @@ python3 agent.py --llm=mlx --interactive
 
 The general agent can use `list_dir`, `read_file`, `search_file`, `write_file`, `run_shell`, and `search_web`. File reads return a continuation offset for large files. The CLI reports partial inspection when the recorded reads leave gaps. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default run budget is 16 model responses, including the final answer. Use `--max-steps` to change it.
 
+In `/code` mode, ask the agent to edit a file and save it. The `write_file` tool can replace one exact excerpt by supplying `old_text` and the replacement `content`. An absent or repeated excerpt leaves the file untouched. With only `path` and `content`, the tool saves a complete UTF-8 file.
+
 To check search by itself or ask the general agent for sources, run:
 
 ```bash
@@ -42,10 +44,13 @@ One-shot `--research` requires a standalone question and a real synthesis backen
 
 ```text
 You> /research
+Research mode (evidence check: shadow, threshold: n/a). Enter a standalone public question.
 You> What is the capital of Canada?
 ```
 
 Jev shadow checking runs by default. A line such as `Jev evidence check (shadow) — supported (72%, jev-1.14.0)` appears below the answer. The percentage is Jev’s probability for the evidence-coverage label, not the probability that the answer is correct. Use `--research --evidence-check off` or interactive `/research off` to skip Jev.
+
+Use `/research shadow 0.5` to compare Jev’s probability for `supported` with a 50% threshold. The CLI reports the comparison alongside Jev’s original verdict. Shadow mode still uses one search and the baseline synthesis.
 
 To opt into one focused follow-up search:
 
@@ -54,9 +59,13 @@ python3 agent.py --research --evidence-check enforce --evidence-threshold 0.60 \
   'Which gpt-oss models were announced, and when did they become available?'
 ```
 
-In an interactive session, use `/research enforce` or `/research enforce 0.65`. The provisional cutoff is `0.60` unless overridden. Enforcement considers a follow-up when Jev returns `partial`, `insufficient`, `supported` below the cutoff, or when Tavily returns no usable excerpts. The model proposes one query targeting the evidence gap. Python rejects invalid or repeated queries, merges up to five new usable excerpts without duplicating URLs, and rechecks only if usable evidence was added. The CLI shows why it searched again and any available before-and-after judgments. The synthesis prompt asks the model to separate supported findings from what remains unresolved.
+In an interactive session, use `/research enforce` or `/research enforce 0.65`. The provisional cutoff is `0.60` unless overridden. Enforcement considers a follow-up when Jev returns `partial`, `insufficient`, `supported` below the cutoff, or when Tavily returns no usable excerpts. The model proposes one query targeting the evidence gap. Python rejects invalid or repeated queries, merges up to five new usable excerpts without duplicating URLs, and rechecks if the usable evidence changes. The CLI shows why it searched again and any available before-and-after judgments. The synthesis prompt asks the model to separate supported findings from what remains unresolved.
 
-A Jev error alone never triggers a search; coverage is reported as unassessed. An unsuccessful follow-up leaves the initial excerpts available. Enforcement is capped at two searches, two Jev checks, and two LLM calls. With `--max-steps 1`, it reserves the single model call for the answer. Enforcement is not yet validated to improve citation support on held-out questions; see the [Jev research plan](plans/JEV_RESEARCH_PLAN.md).
+Research checks candidate source URLs before sending excerpts to Jev or the model. It drops links that return HTTP 404 or 410, including after a redirect. A short timeout or other inconclusive response keeps the source eligible. Links can still change after the check.
+
+Research expands comma-separated citations such as `[S1, S2]` to `[S1] [S2]` and allows punctuation after inline citations. Each ID must refer to a retrieved source. Inquiry Loop builds the source links from the retrieved URLs. Enforce accepts the follow-up plan as raw JSON or as one fenced JSON block with no surrounding prose. The same query validation applies to both forms.
+
+A Jev error alone never triggers a search; coverage is reported as unassessed. An unsuccessful follow-up leaves the initial excerpts available. Enforcement is capped at two searches, two Jev checks, and two LLM calls. With `--max-steps 1`, it reserves the single model call for the answer. Enforcement is not yet validated to improve citation support on held-out questions; see the [benchmark guide](benchmarks.md#search-and-research).
 
 ## Interactive sessions
 
@@ -66,18 +75,23 @@ Use the Left and Right arrow keys to move within a question before submitting it
 | --- | --- |
 | `/models openai\|mlx\|llama [TERM]` | List OpenAI project model IDs or cached local models. Optionally filter the results. |
 | `/model NUMBER` | Select an entry from the latest successful `/models` list. |
+| `/model delete NUMBER` | Preview and confirm deletion of one MLX or GGUF entry from the latest local model list. |
+| `/model delete retry` | Review and retry a deletion that removed only part of the previewed file set. |
+| `/model unload` | Close the resident local model, including one retained while OpenAI is active. |
 | `/model openai MODEL_ID` | Select a specific model ID on the configured OpenAI API project. |
 | `/model mlx SNAPSHOT_PATH` or `/model llama GGUF_PATH` | Load a local snapshot or GGUF. Quote paths containing spaces. |
 | `/model openai\|mlx\|llama` | Switch to that engine's configured model and keep the active research settings. |
 | `/effort [low\|medium\|high\|max]` | Show or set reasoning effort for a supported OpenAI model. |
+| `/tool_calls on\|off` | Show or hide tool activity and skipped-source notices in the current CLI process. Defaults to on. |
 | `/chat` | Enter text chat and restore its conversation for the current model. Chat makes a single model call per turn and uses no tools. |
 | `/code` | Enter the general agent and restore its tool-using conversation. This is the default at launch. |
 | `/search [--mlx\|--gguf] TERM` | Find up to five local models on Hugging Face. |
 | `/download OWNER/REPO [FILENAME]` | Cache a model snapshot or selected file and print its load command when available. |
-| `/status` | Show the active engine, model, cached revision where available, mode, and reasoning effort. Works with `--no-trace`. |
-| `/research [off\|shadow\|enforce [threshold]]` | Switch to research in the current session. With no argument, use `shadow`. |
+| `/status` | Show the active engine, model, cached revision where available, mode, and reasoning effort. In research mode, include the evidence setting and threshold, for example `Mode: research (enforce, threshold: 0.65)`. The threshold is `n/a` in off mode and in shadow mode without an explicit threshold. Works with `--no-trace`. |
+| `/research [off\|shadow [threshold]\|enforce [threshold]]` | Switch to research in the current session. With no argument, use `shadow`. |
 | `/new` | Start a clean session in the general agent mode while keeping the model loaded. |
 | `/sessions` | List saved sessions and backend identities. |
+| `/session ID rename "TITLE"` | Rename a saved session by full ID or unique prefix. |
 | `/session delete ID` | Delete one saved session by full ID or unique prefix, including its runs and trace events. |
 | `/session delete all` | Delete every saved session and its traces from the current database. |
 | `/resume ID` | Restore a completed conversation checkpoint using a full session ID or unique prefix. |
@@ -102,6 +116,8 @@ Use `/model` to switch without exiting. It keeps the current mode. An engine nam
 The default database is `.agent/sessions.sqlite3`. Use `--db PATH` to choose another location or `--no-trace` to work without persistence. With tracing disabled, mode switches still work and each request starts with fresh history. Resume requires the original backend, model identity, and working directory. It restores the mode and last completed checkpoint without replaying tool calls. Research resumes in shadow mode in a new CLI process. From the command line, use `python3 agent.py --resume ID --interactive`, or give `--resume ID` a follow-up request. Select the original backend and model if they differ from the defaults.
 
 Deletion takes effect immediately. If a session targeted for deletion is running in another process, the command fails and keeps all saved sessions. After you delete the active session, your next request starts a fresh conversation in the current mode.
+
+With `/tool_calls off`, tools continue to run and their events are saved when tracing is enabled. Answers, run outcomes, and Jev verdicts stay visible.
 
 Each run’s timing summary starts with the selected backend (for example, `mlx processed request in …`) and reports elapsed time and tokens per second when available. Interactive mode reports model initialization separately. Local decode speed and API request throughput use different timing bases.
 
@@ -129,7 +145,7 @@ After the final switch you are back in your MLX chat. OpenAI reasoning effort is
 
 ## Find and download models
 
-In an interactive session, `/search TERM` lists up to five Hugging Face model IDs, alternating MLX and GGUF matches ranked by downloads within each format. Use `/search --mlx TERM` or `/search --gguf TERM` to select one format. Use `/download OWNER/REPO` to cache a model by ID. Both commands contact Hugging Face directly. After installing the Python dependencies, run `python3 agent.py --stub --no-trace --interactive` to use them before you have a model.
+In an interactive session, `/search TERM` lists up to five Hugging Face model IDs, alternating MLX and GGUF matches ranked by downloads within each format. Results show estimated VRAM for weights when size metadata is available. The context cache and runtime buffers require additional memory. Use `/search --mlx TERM` or `/search --gguf TERM` to select one format. Use `/download OWNER/REPO` to cache a model by ID. Both commands contact Hugging Face directly. After installing the Python dependencies, run `python3 agent.py --stub --no-trace --interactive` to use them before you have a model.
 
 ```text
 You> /search Qwen3-30B-A3B-Instruct-2507
@@ -141,9 +157,15 @@ You> /models llama Qwen3
 You> /model 1
 ```
 
-A repo with multiple GGUF variants lists filenames so you can select a quantization in the next command. For split GGUFs, the selected variant's shards download together and the load command uses the first shard. Other model repos download as snapshots unless you specify a file. Downloads go to the Hugging Face cache, normally `~/.cache/huggingface/hub`. The local `/models` commands read this cache offline and show complete candidates with their revision and weight size. To use a different cache for downloads and listings, export `HF_HUB_CACHE` before launching the CLI. For a gated repo, request access on Hugging Face and authenticate with `hf auth login`.
+A repo with multiple GGUF variants lists filenames and download sizes in GiB so you can select a quantization in the next command. The size includes all shards for a split variant. If Hugging Face lacks complete size metadata, the CLI prints `size unknown`. The selected variant's shards download together and the load command uses the first shard. Other model repos download as snapshots unless you specify a file. Downloads go to the Hugging Face cache, normally `~/.cache/huggingface/hub`. The local `/models` commands read this cache offline and show complete candidates with their revision and weight size. To use a different cache for downloads and listings, export `HF_HUB_CACHE` before launching the CLI. For a gated repo, request access on Hugging Face and authenticate with `hf auth login`.
 
 After downloading, run the printed `/model` command or pick the model from the cache list. To start a future session with the same snapshot, pass its path with `--llm=llama --model-path PATH` or `--llm=mlx --model-path PATH`. Keep using the original `--llm=mlx --model OWNER/REPO` selection when resuming a legacy session saved with the repository ID.
+
+### Delete a cached model
+
+List local models with `/models mlx` or `/models llama`, then run `/model delete NUMBER`. Check the revision, filenames, and estimated disk space before confirming. For split GGUFs this removes all shards of the selected variant. An MLX snapshot that also contains GGUFs keeps the GGUFs and shared metadata. Cache files referenced by other revisions are preserved. If another Inquiry Loop process has the revision loaded, use `/model unload` there first. Run `/model delete retry` if a deletion reports remaining files.
+
+Deletion applies to the configured Hugging Face cache. Conversations and run traces stay in SQLite. You can resume them after restoring the same model revision. Selecting a configured MLX repository again may download the deleted files.
 
 Outside Inquiry Loop, use `hf models ls --search TERM --filter mlx --limit 5` (or `--filter gguf`) and `hf download OWNER/REPO [FILENAME]`. [Hugging Face CLI guide](https://huggingface.co/docs/huggingface_hub/guides/cli)
 
@@ -160,7 +182,11 @@ Outside Inquiry Loop, use `hf models ls --search TERM --filter mlx --limit 5` (o
 
 For MLX, set `MLX_MODEL` in `.env` or select a model on the command line. The built-in fallback is `mlx-community/Qwen3-4B-4bit`. The example config selects `mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit`. First use may download the selected weights, which are kept in the Hugging Face cache. `MLX_MAX_TOKENS` and `MLX_MAX_CONTEXT_TOKENS` control output and total context. The prompt must fit within the context after reserving the output budget.
 
-For Strata, set `STRATA_BASE_URL` and `STRATA_MODEL` in `.env`, or pass `--base-url` and `--model`. The default endpoint is `http://127.0.0.1:8080/v1`, and the client automatically selects the model when the server lists exactly one. Set `STRATA_API_KEY` if the server requires it. `STRATA_MAX_TOKENS` sets the output budget. See the [Strata integration notes](plans/STRATA_BACKEND_PLAN.md) for details.
+By default, Inquiry Loop asks the MLX chat template to disable thinking. Set `MLX_REASONING_BUDGET=1024` to request thinking and cap it at 1,024 tokens per model call. This requires a model with recognized reasoning delimiters. Set `0` to request no thinking or `-1` to request thinking without a separate cap. Thinking tokens and delimiters share the overall `MLX_MAX_TOKENS` budget.
+
+Set `MLX_TIMEOUT=300` for a five-minute limit on each MLX model call. Inquiry Loop checks the deadline between prompt prefill chunks and generated tokens. An in-flight GPU operation can finish before the timeout takes effect. Model loading and external searches have their own timing. The timeout is disabled by default or with `0`. Restart Inquiry Loop after changing these settings.
+
+For Strata, set `STRATA_BASE_URL` and `STRATA_MODEL` in `.env`, or pass `--base-url` and `--model`. The default endpoint is `http://127.0.0.1:8080/v1`, and the client automatically selects the model when the server lists exactly one. Set `STRATA_API_KEY` if the server requires it. `STRATA_MAX_TOKENS` sets the output budget.
 
 ### OpenAI models and reasoning effort
 
@@ -187,6 +213,10 @@ python3 agent.py --llm=llama --model-path /path/to/model.gguf --research --evide
 Set `LLAMA_MODEL_PATH` in `.env` to omit `--model-path`. Saved sessions use the Hugging Face snapshot path for cached GGUFs and the resolved file path for other GGUFs. Older sessions keyed by the resolved file path can still be resumed with the corresponding model. Set `LLAMA_CONTEXT_SIZE` (default `8192`), `LLAMA_MAX_TOKENS` (default `2048`), `LLAMA_GPU_LAYERS` (default `999`, use `0` for CPU), or `LLAMA_TIMEOUT` (default `300` seconds) to suit the model and hardware.
 
 When a llama.cpp request runs out of context, Inquiry Loop retries with fewer complete prior conversation turns. It keeps the current request and its tool results together and reports how many turns it omitted. The full history stays in the saved session. If the current task alone exceeds the window, narrow the task or increase `LLAMA_CONTEXT_SIZE`.
+
+Set `LLAMA_REASONING_BUDGET=1024` in `.env` to cap thinking per completion on compatible models such as Gemma 4. Thinking uses part of `LLAMA_MAX_TOKENS`, so leave room for the answer. Set `0` to end thinking immediately or `-1` for unrestricted thinking within the overall output limit. Leaving the setting unset uses the server default. This requires a llama.cpp build with `--reasoning-budget`. Restart Inquiry Loop after changing `.env`. The run trace records the configured budget.
+
+When a llama.cpp model call ends at a token limit, the `model_token_limit` trace event records the final attempt's reported prompt and completion token counts and the configured output limit and context size. Counts the server did not report are stored as `null`.
 
 The llama.cpp equivalents of `MLX_MODEL`, `MLX_MAX_TOKENS`, and `MLX_MAX_CONTEXT_TOKENS` are `LLAMA_MODEL_PATH`, `LLAMA_MAX_TOKENS`, and `LLAMA_CONTEXT_SIZE`. For the Qwen3 30B Instruct-2507 model above, download the [Q4_K_M GGUF](https://huggingface.co/bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF/blob/main/Qwen_Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf) to the same Hugging Face cache as the MLX weights.
 

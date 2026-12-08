@@ -11,6 +11,7 @@ import httpx
 
 from inquiry_loop import agent, cli, research
 from inquiry_loop.backends.llama_eng import LlamaModel
+from inquiry_loop.cancellation import Cancellation, RequestCancelled
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.response_types import RunContext, RunStatus
 from inquiry_loop.session_store import SessionStore
@@ -85,6 +86,7 @@ class LlamaTests(unittest.TestCase):
         self.assertIn("tokens per second = 20.00", output.getvalue())
         startup = self.start_server.call_args
         self.assertIn("--jinja", startup.args[0])
+        self.assertNotIn("--reasoning-budget", startup.args[0])
         self.assertNotIn("LLAMA_ARG_HOST", startup.kwargs["env"])
         self.assertFalse(self.http_client.call_args.kwargs["trust_env"])
         self.process.terminate.assert_called_once()
@@ -120,8 +122,12 @@ class LlamaTests(unittest.TestCase):
         calls = [{"type": "function", "id": "call_bad",
                   "function": {"name": "list_dir", "arguments": "not JSON"}}]
         self.replies = [completion("Incomplete", finish="length"), completion(calls=calls, finish="tool_calls")]
+        emit = Mock()
         with self.assertRaisesRegex(ValueError, "output or context limit"):
-            model.respond([])
+            RunContext(emit=emit).respond(model, [])
+        emit.assert_called_once_with("model_token_limit", {
+            "prompt_tokens": 10, "completion_tokens": 4, "max_tokens": 2048, "context_size": 8192,
+        })
         with self.assertRaisesRegex(ValueError, "No tool was executed"):
             model.respond([])
 
@@ -161,8 +167,11 @@ class LlamaTests(unittest.TestCase):
         self.replies = [context_error(), context_error()]
         messages = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "old reply"},
                     {"role": "user", "content": "current"}]
-        with self.assertRaisesRegex(ValueError, "current request and its tool results"):
+        with self.assertRaisesRegex(ValueError, "current request and its tool results") as failure:
             model.respond(messages)
+        self.assertEqual(failure.exception.token_usage, {
+            "prompt_tokens": 8300, "completion_tokens": None, "max_tokens": 2048, "context_size": 8192,
+        })
         self.assertEqual(self.completions[-1]["messages"], messages[-1:])
 
     def test_context_filled_generation_is_retried_but_unrelated_http_400_is_not(self):
@@ -204,13 +213,19 @@ class LlamaTests(unittest.TestCase):
         self.model_path.symlink_to(blob)
         self.replies = [completion("I will remember Juniper."), completion("Juniper.")]
         arguments = ["--llm=llama", "--db", str(self.db_path)]
-        with (patch.dict(os.environ, {"LLAMA_MODEL_PATH": str(self.model_path)}),
+        with (patch.dict(os.environ, {"LLAMA_MODEL_PATH": str(self.model_path), "LLAMA_REASONING_BUDGET": "1024"}),
               patch("builtins.input", side_effect=["/status", "/quit"]),
               contextlib.redirect_stdout(io.StringIO()) as output):
             self.assertEqual(cli.main(arguments + ["Remember Juniper"]), 0)
             with contextlib.closing(SessionStore(self.db_path)) as store:
                 session, = store.list_sessions()
+                run, = store.runs(session["id"])
+                started = store.events(run["id"])[0]
+                self.assertEqual(json.loads(started["payload_json"])["settings"]["reasoning_budget"], 1024)
             self.assertEqual(cli.main(arguments + ["--resume", session["id"], "--interactive", "What did I say?"]), 0)
+        for startup in self.start_server.call_args_list:
+            command = startup.args[0]
+            self.assertEqual(command[command.index("--reasoning-budget") + 1], "1024")
         first, second = self.completions
         self.assertNotEqual(first["model"], second["model"])
         self.assertEqual(session["model"], str(blob.resolve()))
@@ -222,9 +237,45 @@ class LlamaTests(unittest.TestCase):
             {"role": "user", "content": "What did I say?"},
         ])
 
+    def test_reasoning_budget_supports_zero_and_unrestricted(self):
+        for budget in ("0", "-1"):
+            with self.subTest(budget=budget), patch.dict(os.environ, {"LLAMA_REASONING_BUDGET": budget}):
+                LlamaModel(model_path=self.model_path, tool_schemas=[]).close()
+                command = self.start_server.call_args.args[0]
+                self.assertEqual(command[command.index("--reasoning-budget") + 1], budget)
+
+    def test_invalid_reasoning_budget_fails_before_server_launch(self):
+        for budget in ("-2", "invalid"):
+            with self.subTest(budget=budget), patch.dict(os.environ, {"LLAMA_REASONING_BUDGET": budget}):
+                with self.assertRaisesRegex(ValueError, "LLAMA_REASONING_BUDGET must be"):
+                    LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.start_server.assert_not_called()
+
     def test_failed_start_terminates_process_and_closes_http_client(self):
         self.enterContext(patch.object(LlamaModel, "_wait_until_ready", side_effect=RuntimeError("startup failed")))
         with self.assertRaisesRegex(RuntimeError, "startup failed"):
             LlamaModel(model_path=self.model_path, tool_schemas=[])
         self.process.terminate.assert_called_once()
         self.process.wait.assert_called_once_with(timeout=5)
+
+    def test_cancel_kills_private_server_and_next_prompt_reloads(self):
+        model = LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.addCleanup(model.close)
+        cancellation = Cancellation()
+
+        def interrupted(payload):
+            self.assertTrue(cancellation.cancel())
+            self.process.poll.return_value = -9
+            raise RuntimeError("Connection closed.")
+
+        with patch.object(model, "_complete", side_effect=interrupted):
+            with self.assertRaises(RequestCancelled):
+                model.respond([], cancellation=cancellation)
+        self.process.kill.assert_called_once_with()
+        self.assertIsNone(model._process)
+        self.assertIsNone(model._client)
+
+        self.process.poll.return_value = None
+        self.replies = [completion("Next answer")]
+        self.assertEqual(model.respond([]).text, "Next answer")
+        self.assertEqual(self.start_server.call_count, 2)

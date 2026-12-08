@@ -5,6 +5,8 @@ from __future__ import annotations
 from inquiry_loop.response_types import ModelResponse
 
 import copy
+from collections import deque
+from contextlib import ExitStack
 import gc
 import json
 import os
@@ -14,9 +16,52 @@ from time import perf_counter
 from uuid import uuid4
 
 from inquiry_loop.paths import ENV_FILE
+from inquiry_loop.providers.cache_locks import cache_mutation, model_cache_lease
 
 
 DEFAULT_MODEL = "mlx-community/Qwen3-4B-4bit"
+
+
+class _ThinkingSampler:
+    """Force the end of a marked reasoning block once the token budget is spent."""
+
+    def __init__(self, mx, sampler, start, end, budget, inside):
+        self.mx = mx
+        self.sample = sampler
+        self.start = tuple(start)
+        self.end = tuple(end)
+        self.remaining = budget
+        self.inside = inside
+        self.recent = deque(maxlen=max(len(start), len(end)))
+        self.closing = deque()
+
+    def __call__(self, logprobs):
+        if self.inside and self.remaining <= 0:
+            if not self.closing:
+                recent = tuple(self.recent)
+                # Continue a closing marker the model has already started.
+                prefix = next((n for n in range(len(self.end) - 1, 0, -1)
+                               if recent[-n:] == self.end[:n]), 0)
+                self.closing.extend(self.end[prefix:])
+            token = self.closing.popleft()
+            if not self.closing:
+                self.inside = False
+                self.recent.clear()
+            return self.mx.full(logprobs.shape[:-1], token, dtype=self.mx.uint32)
+
+        sampled = self.sample(logprobs)
+        self.recent.append(sampled.item())
+        recent = tuple(self.recent)
+        if self.inside:
+            self.remaining -= 1
+            if recent[-len(self.end):] == self.end:
+                self.remaining += len(self.end)
+                self.inside = False
+                self.recent.clear()
+        elif recent[-len(self.start):] == self.start:
+            self.inside = True
+            self.recent.clear()
+        return sampled
 
 
 class _VisibleText:
@@ -81,6 +126,22 @@ class MLXModel:
         self.max_context_tokens = int(max_context_tokens if max_context_tokens is not None else os.environ.get("MLX_MAX_CONTEXT_TOKENS", "16384"))
         self.prefill_step_size = int(prefill_step_size if prefill_step_size is not None else os.environ.get("MLX_PREFILL_STEP_SIZE", "512"))
         cache_mb = int(cache_limit_mb if cache_limit_mb is not None else os.environ.get("MLX_CACHE_LIMIT_MB", "512"))
+        budget = os.environ.get("MLX_REASONING_BUDGET")
+        budget_error = "MLX_REASONING_BUDGET must be -1 or a nonnegative integer below MLX_MAX_TOKENS."
+        try:
+            self.reasoning_budget = int(budget) if budget is not None else None
+        except ValueError:
+            raise ValueError(budget_error) from None
+        if self.reasoning_budget is not None and not -1 <= self.reasoning_budget < self.max_tokens:
+            raise ValueError(budget_error)
+        self.enable_thinking = self.reasoning_budget not in (None, 0)
+        timeout_error = "MLX_TIMEOUT must be a nonnegative integer number of seconds."
+        try:
+            self.timeout_seconds = int(os.environ.get("MLX_TIMEOUT", "0"))
+        except ValueError:
+            raise ValueError(timeout_error) from None
+        if self.timeout_seconds < 0:
+            raise ValueError(timeout_error)
         if not 0 < self.max_tokens < self.max_context_tokens or self.prefill_step_size <= 0 or cache_mb < 0:
             raise ValueError("Require 0 < MLX_MAX_TOKENS < MLX_MAX_CONTEXT_TOKENS, positive prefill size, and nonnegative cache limit.")
         self.model_id = model or os.environ.get("MLX_MODEL") or DEFAULT_MODEL
@@ -93,6 +154,7 @@ class MLXModel:
             import mlx.core as mx
             from mlx_lm import load, stream_generate
             from mlx_lm.sample_utils import make_sampler
+            from mlx_lm.utils import _download
         except (ImportError, RuntimeError) as exc:
             raise RuntimeError(f"Cannot initialize MLX-LM: {exc}. Install mlx-lm in this Python environment and run with Metal GPU access.") from exc
         self.mx = mx
@@ -101,11 +163,18 @@ class MLXModel:
         self.tool_schemas = tool_schemas
         self.model = self.tokenizer = None
         self.last_stats = {}
+        self._cache_lease = ExitStack()
         self._previous_cache_limit = mx.set_cache_limit(cache_mb * 1024 * 1024)
         try:
-            # Explicit repository selection may download weights on first use.
-            # MLX's native quantized loader is used, not AirLLM's layer loader.
-            self.model, self.tokenizer, config = load(self.model_id, return_config=True)
+            path = Path(self.model_id)
+            if path.exists():
+                self._cache_lease.enter_context(model_cache_lease(path, directory=True))
+            else:
+                # Resolve the same snapshot MLX-LM would load, then pin it until close.
+                with cache_mutation():
+                    path = Path(_download(self.model_id))
+                    self._cache_lease.enter_context(model_cache_lease(path, directory=True))
+            self.model, self.tokenizer, config = load(str(path), return_config=True)
             context = config.get("max_position_embeddings")
             if isinstance(context, int) and context > 0:
                 self.max_context_tokens = min(self.max_context_tokens, context)
@@ -114,7 +183,13 @@ class MLXModel:
             if (not self.tokenizer.has_tool_calling or not callable(self.tokenizer.tool_parser)
                     or not self.tokenizer.tool_call_start or not self.tokenizer.tool_call_end):
                 raise ValueError("This MLX tokenizer has no supported native tool-call parser with explicit delimiters. Try the default Qwen3 model.")
-        except Exception:
+            start = getattr(self.tokenizer, "think_start_tokens", None)
+            end = getattr(self.tokenizer, "think_end_tokens", None)
+            has_markers = all(isinstance(marker, (list, tuple)) and marker for marker in (start, end))
+            self._thinking_markers = (start, end) if has_markers else None
+            if self.enable_thinking and self._thinking_markers is None:
+                raise ValueError("This MLX tokenizer has no recognized thinking markers. Unset MLX_REASONING_BUDGET or set it to 0.")
+        except BaseException:
             self.close()
             raise
 
@@ -179,29 +254,54 @@ class MLXModel:
             raise ValueError("MLX-LM returned neither a tool call nor an answer.")
         return calls, result
 
-    def respond(self, messages, *, allow_tools=True):
+    supports_cancellation = True
+
+    def respond(self, messages, *, allow_tools=True, cancellation=None):
+        if cancellation is not None:
+            cancellation.check()
         started = perf_counter()
         if self.model is None:
             raise RuntimeError("The MLX model is closed.")
+        deadline = started + self.timeout_seconds if self.timeout_seconds else None
+
+        def check_progress(*_):
+            if cancellation is not None:
+                cancellation.check()
+            if deadline is not None and perf_counter() >= deadline:
+                raise RuntimeError("MLX-LM timed out. Increase MLX_TIMEOUT or request a shorter response.")
+
         self.last_stats = {"ttft_seconds": None, "peak_memory_bytes": None}
         reset_peak = getattr(self.mx, "reset_peak_memory", None)
         if callable(reset_peak):
             reset_peak()
         prompt = self.tokenizer.apply_chat_template(
             self._messages(messages), tools=self.tool_schemas if allow_tools else None, tokenize=False,
-            add_generation_prompt=True, enable_thinking=False,
+            add_generation_prompt=True, enable_thinking=self.enable_thinking,
         )
         tokens = self.tokenizer.encode(prompt, add_special_tokens=False)
+        check_progress()
         if len(tokens) + self.max_tokens > self.max_context_tokens:
             raise ValueError("MLX context budget exceeded. Shorten the task or adjust MLX_MAX_CONTEXT_TOKENS within your memory budget.")
         visible = _VisibleText(self.tokenizer)
+        think_start = getattr(self.tokenizer, "think_start", None)
+        inside = bool(isinstance(think_start, str) and think_start and prompt.rstrip().endswith(think_start))
+        sampler = self._sampler
+        if self._thinking_markers and self.reasoning_budget is not None and self.reasoning_budget >= 0:
+            sampler = _ThinkingSampler(self.mx, sampler, *self._thinking_markers, self.reasoning_budget, inside)
+        options = {}
+        if deadline is not None or cancellation is not None:
+            options["prompt_progress_callback"] = check_progress
+        parts, finish = [], None
+        if inside:
+            parts.append(think_start)
+            visible.feed(think_start)
         stream = self._stream_generate(
             self.model, self.tokenizer, prompt=tokens, max_tokens=self.max_tokens,
-            sampler=self._sampler, prefill_step_size=self.prefill_step_size,
+            sampler=sampler, prefill_step_size=self.prefill_step_size, **options,
         )
-        parts, finish = [], None
         try:
             for response in stream:
+                check_progress()
                 parts.append(response.text)
                 finish = response.finish_reason
                 if self.last_stats["ttft_seconds"] is None:
@@ -241,3 +341,4 @@ class MLXModel:
         if self._previous_cache_limit is not None:
             self.mx.set_cache_limit(self._previous_cache_limit)
             self._previous_cache_limit = None
+        self._cache_lease.close()

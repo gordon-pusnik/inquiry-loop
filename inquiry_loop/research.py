@@ -7,11 +7,17 @@ import time
 from urllib.parse import urlsplit
 
 from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus
+from inquiry_loop.providers.source_links import excluded_source_links
 from inquiry_loop.providers.web_search import search
 
 SOURCE_LIMIT = 5
+SEARCH_CANDIDATES = 8
 DEFAULT_SUPPORTED_CUTOFF = 0.60
 _CITATION = re.compile(r"\[(S[^\]\s]*)\]")
+_CITATION_GROUP = re.compile(r"\[(S[0-9]+(?:[ \t]*,[ \t]*S[0-9]+)+)\]")
+_MODEL_LINK = re.compile(r"https?://|www\.|\]\s*\(|^[ \t]*\[[^\]\r\n]+\][ \t]*:|<\s*[a-z]",
+                         re.IGNORECASE | re.MULTILINE)
+_JSON_FENCE = re.compile(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n[ \t]*```", re.IGNORECASE | re.DOTALL)
 
 
 def research_question(request):
@@ -21,14 +27,20 @@ def research_question(request):
     return question
 
 
-def evidence_sources(observation):
+def _source_identity(url):
+    return urlsplit(url)._replace(fragment="").geturl()
+
+
+def evidence_sources(observation, *, exclude=()):
     sources = []
     if observation["status"] == "ok":
         for row in observation["results"]:
-            if not row["snippet"].strip() or any(char in row["url"] for char in "<>\\"):
+            url = row["url"]
+            if (not row["snippet"].strip() or any(char in url for char in "<>\\")
+                    or (exclude and _source_identity(url) in exclude)):
                 continue
             sources.append({"id": f"S{len(sources) + 1}", "title": row["title"],
-                            "url": row["url"], "snippet": row["snippet"]})
+                            "url": url, "snippet": row["snippet"]})
             if len(sources) == SOURCE_LIMIT:
                 break
     return sources
@@ -40,8 +52,10 @@ def observe_evidence(question, as_of, sources, judge, *, mode="shadow", attempt=
               else {"status": "skipped", "reason": "no_usable_evidence"})
     judgment = {**result, "mode": mode, "search_attempt": attempt, "source_count": len(sources),
                 "route": "baseline", "elapsed_ms": round((time.monotonic() - started) * 1000, 2)}
+    if cutoff is not None:
+        judgment["supported_cutoff"] = cutoff
     if mode == "enforce":
-        judgment.update(supported_cutoff=cutoff, source_ids=[source["id"] for source in sources],
+        judgment.update(source_ids=[source["id"] for source in sources],
                         route="final" if attempt == 2 else "initial")
     return judgment
 
@@ -53,7 +67,13 @@ def format_evidence_check(result):
         prefix += f" [search {result['search_attempt']}]"
     if result["status"] == "ok":
         label = result["label"]
-        return f"{prefix} — {label} ({result['probabilities'][label]:.0%}, {result['model']})"
+        probabilities = result["probabilities"]
+        summary = f"{prefix} — {label} ({probabilities[label]:.0%}, {result['model']})"
+        cutoff, supported = result.get("supported_cutoff"), probabilities.get("supported")
+        if mode == "shadow" and cutoff is not None and supported is not None:
+            comparison = "below" if supported < cutoff else "at or above"
+            summary += f" · supported probability {supported:.1%} is {comparison} the {cutoff:.1%} threshold"
+        return summary
     if result["status"] == "skipped":
         return f"{prefix} — skipped because Tavily returned no usable evidence"
     reason = result["error_code"].replace("_", " ")
@@ -64,22 +84,26 @@ def _cited_answer(text, sources):
     answer = text.strip()
     if answer == "INSUFFICIENT_EVIDENCE":
         return "The retrieved excerpts did not establish an answer to this question."
+    has_model_link = _MODEL_LINK.search(answer) is not None
+    answer = _CITATION_GROUP.sub(
+        lambda group: " ".join(f"[{item.strip()}]" for item in group[1].split(",")), answer,
+    )
     citations = list(dict.fromkeys(_CITATION.findall(answer)))
     urls = {source["id"]: source["url"] for source in sources}
-    if not citations or any(citation not in urls for citation in citations) or re.search(
-            r"(?i)(?:https?://|www\.|\]\s*[(:]|<\s*[a-z])", answer):
+    if has_model_link or not citations or any(citation not in urls for citation in citations):
         raise ValueError("Research synthesis must use only the supplied [S1] style citation IDs.")
     links = "\n".join(f"- [{citation}](<{urls[citation]}>)" for citation in citations)
     return f"{answer}\n\nSources\n\n{links}"
 
 
 def _search(query, attempt, search_fn, context, verbose):
+    context.check_cancelled()
     call = {"id": f"research-search-{attempt}", "name": "search_web", "arguments": {"query": query}}
     context.emit("tool_started", {"step": attempt, "call": call})
     if verbose:
         print(f"[step {attempt}] search_web({call['arguments']})", flush=True)
     started = time.monotonic()
-    observation = search_fn(query, max_results=SOURCE_LIMIT, provider="tavily")
+    observation = search_fn(query, max_results=SEARCH_CANDIDATES, provider="tavily")
     context.emit("tool_result", {"step": attempt, "call_id": call["id"], "name": call["name"],
                                  "observation": observation, "elapsed": time.monotonic() - started})
     return observation
@@ -88,7 +112,7 @@ def _search(query, attempt, search_fn, context, verbose):
 def _respond(model, prompt, step, context, metrics):
     context.emit("model_started", {"step": step, "message_count": len(prompt)})
     started = time.monotonic()
-    raw_response = model.respond(prompt, allow_tools=False)
+    raw_response = context.respond(model, prompt, allow_tools=False)
     response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
     context.emit("model_response", {"step": step, "elapsed": time.monotonic() - started,
                                     "tool_calls": response.tool_calls, "text": response.text,
@@ -126,12 +150,15 @@ def _focus_query(question, as_of, sources, judgment, model, context, metrics):
     try:
         response = _respond(model, prompt, 1, context, metrics)
     except Exception as exc:
+        context.check_cancelled()
         context.emit("research_planner_error", {"error_type": type(exc).__name__})
         return None, "planner_failed"
     if response.tool_calls or response.finish_reason in ("tool_calls", "function_call"):
         return None, "planner_tool_call"
     try:
-        proposal = json.loads(response.text)
+        text = response.text.strip()
+        fence = _JSON_FENCE.fullmatch(text)
+        proposal = json.loads(fence[1] if fence else text)
         if not isinstance(proposal, dict) or proposal.keys() != {"gap", "query"}:
             raise ValueError
         for value in proposal.values():
@@ -149,9 +176,9 @@ def _focus_query(question, as_of, sources, judgment, model, context, metrics):
 
 def _merge_sources(sources, additional):
     merged = list(sources)
-    seen = {urlsplit(source["url"])._replace(fragment="").geturl() for source in sources}
+    seen = {_source_identity(source["url"]) for source in sources}
     for source in additional:
-        identity = urlsplit(source["url"])._replace(fragment="").geturl()
+        identity = _source_identity(source["url"])
         if identity not in seen:
             seen.add(identity)
             merged.append({**source, "id": f"S{len(merged) + 1}"})
@@ -159,9 +186,11 @@ def _merge_sources(sources, additional):
 
 
 def run_research(request, model, *, max_steps=2, metrics=None, context=None, judge=None,
-                 on_evidence=None, search_fn=search, as_of=None, verbose=False, enforce=False,
-                 supported_cutoff=DEFAULT_SUPPORTED_CUTOFF):
+                 on_evidence=None, search_fn=None, link_check_fn=None, as_of=None, verbose=False, enforce=False,
+                 supported_cutoff=None, show_tool_calls=True):
     question = research_question(request)
+    if enforce and supported_cutoff is None:
+        supported_cutoff = DEFAULT_SUPPORTED_CUTOFF
     if enforce and (judge is None or not 0 < supported_cutoff <= 1):
         raise ValueError("Enforcement requires a Jev judge and a cutoff greater than 0 and at most 1.")
     context = context if context is not None else RunContext()
@@ -169,8 +198,34 @@ def run_research(request, model, *, max_steps=2, metrics=None, context=None, jud
     messages = [*context.previous_messages, {"role": "user", "content": question}]
     mode = "enforce" if enforce else "shadow" if judge else "off"
     context.emit("research_started", {"as_of": as_of, "evidence_check": mode})
+    if search_fn is None:
+        search_fn = search
+        if link_check_fn is None:
+            link_check_fn = excluded_source_links
+
+    unavailable = set()
+    show_search_activity = verbose and show_tool_calls
+
+    def usable_sources(observation, attempt):
+        context.check_cancelled()
+        excluded = {}
+        if link_check_fn is not None and observation["status"] == "ok":
+            candidates = [row["url"] for row in observation["results"][:SEARCH_CANDIDATES]
+                          if row["snippet"].strip()]
+            if candidates:
+                excluded = link_check_fn(candidates)
+        if excluded:
+            unavailable.update(_source_identity(url) for url in excluded)
+            count = len(excluded)
+            noun = "source" if count == 1 else "sources"
+            message = f"Skipped {count} unavailable research {noun}."
+            context.emit("source_links_filtered", {"attempt": attempt, "excluded": excluded, "message": message})
+            if show_search_activity:
+                print(message, flush=True)
+        return evidence_sources(observation, exclude=unavailable)
 
     def check(sources, attempt):
+        context.check_cancelled()
         judgment = observe_evidence(question, as_of, sources, judge, mode=mode, attempt=attempt,
                                     cutoff=supported_cutoff)
         context.emit("evidence_check", judgment)
@@ -178,11 +233,11 @@ def run_research(request, model, *, max_steps=2, metrics=None, context=None, jud
             on_evidence(judgment)
         return judgment
 
-    observation = _search(question, 1, search_fn, context, verbose)
+    observation = _search(question, 1, search_fn, context, show_search_activity)
     if observation["status"] == "error":
         raise RuntimeError(f"Tavily search failed ({observation['error_code']}). {observation['error']}")
 
-    sources = evidence_sources(observation)
+    sources = usable_sources(observation, 1)
     judgment = check(sources, 1) if judge is not None else None
     step, followup_note = 1, ""
     if enforce:
@@ -206,16 +261,21 @@ def run_research(request, model, *, max_steps=2, metrics=None, context=None, jud
                 context.emit("research_followup", {"status": "skipped", "reason": reason, "outcome": outcome})
             else:
                 context.emit("research_followup", {"status": "started", "reason": reason, **plan})
-                second = _search(plan["query"], 2, search_fn, context, verbose)
+                second = _search(plan["query"], 2, search_fn, context, show_search_activity)
                 if second["status"] == "error":
                     error_code = second["error_code"]
                     followup_note = f"Follow-up Tavily search failed ({error_code}); no new evidence was added."
                     context.emit("research_followup", {"status": "error", "error_code": error_code})
                 else:
-                    merged = _merge_sources(sources, evidence_sources(second))
-                    added = merged[len(sources):]
+                    additional = usable_sources(second, 2)
+                    retained = [source for source in sources if _source_identity(source["url"]) not in unavailable]
+                    removed = len(retained) != len(sources)
+                    if removed:
+                        retained = [{**source, "id": f"S{index}"} for index, source in enumerate(retained, 1)]
+                    merged = _merge_sources(retained, additional)
+                    added = merged[len(retained):]
                     context.emit("research_followup", {"status": "completed", "added_source_ids": [s["id"] for s in added]})
-                    if added:
+                    if added or removed:
                         sources = merged
                         judgment = check(sources, 2)
                     else:

@@ -4,70 +4,23 @@ from __future__ import annotations
 
 import argparse
 from functools import partial
-import os
 from pathlib import Path
 import shlex
 import sqlite3
-import sys
 import time
 
+from inquiry_loop.actions import (
+    _evidence_threshold, _hub_models, _legacy_model_identity, _model_identity,
+    _research_settings, _research_workflow, _run_chat, _snapshot_root, _switch_model, model_entries,
+    numbered_model, preview_model_deletion,
+)
 from inquiry_loop.agent import MAX_STEPS, create_model, run_agent
 from inquiry_loop.backends.openai_responses_eng import REASONING_EFFORTS
 from inquiry_loop.backends.stub_eng import StubModel
-from inquiry_loop.engine import chat
-from inquiry_loop.interactive_models import InteractiveModels, SWITCHABLE, close_model
+from inquiry_loop.interactive_models import InteractiveModels, close_model
 from inquiry_loop.request_metrics import RequestMetrics
-from inquiry_loop.response_types import RunContext, RunStatus
+from inquiry_loop.response_types import RunStatus
 from inquiry_loop.session_store import DEFAULT_DB, SessionRunner, SessionStore
-
-
-def _evidence_threshold(value):
-    try:
-        cutoff = float(value)
-    except ValueError:
-        raise ValueError('Evidence threshold must be greater than 0 and at most 1.') from None
-    if not 0 < cutoff <= 1:
-        raise ValueError('Evidence threshold must be greater than 0 and at most 1.')
-    return cutoff
-
-
-def _research_workflow(on_evidence, mode, cutoff=None):
-    from inquiry_loop.research import run_research
-
-    if mode == 'off':
-        return partial(run_research, verbose=True)
-
-    from inquiry_loop.providers.jev_eng import JevClient
-
-    judge = JevClient()
-    if not judge.configured:
-        print(f"Jev {mode} check needs TYPESAFE_API_KEY. Evidence coverage cannot be assessed.", file=sys.stderr)
-    options = {} if cutoff is None else {'supported_cutoff': cutoff}
-    return partial(run_research, judge=judge.judge, on_evidence=on_evidence, verbose=True,
-                   enforce=mode == 'enforce', **options)
-
-
-def _research_settings(mode, cutoff=None):
-    settings = {'evidence_check': mode}
-    if mode == 'enforce':
-        from inquiry_loop.research import DEFAULT_SUPPORTED_CUTOFF
-
-        settings['supported_cutoff'] = DEFAULT_SUPPORTED_CUTOFF if cutoff is None else cutoff
-    return settings
-
-
-def _run_chat(request, model, *, max_steps, metrics, context=None):
-    context = context if context is not None else RunContext()
-    messages = [*context.previous_messages, {"role": "user", "content": request}]
-    context.emit('model_started', {'step': 1, 'message_count': len(messages)})
-    started = time.monotonic()
-    response = chat(messages, model, context=context)
-    context.emit('model_response', {'step': 1, 'elapsed': time.monotonic() - started,
-                                    'tool_calls': response.tool_calls, 'text': response.text,
-                                    'stats': response.stats, 'finish_reason': response.finish_reason})
-    if metrics is not None:
-        metrics.record(response.stats)
-    return context.finish(RunStatus.COMPLETED, response.text, messages)
 
 
 def _print_run_output(answer, evidence_checks, metrics, elapsed, backend):
@@ -85,33 +38,9 @@ def _print_run_output(answer, evidence_checks, metrics, elapsed, backend):
     print(metrics.summary(elapsed, backend))
 
 
-def _snapshot_root(path):
-    return next((part for part in (path, *path.parents)
-                 if part.parent.name == 'snapshots' and part.parent.parent.name.startswith('models--')), None)
-
-
-def _cached_gguf_path(model):
-    path = getattr(model, 'model_path', None)
-    if isinstance(path, (str, os.PathLike)) and _snapshot_root(Path(path)):
-        return os.path.abspath(path)
-    return None
-
-
-def _model_identity(model, backend):
-    if backend == 'llama' and (path := _cached_gguf_path(model)):
-        return path
-    identity = next((str(value) for value in (getattr(model, 'model_id', None),
-                    getattr(model, 'model', None), getattr(model, 'model_path', None))
-                     if isinstance(value, (str, os.PathLike))), type(model).__name__)
-    if backend == 'strata' and isinstance(getattr(model, 'base_url', None), str):
-        identity += f' @ {model.base_url}'
-    return identity
-
-
-def _legacy_model_identity(model, backend):
-    if backend == 'llama' and _cached_gguf_path(model):
-        return str(model.model_id)
-    return None
+def _research_evidence_label(settings):
+    cutoff = settings.get('supported_cutoff', 'n/a')
+    return f"{settings['evidence_check']}, threshold: {cutoff}"
 
 
 def _print_model_status(models, mode, research_settings):
@@ -124,7 +53,7 @@ def _print_model_status(models, mode, research_settings):
     if models.backend in ('llama', 'mlx'):
         if snapshot := _snapshot_root(Path(label)):
             print(f'Revision: {snapshot.name}')
-    mode_label = f"research ({research_settings['evidence_check']})" if mode == 'research' else mode
+    mode_label = f"research ({_research_evidence_label(research_settings)})" if mode == 'research' else mode
     print(f'Mode: {mode_label}')
     _print_reasoning_effort(models)
 
@@ -134,64 +63,36 @@ def _print_reasoning_effort(models):
     print(f"Reasoning effort: {effort if effort in REASONING_EFFORTS else 'unavailable'}")
 
 
-def _hub_models():
-    try:
-        from inquiry_loop.providers import hub_models
-    except ImportError as exc:
-        raise ValueError("Install Hugging Face Hub with python3 -m pip install -r requirements.txt.") from exc
-    return hub_models
-
-
 def _list_models(arguments):
-    if not arguments or arguments[0] not in SWITCHABLE:
-        raise ValueError('Usage: /models openai|mlx|llama [TERM]')
-    backend, *query = arguments
-    term = ' '.join(query)
-    if backend == 'openai':
-        from inquiry_loop.backends.openai_eng import available_models
-
-        try:
-            entries = [(model, model) for model in available_models(term)]
-        except ImportError as exc:
-            raise ValueError('Install the OpenAI SDK with python3 -m pip install -r requirements.txt.') from exc
-    else:
-        entries = []
-        hub = _hub_models()
-        for model in hub.cached_models(backend, term):
-            name = f'{model.repo_id}/{model.filename}' if model.filename else model.repo_id
-            gib = hub.format_gib(model.size)
-            entries.append((str(model.path), f'{name}  [{model.revision}]  {gib} GiB'))
-    for index, (_, label) in enumerate(entries, 1):
-        print(f'{index}. {label}')
+    entries = model_entries(arguments)
+    for index, entry in enumerate(entries, 1):
+        print(f'{index}. {entry.label}')
     if entries:
         print('Select a model with /model NUMBER.')
     else:
-        print(f'No matching {backend} models found.')
-    return [(backend, selector) for selector, _ in entries]
+        print(f'No matching {arguments[0]} models found.')
+    return entries
 
 
-def _switch_model(models, arguments, listed_models):
-    if len(arguments) == 1 and arguments[0].isascii() and arguments[0].isdigit():
-        index = int(arguments[0])
-        if not 1 <= index <= len(listed_models):
-            raise ValueError('Choose a number from the latest /models list.')
-        arguments = listed_models[index - 1]
-    if len(arguments) not in (1, 2) or arguments[0] not in SWITCHABLE:
-        raise ValueError('Usage: /model NUMBER or /model openai|mlx|llama [MODEL_ID_OR_PATH]')
-    backend, *selection = arguments
-    if not selection:
-        models.switch(backend)
-    elif backend == 'openai':
-        if not selection[0] or any(char.isspace() for char in selection[0]):
-            raise ValueError('Enter an exact OpenAI model ID.')
-        models.switch(backend, model=selection[0])
-    else:
-        try:
-            path = Path(selection[0]).expanduser().absolute()
-            path = _hub_models().validate_local_model(backend, path)
-        except (OSError, RuntimeError) as exc:
-            raise ValueError(f'Could not inspect the local model: {selection[0]}') from exc
-        models.switch(backend, model_path=str(path))
+def _confirm_model_deletion(preview, retry=None):
+    from inquiry_loop.providers.cache_delete import PartialDeletion, delete_cached_model
+
+    details = preview.details()
+    print(f"Delete {details['repo']} [{details['revision']}]")
+    if retry is None:
+        print(f"Estimated space reclaimed: {details['estimated_space']}")
+    for name in retry.remaining if retry is not None else details['files']:
+        print(f'  {name}')
+    if input('Delete these cached files? [y/N] ').strip().lower() not in ('y', 'yes'):
+        print('Model deletion cancelled.')
+        return False, retry
+    try:
+        delete_cached_model(preview, retry=retry is not None)
+    except PartialDeletion as exc:
+        print(f'Error: {exc} Use /model delete retry.')
+        return False, exc
+    print(f"Deleted cached model {details['repo']} [{details['revision']}].")
+    return True, None
 
 
 def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS,
@@ -211,19 +112,22 @@ def _interactive_loop(models, initial_request, max_steps, runner):
         pass
 
     if runner is None:
-        print("Interactive mode: /models, /model, /effort, /chat, /code, /research, /search, /download, /new, /status, /help, /quit. Each task starts fresh (tracing disabled).")
+        print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /help, /quit. Each task starts fresh (tracing disabled).")
     else:
-        print("Interactive mode: /models, /model, /effort, /chat, /code, /research, /search, /download, /new, /status, /sessions, /session delete ID|all, /resume ID, /stats [ID], /help, /quit.")
+        print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /sessions, /session delete ID|all, /resume ID, /stats [ID], /help, /quit.")
         if runner.sid:
             print(f"Resumed session {runner.sid}; enter a new request to continue. No tools were replayed.")
     pending = initial_request.strip()
     mode = runner.mode if runner is not None else 'code'
     research_settings = _research_settings('shadow')
     research_workflow = None
+    show_tool_calls = True
     evidence_checks = []
     store = runner.store if runner is not None else None
     runners = {(runner.backend, runner.model, mode): runner} if runner is not None else {}
     listed_models = []
+    catalog_args = []
+    partial_deletion = None
 
     def select_runner():
         if store is None or models.model is None:
@@ -254,15 +158,20 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         print('/models openai|mlx|llama [TERM]: list models available from OpenAI or the local cache')
                         print('/model NUMBER: select from the latest /models list')
                         print('/model openai [MODEL_ID], /model mlx|llama [PATH]: load a model or use the configured default')
+                        print('/model delete NUMBER: preview and delete a cached MLX or GGUF model')
+                        print('/model delete retry: finish the previous partial deletion')
+                        print('/model unload: close the resident local model')
                         print('/effort [low|medium|high|max]: show or set the active OpenAI reasoning effort')
+                        print('/tool_calls on|off: show or hide tool activity in the terminal')
                         print('/search [--mlx|--gguf] TERM: find local models on Hugging Face')
                         print('/download OWNER/REPO [FILENAME]: cache a Hugging Face model or file')
                         print('/status: show the active engine, model, and mode')
                         print('/chat: text chat')
                         print('/code: general agent with tools')
-                        print('/research [off|shadow|enforce [threshold]]: switch to research')
+                        print('/research [off|shadow [threshold]|enforce [threshold]]: switch to research')
                         print('/new: clean conversation in default mode')
                         print('/sessions: list saved sessions')
+                        print('/session ID rename "TITLE": rename a saved session')
                         print('/session delete ID|all: delete a saved session or all saved sessions')
                         print('/resume ID: restore a completed checkpoint')
                         print('/stats [ID]: run outcomes and timings')
@@ -280,12 +189,41 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                             models.set_reasoning_effort(arguments[0])
                         _print_reasoning_effort(models)
                         continue
+                    if command == '/tool_calls':
+                        if arguments not in (['on'], ['off']):
+                            raise ValueError('Usage: /tool_calls on|off')
+                        show_tool_calls = arguments[0] == 'on'
+                        print(f'Tool calls: {arguments[0]}')
+                        continue
                     if command == '/models':
                         listed_models = _list_models(arguments)
+                        catalog_args = arguments
                         continue
                     if command == '/model':
+                        args = shlex.split(request)[1:]
+                        if args[:1] == ['delete']:
+                            if len(args) != 2:
+                                raise ValueError('Usage: /model delete NUMBER or /model delete retry')
+                            if args[1] == 'retry':
+                                if partial_deletion is None:
+                                    raise ValueError('There is no partial model deletion to retry.')
+                                preview, retry = partial_deletion.preview, partial_deletion
+                            else:
+                                preview, retry = preview_model_deletion(numbered_model(args[1], listed_models)), None
+                            deleted, pending_delete = _confirm_model_deletion(preview, retry)
+                            if retry is not None or pending_delete is not None:
+                                partial_deletion = pending_delete
+                            if deleted:
+                                listed_models = []
+                                if catalog_args and catalog_args[0] != 'openai':
+                                    listed_models = _list_models(catalog_args)
+                            continue
                         try:
-                            _switch_model(models, shlex.split(request)[1:], listed_models)
+                            if args == ['unload']:
+                                unloaded = models.unload_local()
+                                print('Local model unloaded.' if unloaded else 'No local model is loaded.')
+                            else:
+                                _switch_model(models, args, listed_models)
                         finally:
                             runner = select_runner()
                         _print_model_status(models, mode, research_settings)
@@ -308,14 +246,15 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                             raise ValueError('/research requires a real synthesis backend.')
                         evidence_mode, *threshold = arguments or ['shadow']
                         if evidence_mode not in ('off', 'shadow', 'enforce') or (threshold and
-                                (evidence_mode != 'enforce' or len(threshold) != 1)):
-                            raise ValueError('Usage: /research [off|shadow|enforce [threshold]]')
+                                (evidence_mode == 'off' or len(threshold) != 1)):
+                            raise ValueError('Usage: /research [off|shadow [threshold]|enforce [threshold]]')
                         cutoff = _evidence_threshold(threshold[0]) if threshold else None
                         research_workflow = _research_workflow(evidence_checks.append, evidence_mode, cutoff)
                         research_settings = _research_settings(evidence_mode, cutoff)
                         mode = 'research'
                         runner = select_runner()
-                        print(f'Research mode (evidence check: {evidence_mode}). Enter a standalone public question.')
+                        print(f'Research mode (evidence check: {_research_evidence_label(research_settings)}). '
+                              'Enter a standalone public question.')
                         continue
                     if command == '/new' and not arguments:
                         if models.model is None:
@@ -338,8 +277,13 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                             title = ' '.join(session['title'].split())
                             print(f"{session['id']}  {session['backend']} / {session['model']}  [{session['mode']}] {title}")
                     elif command == '/session':
+                        arguments = shlex.split(request)[1:]
+                        if len(arguments) == 3 and arguments[1] == 'rename':
+                            sid, title = store.rename_session(arguments[0], arguments[2])
+                            print(f'Renamed session {sid} to {title}.')
+                            continue
                         if len(arguments) != 2 or arguments[0] != 'delete':
-                            raise ValueError('Usage: /session delete ID|all')
+                            raise ValueError('Usage: /session delete ID|all or /session ID rename "TITLE"')
                         if arguments[1] == 'all':
                             count = store.delete_all_sessions()
                             for cached in runners.values():
@@ -366,7 +310,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         print(stats_runner.stats_text(arguments[0] if arguments else None))
                     else:
                         raise ValueError('Unknown command or arguments. Use /help for session commands.')
-                except (ValueError, sqlite3.Error, OSError) as exc:
+                except (ValueError, RuntimeError, sqlite3.Error, OSError) as exc:
                     print(f'Error: {exc}')
                 continue
             # The stub's script represents a whole task, unlike real backends
@@ -380,13 +324,13 @@ def _interactive_loop(models, initial_request, max_steps, runner):
             evidence_checks.clear()
             started = time.perf_counter()
             try:
-                run_fn = run_agent
+                run_fn = run_agent if show_tool_calls else partial(run_agent, verbose=False)
                 if mode == 'chat':
                     run_fn = _run_chat
                 elif mode == 'research':
                     if research_workflow is None:
                         research_workflow = _research_workflow(evidence_checks.append, 'shadow')
-                    run_fn = research_workflow
+                    run_fn = research_workflow if show_tool_calls else partial(research_workflow, show_tool_calls=False)
                 if runner is None:
                     answer = run_fn(request, models.model, max_steps=max_steps, metrics=metrics)
                 else:

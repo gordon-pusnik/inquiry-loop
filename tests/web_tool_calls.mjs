@@ -1,0 +1,212 @@
+import assert from "node:assert/strict";
+import { webcrypto } from "node:crypto";
+import { readFile } from "node:fs/promises";
+
+class Element {
+  children = [];
+  dataset = {};
+  listeners = {};
+  checked = true;
+  scrollHeight = 0;
+  clientHeight = 0;
+  scrollTop = 0;
+  classList = new Set();
+
+  constructor() {
+    this.classList.toggle = (name, enabled) => {
+      if (enabled) this.classList.add(name);
+      else this.classList.delete(name);
+    };
+  }
+
+  addEventListener(type, handler) { this.listeners[type] = handler; }
+  setAttribute(name, value) { this[name] = value; }
+  append(...children) { this.children.push(...children); }
+  replaceChildren(...children) { this.children = children; }
+  focus() { document.activeElement = this; }
+  select() { document.selectedElement = this; }
+  remove() { document.body.children = document.body.children.filter((child) => child !== this); }
+}
+
+const elements = new Map();
+function get(id) {
+  if (!elements.has(id)) elements.set(id, new Element());
+  return elements.get(id);
+}
+
+globalThis.document = {
+  body: new Element(),
+  getElementById: get,
+  createElement: () => new Element(),
+  createTextNode: (textContent) => ({ textContent }),
+  querySelectorAll: () => [],
+  addEventListener() {},
+};
+const preference = "inquiryLoop.showToolCalls";
+const stored = new Map([[preference, "false"]]);
+globalThis.localStorage = { getItem: (key) => stored.get(key), setItem: (key, value) => stored.set(key, value) };
+globalThis.sessionStorage = { setItem() {}, removeItem() {} };
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+globalThis.fetch = async () => ({ ok: false });
+
+const source = await readFile(new URL("../inquiry_loop/web/static/app.js", import.meta.url), "utf8");
+const moduleUrl = "data:text/javascript;base64," + Buffer.from(source + "\nexport { send, showEvent };").toString("base64");
+const { send, showEvent } = await import(moduleUrl);
+const checkbox = get("show-tool-calls");
+const results = get("results");
+const thinking = get("thinking-status");
+results.replaceChildren();
+assert.equal(checkbox.checked, false);
+assert.equal(results.classList.has("hide-tool-calls"), true);
+
+showEvent({ kind: "request", payload: { text: "Research question" } });
+assert.equal(thinking.hidden, false);
+showEvent({ kind: "tool_started", payload: { call: { name: "list_dir" } } });
+showEvent({ kind: "tool_result", payload: { name: "list_dir" } });
+showEvent({ kind: "source_links_filtered", payload: { message: "Skipped 1 unavailable research source." } });
+showEvent({ kind: "evidence_check", payload: {} });
+showEvent({ kind: "research_followup", payload: { status: "started" } });
+showEvent({ kind: "notice", payload: { message: "Other activity" } });
+assert.equal(thinking.hidden, false);
+const verdict = "Jev evidence check (shadow) — partial (96%, jev-test)";
+const responseText = "Research answer [S1].\n\nSources\n\n- [S1](<https://example.test/source>)";
+showEvent({
+  kind: "outcome",
+  payload: { status: "completed", answer: responseText, evidence_checks: [verdict], timing: "1s" },
+});
+assert.deepEqual(results.children.map((entry) => entry.classList.has("tool-call")),
+                 [true, true, true, true, true, false, false]);
+assert.equal(thinking.hidden, true);
+const answer = get("thread").children.at(-1);
+assert.equal(answer.children[2].children[0].textContent, verdict);
+assert.equal(get("thread").children[0].children[0].children.length, 1);
+const [copyFeedback, copyButton] = answer.children[0].children[1].children;
+assert.equal(copyButton["aria-label"], "Copy response");
+
+let clipboard;
+Object.defineProperty(globalThis, "navigator", { configurable: true, value: {
+  clipboard: { writeText: async (text) => { clipboard = text; } },
+} });
+await copyButton.onclick();
+assert.equal(clipboard, responseText);
+assert.equal(copyFeedback.textContent, "Copied");
+
+delete navigator.clipboard;
+document.activeElement = copyButton;
+document.execCommand = (command) => {
+  assert.equal(command, "copy");
+  clipboard = document.selectedElement.value;
+  return true;
+};
+await copyButton.onclick();
+assert.equal(clipboard, responseText);
+assert.equal(copyFeedback.textContent, "Copied");
+assert.equal(document.activeElement, copyButton);
+assert.equal(document.body.children.length, 0);
+
+document.execCommand = () => false;
+await copyButton.onclick();
+assert.equal(copyFeedback.textContent, "Could not copy");
+assert.equal(document.body.children.length, 0);
+
+checkbox.checked = true;
+checkbox.listeners.change();
+assert.equal(results.classList.has("hide-tool-calls"), false);
+assert.equal(stored.get(preference), "true");
+assert.equal(results.children.length, 7);
+
+checkbox.checked = false;
+checkbox.listeners.change();
+assert.equal(results.classList.has("hide-tool-calls"), true);
+assert.equal(stored.get(preference), "false");
+
+let finishSubmit;
+globalThis.fetch = () => new Promise((resolve) => { finishSubmit = resolve; });
+const prompt = send("Question before the server replies");
+assert.equal(thinking.hidden, false);
+finishSubmit({ ok: false, json: async () => ({ detail: "Server is busy." }) });
+await prompt;
+assert.equal(thinking.hidden, true);
+
+const command = send("/status");
+assert.equal(thinking.hidden, true);
+finishSubmit({ ok: false, json: async () => ({ detail: "Server is busy." }) });
+await command;
+
+showEvent({ kind: "request", payload: { text: "A request that fails after starting" } });
+showEvent({ kind: "model_token_limit", payload: {
+  prompt_tokens: 8300, completion_tokens: null, max_tokens: 2048, context_size: 8192,
+} });
+const tokenNotice = results.children.at(-1);
+assert.equal(tokenNotice.textContent,
+             "Token limit reached · Prompt: 8300 · Generated: unavailable · Output limit: 2048 · Context size: 8192");
+assert.equal(tokenNotice.classList.has("tool-call"), false);
+showEvent({ kind: "error", payload: { message: "Model failed." } });
+assert.equal(thinking.hidden, true);
+
+let eventSource;
+globalThis.EventSource = class extends Element {
+  constructor(url) {
+    super();
+    this.url = url;
+    eventSource = this;
+  }
+  close() {}
+};
+const calls = [];
+globalThis.fetch = async (url, options) => {
+  calls.push({url, method: options.method});
+  return {ok: true, json: async () => ({accepted: true})};
+};
+await send("A prompt to cancel");
+const stop = get("stop-request");
+assert.equal(stop.hidden, false);
+await stop.onclick();
+assert.equal(calls[1].url, eventSource.url.replace(/\/events$/, "/cancel"));
+assert.equal(calls[1].method, "POST");
+assert.equal(stop.disabled, true);
+assert.equal(stop.textContent, "Stopping…");
+eventSource.listeners.update({data: JSON.stringify({
+  kind: "outcome",
+  payload: {status: "interrupted", answer: "", timing: "1s"},
+})});
+assert.equal(stop.hidden, true);
+assert.equal(thinking.hidden, true);
+assert.equal(results.children.at(-1).textContent, "Request stopped.");
+
+results.replaceChildren();
+for (const rank of [1, 2, 3, 4, 5]) {
+  showEvent({
+    kind: "search_match",
+    payload: {rank, repo: "fixture/model-" + rank, format: "mlx", estimate: "est. VRAM: 4.0 GiB (weights only)"},
+  });
+}
+assert.equal(results.children.length, 5);
+for (const [index, card] of results.children.entries()) {
+  assert.equal(card.children.length, 2);
+  const [label, download] = card.children;
+  const repo = "fixture/model-" + (index + 1);
+  assert.equal(label.textContent, (index + 1) + ". " + repo + " (mlx) — est. VRAM: 4.0 GiB (weights only)");
+  assert.equal(download.textContent, "Download");
+  assert.equal(download.dataset.command, "/download '" + repo + "'");
+}
+
+results.replaceChildren();
+showEvent({
+  kind: "variants",
+  payload: {
+    repo: "fixture/model",
+    variants: [
+      {filename: "model-Q4.gguf", size_gib: "4.0"},
+      {filename: "split/model-Q8-00001-of-00002.gguf", size_gib: null},
+    ],
+  },
+});
+const [variantHeading, firstVariant, secondVariant] = results.children;
+assert.equal(results.children.length, 3);
+assert.equal(variantHeading.textContent, "Choose a GGUF variant for fixture/model");
+assert.deepEqual(firstVariant.children.map((element) => element.textContent), ["model-Q4.gguf", "4.0 GiB", "Download"]);
+assert.equal(firstVariant.children[2].dataset.command, "/download 'fixture/model' 'model-Q4.gguf'");
+assert.deepEqual(secondVariant.children.map((element) => element.textContent),
+                 ["split/model-Q8-00001-of-00002.gguf", "Size unknown", "Download"]);
+assert.equal(secondVariant.children[2].dataset.command, "/download 'fixture/model' 'split/model-Q8-00001-of-00002.gguf'");

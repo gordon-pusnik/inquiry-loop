@@ -7,9 +7,9 @@
 ![TypeSafe Jev](https://img.shields.io/badge/Evidence%20Checks-Jev-purple)
 ![SQLite](https://img.shields.io/badge/Run%20Tracing-SQLite-blue)
 
-Inquiry Loop is a Python CLI for chat, coding, and cited web research. Use `/chat` for a conversation, `/code` for an agent that can inspect and edit files, run Git commands, and use tool results to decide what to do next, or `/research` for answers grounded in Tavily search results. Switch between local MLX models, GGUF models through llama.cpp, and hosted OpenAI models from the same prompt. SQLite checkpoints let you resume each model and mode’s conversation. For research, TypeSafe Jev’s shadow mode reports how well the retrieved evidence covers the question. Enforce mode can trigger one focused follow-up search when coverage falls short.
+Inquiry Loop is a Python CLI and local FastAPI web app for chat, coding, and cited web research. Use `/chat` for a conversation, `/code` for an agent that can read and edit files, inspect Git history and changes, and use tool results to decide what to do next, or `/research` for answers grounded in Tavily search results. Switch between local MLX models, GGUF models through llama.cpp, and hosted OpenAI models from the same prompt. SQLite checkpoints let you resume each model and mode’s conversation. For research, TypeSafe Jev’s shadow mode reports how well the retrieved evidence covers the question. Enforce mode can trigger one focused follow-up search when coverage falls short.
 
-## Quickstart
+## Getting Started
 
 Run commands from the repository root with Python 3.11 or newer. Try the scripted tool loop without installing dependencies or setting credentials:
 
@@ -17,11 +17,25 @@ Run commands from the repository root with Python 3.11 or newer. Try the scripte
 python3 agent.py --stub --no-trace "List the files here"
 ```
 
-To use a real model backend, install the dependencies and create `.env` if it doesn't already exist:
+Create and activate a virtual environment before installing dependencies:
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+```
+
+To try the browser interface with the offline stub:
+
+```bash
+python3 -m pip install -r requirements-web.txt
+python3 -m inquiry_loop.web --workspace .
+```
+
+Open `http://127.0.0.1:8765`. Use the controls or enter the same slash commands in the browser composer. [Web guide](docs/web.md)
+
+For CLI-only use, install the base dependencies. Create `.env` to configure a real model backend:
+
+```bash
 python3 -m pip install -r requirements.txt
 [ -f .env ] || cp .env.example .env
 ```
@@ -58,7 +72,7 @@ You> /models mlx Qwen3
 You> /model 1
 ```
 
-Search returns up to five MLX and GGUF matches. Use `/search --mlx TERM` or `/search --gguf TERM` to filter. Downloads go to `~/.cache/huggingface/hub` by default and print the command to load the model. If a GGUF repository offers multiple variants, use `/download OWNER/REPO FILENAME` to choose one. Use `/models mlx` or `/models llama` to list cached models offline and `/model NUMBER` to load one. [Model discovery and downloads](docs/cli.md#find-and-download-models)
+Search returns up to five MLX and GGUF matches with estimated VRAM for model weights when size metadata is available. Inference also needs memory for context and runtime buffers. Use `/search --mlx TERM` or `/search --gguf TERM` to filter. Downloads go to `~/.cache/huggingface/hub` by default and print the command to load the model. If a GGUF repository offers multiple variants, use `/download OWNER/REPO FILENAME` to choose one. Use `/models mlx` or `/models llama` to list cached models offline and `/model NUMBER` to load one. [Model discovery and downloads](docs/cli.md#find-and-download-models)
 
 ### Run cited web research
 
@@ -73,11 +87,10 @@ The general agent runs tools with your user permissions. Hosted models may recei
 
 ## Documentation
 
+- [Local web interface](docs/web.md)
 - [CLI and configuration](docs/cli.md): backends, research modes, interactive sessions, and data handling
 - [Architecture](docs/architecture.md): workflows and repository layout
 - [Tests and benchmarks](docs/benchmarks.md): commands, findings, and recorded results
-- Plans for [incident runbooks](docs/plans/INCIDENT_RUNBOOK_PLAN.md), [Jev research](docs/plans/JEV_RESEARCH_PLAN.md), and [Strata](docs/plans/STRATA_BACKEND_PLAN.md)
-- [Product architecture and milestones](PRODUCT_MILESTONES.md)
 
 ## License
 

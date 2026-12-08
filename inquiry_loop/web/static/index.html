@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inquiry Loop</title>
+  <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/style.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="top">
+    <a class="brand" href="/" aria-label="Inquiry Loop home"><span class="mark" aria-hidden="true">◉</span> Inquiry Loop</a>
+    <div class="top-actions"><span id="connection" role="status">Connecting</span><button data-command="/help">Commands</button></div>
+  </header>
+  <div class="layout">
+    <aside class="sidebar" aria-label="Workspace navigation">
+      <button class="primary new" data-command="/new">+ New conversation</button>
+      <nav class="modes" aria-label="Mode">
+        <button data-command="/chat" data-mode="chat">Chat</button>
+        <button data-command="/code" data-mode="code">Code</button>
+        <button data-command="/research" data-mode="research">Research</button>
+      </nav>
+      <div class="section-heading"><h2>Saved sessions</h2><button data-command="/sessions" class="quiet">Refresh</button></div>
+      <div id="sessions"><p class="muted">Load your saved conversations.</p></div>
+      <button class="quiet danger" data-command="/session delete all">Delete all sessions</button>
+      <div class="sidebar-bottom"><button class="quiet" data-command="/stats">Run statistics</button><button class="quiet" data-command="/quit">End workspace session</button></div>
+    </aside>
+    <main class="workspace">
+      <div class="workhead">
+        <div><h1 id="mode-title">Chat</h1><p id="mode-description">Conversation with the selected model.</p></div>
+        <div class="workhead-actions">
+          <label class="tool-call-setting"><input id="show-tool-calls" type="checkbox" aria-controls="results" checked> Show tool calls</label>
+          <button data-command="/status">Refresh status</button>
+        </div>
+      </div>
+      <div id="research-settings" hidden>
+        <label>Evidence check <select id="evidence"><option>shadow</option><option>off</option><option>enforce</option></select></label>
+        <label id="cutoff-label" hidden>Supported cutoff <input id="cutoff" type="number" min="0.01" max="1" step="0.01" value="0.60"></label>
+        <button id="apply-evidence">Apply</button>
+      </div>
+      <section id="conversation-scroll" class="conversation-scroll" aria-label="Conversation and activity" tabindex="0">
+        <section id="thread" class="thread" aria-label="Conversation"></section>
+        <p id="thinking-status" class="thinking-status" role="status" hidden>
+          Thinking<span class="thinking-dots" aria-hidden="true"><span></span><span></span><span></span></span>
+        </p>
+        <section id="results" class="results" aria-label="Run activity and command results" aria-live="polite"></section>
+      </section>
+      <form id="composer" class="composer">
+        <label for="message" class="visually-hidden">Message or slash command</label>
+        <textarea id="message" rows="2" maxlength="64000" placeholder="Write a message or type /help"></textarea>
+        <div class="compose-actions">
+          <span class="muted">⌘ / Ctrl + Enter to send</span>
+          <div class="button-row">
+            <button id="stop-request" type="button" hidden>Stop</button>
+            <button class="primary" type="submit">Send</button>
+          </div>
+        </div>
+      </form>
+    </main>
+    <aside class="inspector" aria-label="Model controls">
+      <h2>Active model</h2>
+      <dl id="status"></dl>
+      <button data-command="/model unload">Unload local model</button>
+      <div class="section-heading"><h2>Model library</h2></div>
+      <form id="models-form" class="controls">
+        <label>Backend <select id="backend"><option value="mlx">MLX</option><option value="llama">llama.cpp</option><option value="openai">OpenAI</option></select></label>
+        <label>Filter <input id="model-filter" placeholder="Model name or revision"></label>
+        <div class="button-row"><button type="submit">List models</button><button type="button" id="load-default">Load default</button></div>
+      </form>
+      <form id="explicit-model-form" class="controls">
+        <label>Model ID or cached path <input id="model-selector" required></label>
+        <button type="submit">Load specified model</button>
+      </form>
+      <form id="hub-form" class="controls">
+        <h2>Hugging Face</h2>
+        <label>Search <input id="hub-query" required placeholder="Model name or repo"></label>
+        <label>Format <select id="format"><option value="">Any format</option><option value="--mlx">MLX</option><option value="--gguf">GGUF</option></select></label>
+        <button type="submit">Search Hub</button>
+      </form>
+      <form id="effort-form" class="controls">
+        <label>Reasoning effort <select id="effort"><option>low</option><option selected>medium</option><option>high</option><option>max</option></select></label>
+        <button type="submit">Set effort</button>
+      </form>
+    </aside>
+  </div>
+  <dialog id="rename-session" aria-labelledby="rename-heading">
+    <form id="rename-form" method="dialog">
+      <h2 id="rename-heading">Rename saved session</h2>
+      <label>Session title <input id="session-title" name="title" required autofocus></label>
+      <div class="button-row"><button id="cancel-rename" type="button">Cancel</button><button class="primary" type="submit">Save title</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

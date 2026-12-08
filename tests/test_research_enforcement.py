@@ -68,8 +68,20 @@ class ResearchEnforcementTests(unittest.TestCase):
         return [payload for event, payload in self.events if event == kind]
 
     def assert_searches(self, *queries):
-        self.assertEqual(self.search.call_args_list, [call(query, max_results=5, provider="tavily")
+        self.assertEqual(self.search.call_args_list, [call(query, max_results=8, provider="tavily")
                                                       for query in queries])
+
+    def test_followup_excludes_a_link_that_now_returns_not_found(self):
+        self.prepare([found(INITIAL, NOVEL), found(INITIAL)], [PARTIAL, HIGH],
+                     model_response(PLAN), model_response("Availability was on July 15 [S1]."))
+        check_links = Mock(side_effect=[{}, {INITIAL["url"]: "HTTP 404"}])
+        answer = research.run_research(QUESTION, self.model, judge=self.judge, enforce=True,
+                                       search_fn=self.search, link_check_fn=check_links,
+                                       context=self.context)
+        self.assert_searches(QUESTION, QUERY)
+        self.assertEqual(self.judge.call_args.args[2], [{"id": "S1", **NOVEL}])
+        self.assertIn(NOVEL["url"], answer)
+        self.assertNotIn(INITIAL["url"], answer)
 
     def assert_checks(self, *attempts):
         checks = self.payloads("evidence_check")
@@ -197,10 +209,28 @@ class ResearchEnforcementTests(unittest.TestCase):
         self.assert_searches(QUESTION, QUERY)
         self.assertEqual([row["status"] for row in self.assert_checks(1, 2)], ["ok", "error"])
 
+    def test_fenced_plan_and_grouped_citations_with_inline_colon(self):
+        for fence in ("```json", "```"):
+            with self.subTest(fence=fence):
+                self.prepare([found(INITIAL), found(NOVEL)], [PARTIAL, HIGH],
+                             model_response(f"{fence}\n{PLAN}\n```"),
+                             model_response("Two dates [S1, S2]: July 1 [S1] and July 15 [S2,S1]. Release notes [S2]: July 15."))
+                answer = self.research()
+
+                self.assert_searches(QUESTION, QUERY)
+                self.assert_checks(1, 2)
+                self.assert_completed(answer, "Two dates [S1] [S2]: July 1 [S1] and July 15 [S2] [S1]. "
+                                               "Release notes [S2]: July 15.")
+                self.assertEqual(answer.split("\n\nSources\n\n")[1],
+                                 f"- [S1](<{INITIAL['url']}>)\n- [S2](<{NOVEL['url']}>)")
+
     def test_invalid_plans_do_not_trigger_a_second_search(self):
         invalid = {
             "malformed JSON": "{",
-            "fenced JSON": f"```json\n{PLAN}\n```",
+            "leading prose": f"Here is a plan.\n```json\n{PLAN}\n```",
+            "trailing prose": f"```json\n{PLAN}\n```\nHere is why.",
+            "multiple blocks": f"```json\n{PLAN}\n```\n```json\n{PLAN}\n```",
+            "invalid fenced object": '```json\n{"gap":"date"}\n```',
             "missing gap": json.dumps({"query": QUERY}),
             "extra key": json.dumps({"gap": "date", "query": QUERY, "provider": "instant-answer"}),
             "non-string query": json.dumps({"gap": "date", "query": [QUERY]}),
@@ -239,6 +269,27 @@ class ResearchEnforcementTests(unittest.TestCase):
 
 
 class ResearchEnforcementCliTests(unittest.TestCase):
+    def test_interactive_shadow_reports_threshold_without_a_followup(self):
+        judge = Mock(configured=True)
+        judge.judge.return_value = judgment("partial", 0.40, 0.55, 0.05)
+        search = Mock(return_value=found(INITIAL))
+        model = Mock()
+        model.respond.return_value = model_response(BASE_ANSWER)
+        runner = research.run_research
+        commands = ["/research shadow 0.5", QUESTION, "/quit"]
+        with (patch("inquiry_loop.cli.create_model", return_value=model),
+              patch("inquiry_loop.providers.jev_eng.JevClient", return_value=judge),
+              patch("inquiry_loop.research.run_research", side_effect=lambda *a, **kw: runner(*a, **kw, search_fn=search)),
+              patch("builtins.input", side_effect=commands),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["--no-trace", "--interactive"]), 0)
+        self.assertIn(BASE_ANSWER, output.getvalue())
+        self.assertIn("Jev evidence check (shadow) — partial", output.getvalue())
+        self.assertIn("supported probability 40.0% is below the 50.0% threshold", output.getvalue())
+        search.assert_called_once()
+        judge.judge.assert_called_once()
+        model.respond.assert_called_once()
+
     def test_interactive_and_one_shot_accept_enforce_with_optional_cutoff(self):
         for interactive in (False, True):
             for explicit in (False, True):

@@ -1,0 +1,57 @@
+# Local web interface
+
+Run from the repository root with Python 3.11 or newer.
+
+```bash
+python3 -m pip install -r requirements-web.txt
+python3 -m inquiry_loop.web --workspace .
+```
+
+Open `http://127.0.0.1:8765`. Look for the green “I” in the browser tab. The stub is the default and uses no API credentials. Select a real model in the model library, or start the service with a backend and optional model override.
+
+```bash
+python3 -m inquiry_loop.web --llm mlx --workspace /path/to/project
+python3 -m inquiry_loop.web --llm llama --model-path /path/to/model.gguf
+python3 -m inquiry_loop.web --llm openai --model gpt-6.2-sol
+```
+
+The native process uses Metal for MLX on Apple silicon and can run llama.cpp on macOS or Linux when the corresponding executable is installed. Start with `--llm strata --base-url URL --model ID` to use an administrator-configured Strata endpoint. Use the usual environment variables for backend and provider credentials. To see all startup options, run `python3 -m inquiry_loop.web --help`. [CLI configuration](cli.md#configuration)
+
+## Workflows
+
+- **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Browser Git supports inspection through `status`, `log`, `diff`, and `show`, with a limited set of options. Code file access stays in the configured workspace and excludes application configuration, session storage, and Git metadata.
+- **Public research** uses Tavily and a selected synthesis model. Switch among off, shadow, and enforce in the interface or enter `/research enforce 0.65`. Sources show their citation IDs and clickable URLs. The app expands grouped citations such as `[S1, S2]` and accepts a follow-up plan returned in a single JSON code block. Research skips confirmed 404 and 410 responses before synthesis. The Jev verdict appears below the sources, including when you reopen a saved session. Enforce shows both checks when it reassesses evidence from a focused follow-up.
+- **Model library** lists the local Hugging Face cache or models available to the configured OpenAI project. Hub search shows up to five unique repositories, each with a format, a VRAM estimate, and a **Download** button. When a GGUF repository offers several variants, each appears in one row with a **Download** button and its download size in GiB. The size includes all shards for a split variant and shows **Size unknown** if Hugging Face lacks complete size metadata. Runtime memory also includes the context cache and inference buffers. Completed model downloads offer a load action. Use `/model 1` after a list or select the model directly. Explicit browser paths must be in the cache or match the startup model path.
+- **Delete a cached model** from its row in the local Model library, or enter `/model delete NUMBER`. The preview lists the exact files and estimated disk space. If the model is loaded, use **Unload local model** in the web app or `/model unload` in the CLI that holds it, then retry. A partial deletion offers **Review remaining files**. Shared cache files and saved conversations are preserved. [Cache deletion details](cli.md#delete-a-cached-model)
+- **Sessions** provides resume, rename, run statistics, and deletion. Choose **Rename** beside a saved session, or enter `/session ID rename "TITLE"` in the composer. Selecting a saved session loads its original model if needed, then restores its conversation and mode in the matching workspace. Sessions created from the cache picker load the saved revision. External model files and endpoints require the corresponding startup configuration. There is a browser confirmation before deletion. Use **End workspace session** to release model resources and reset the active conversation.
+- **New conversation** opens a blank Code thread. Switching to Chat or Research also starts blank. Earlier threads are still available in Saved sessions.
+
+The conversation and run activity scroll independently of the composer. New replies follow the latest message while you are at the bottom, so you can scroll back to read earlier replies. After you send a prompt, **Thinking…** stays visible until the run returns an answer or reports an error. Use **Show tool calls** next to **Refresh status** to show or hide tool activity, research follow-up activity, skipped-source notices, and expandable Jev evidence details. The browser remembers the setting. Answers and their Jev verdict summaries stay visible, and tools continue to run and record traces. The command palette shows the available commands. You can enter the [interactive CLI syntax](cli.md#interactive-sessions) directly in the composer. A reload reconnects to the current run when its event buffer is available. It does not resubmit a prompt.
+
+Use the **Copy response** icon at the top of an assistant message to copy its original text, including any source links.
+
+When a llama.cpp model call hits a token limit, the activity area shows the prompt and generated token counts reported for the final attempt, along with the configured output limit and context size. Missing counts show as **unavailable**. The notice is visible with **Show tool calls** unchecked, and tracing saves the counts in a `model_token_limit` event.
+
+To limit how many generated tokens a compatible GGUF model spends thinking, set `LLAMA_REASONING_BUDGET` in `.env` and restart the web process. The budget applies to each model call, including follow-up planning and final synthesis in Research. [llama.cpp settings](cli.md#local-gguf-models-with-llamacpp)
+
+For MLX models, use `MLX_REASONING_BUDGET` to opt in to capped thinking on compatible models and `MLX_TIMEOUT` to set a timeout in seconds. Both apply per model call. Restart the web process after editing `.env`. [MLX settings](cli.md#model-backends)
+
+Click **Stop** next to **Send** while a Chat, Code, or Research prompt is running. The composer becomes available again when the run has stopped. MLX stops at the next generation checkpoint. For active llama.cpp inference, stopping shuts down its private server and the next prompt reloads the selected GGUF automatically. Model loading and calls already in progress to tools or other providers may need to return first. Stopping keeps the last completed conversation checkpoint and any trace events already recorded. Changes already made by a tool stay in the workspace.
+
+## State and access
+
+The web app binds to loopback by default and shares one workspace between its browser tabs. Hosted inference can receive prompts and tool observations. Public research sends queries to Tavily and can send evidence to Jev, even when the selected synthesis model is local.
+
+Web sessions default to `.agent/web-sessions.sqlite3`. To choose another store, use `--db PATH`. Use `--no-trace` to keep requests independent and avoid writing run events to SQLite. The web UI and API run together in a native process.
+
+### Access from another device on your LAN
+
+On the host, start the web app with its private IPv4 address. Keep any model or workspace flags you already use.
+
+```bash
+python3 -m inquiry_loop.web --lan-host 192.168.250.142 --workspace .
+```
+
+Choose a password of at least 16 characters when prompted. From the other device, open `http://192.168.250.142:8765` and sign in as `inquiry` using that password. For unattended startup, set `INQUIRY_LOOP_WEB_PASSWORD` in the process environment.
+
+LAN mode listens on the specified interface and shares the configured workspace and saved sessions with anyone who has the password. It uses plain HTTP, so use it on a trusted LAN and leave the port closed to the public internet. If a device on the LAN cannot connect, check Wi-Fi client isolation and the host firewall’s inbound rules for port 8765.

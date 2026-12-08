@@ -50,30 +50,50 @@ class InteractiveModels:
             model.reasoning_effort = self._reasoning_efforts.get(model.model, model.reasoning_effort)
         self._active = key
 
-    def switch(self, backend, **options):
-        key = (backend, tuple(sorted(options.items())))
-        if key in self._loaded and key != self._retiring:
-            self._activate(key)
-            return
+    def _unload(self, key):
+        if self._active == key:
+            self._active = None
+        self._retiring = key
+        close_model(self._loaded[key])
+        del self._loaded[key]
+        self._retiring = None
 
+    def unload_local(self):
+        local = next((entry for entry in self._loaded if entry[0] in _LOCAL), None)
+        if local is None:
+            return False
+        self._unload(local)
+        return True
+
+    def switch(self, backend, *, replace_active=False, validate=None, **options):
+        """Select a model and optionally validate a checkpoint before replacing the active one."""
+        key = (backend, tuple(sorted(options.items())))
         previous = self._active
+        if key in self._loaded and key != self._retiring:
+            result = validate(self._loaded[key]) if validate is not None else None
+            if replace_active and previous != key and previous in self._loaded:
+                self._unload(previous)
+            self._activate(key)
+            return result
+
         local = next((entry for entry in self._loaded if entry[0] in _LOCAL), None)
         released_local = False
+        loaded = False
         try:
             if backend == "llama":
                 from inquiry_loop.backends.llama_eng import resolve_server
 
                 resolve_server(**options)
             if backend in _LOCAL and local is not None:
-                if previous == local:
-                    self._active = None
-                self._retiring = local
-                close_model(self._loaded[local])
-                del self._loaded[local]
-                self._retiring = None
-                released_local = True
+                released_local = self.unload_local()
             self._load(key)
+            loaded = True
+            result = validate(self._loaded[key]) if validate is not None else None
+            if replace_active and previous != key and previous in self._loaded:
+                self._unload(previous)
         except Exception as exc:
+            if loaded:
+                self._unload(key)
             if released_local and previous == local:
                 try:
                     self._load(previous)
@@ -86,6 +106,7 @@ class InteractiveModels:
                 raise ValueError(f"Could not load {backend}: {exc}. Restored {previous[0]}.") from exc
             raise ValueError(f"Could not load {backend}: {exc}") from exc
         self._activate(key)
+        return result
 
     def close(self):
         with ExitStack() as stack:

@@ -4,6 +4,8 @@ from enum import Enum
 import copy
 from typing import Callable
 
+from inquiry_loop.cancellation import Cancellation
+
 
 REPLAY_ITEMS_KEY = "_replay_items"
 
@@ -15,6 +17,13 @@ class RunStatus(str, Enum):
     TOOL_ERROR_LIMIT = 'tool_error_limit'
     FAILED = 'failed'
     INTERRUPTED = 'interrupted'
+
+
+class ModelTokenLimitError(ValueError):
+    def __init__(self, message, *, prompt_tokens, completion_tokens, max_tokens, context_size):
+        super().__init__(message)
+        self.token_usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+                            "max_tokens": max_tokens, "context_size": context_size}
 
 
 @dataclass
@@ -67,6 +76,24 @@ class RunContext:
     status: RunStatus = RunStatus.RUNNING
     emit: Callable[[str, dict], None] = lambda *_: None
     replay_items: dict[str, list[dict]] = field(default_factory=dict, repr=False)
+    cancellation: Cancellation | None = field(default=None, repr=False)
+
+    def check_cancelled(self):
+        if self.cancellation is not None:
+            self.cancellation.check()
+
+    def respond(self, model, messages, **options):
+        self.check_cancelled()
+        if self.cancellation is not None and getattr(model, "supports_cancellation", False) is True:
+            options["cancellation"] = self.cancellation
+        try:
+            response = model.respond(messages, **options)
+        except ModelTokenLimitError as exc:
+            self.check_cancelled()
+            self.emit("model_token_limit", exc.token_usage)
+            raise
+        self.check_cancelled()
+        return response
 
     def model_messages(self, model, messages):
         if not self.replay_items or getattr(model, "preserves_replay_items", False) is not True:

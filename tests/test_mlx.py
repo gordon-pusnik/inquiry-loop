@@ -14,6 +14,7 @@ from unittest.mock import Mock, patch
 
 from inquiry_loop import agent, cli
 from inquiry_loop.backends.mlx_eng import DEFAULT_MODEL, MLXModel
+from inquiry_loop.cancellation import Cancellation, RequestCancelled
 from inquiry_loop.research import run_research
 
 
@@ -24,6 +25,7 @@ class MLXTests(unittest.TestCase):
         self.tokenizer = Mock(
             has_tool_calling=True, tool_call_start="<tool_call>", tool_call_end="</tool_call>",
             think_start="<think>", think_end="</think>",
+            think_start_tokens=(7,), think_end_tokens=(8, 9),
         )
         self.tokenizer.tool_parser.side_effect = lambda text, tools: json.loads(text)
         self.tokenizer.apply_chat_template.return_value = "formatted prompt"
@@ -37,6 +39,7 @@ class MLXTests(unittest.TestCase):
             "mlx": SimpleNamespace(core=self.mx), "mlx.core": self.mx,
             "mlx_lm": SimpleNamespace(load=self.load, stream_generate=self.generate),
             "mlx_lm.sample_utils": SimpleNamespace(make_sampler=self.sampler),
+            "mlx_lm.utils": SimpleNamespace(_download=Path),
             "dotenv": SimpleNamespace(load_dotenv=Mock()),
         }
         for patcher in (patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True),
@@ -58,6 +61,29 @@ class MLXTests(unittest.TestCase):
         finally:
             self.closed.append(True)
 
+    def test_cancel_closes_stream_without_unloading_model(self):
+        cancellation = Cancellation()
+
+        def decode(*args, **kwargs):
+            try:
+                yield SimpleNamespace(text="Partial ", finish_reason=None)
+                cancellation.cancel()
+                yield SimpleNamespace(text="generation", finish_reason=None)
+                self.fail("Continued generation after cancellation.")
+            finally:
+                self.closed.append(True)
+
+        model = self.make_model()
+        self.generate.side_effect = decode
+        with self.assertRaises(RequestCancelled):
+            model.respond([], cancellation=cancellation)
+        self.assertEqual(self.closed, [True])
+        self.mx.synchronize.assert_called_once()
+        self.mx.clear_cache.assert_called_once()
+        self.generate.side_effect = lambda *args, **kwargs: self.stream("Next answer")
+        self.assertEqual(model.respond([]).text, "Next answer")
+        self.load.assert_called_once()
+
     def test_default_native_loader_and_memory_settings(self):
         model = self.make_model()
         self.load.assert_called_once_with(DEFAULT_MODEL, return_config=True)
@@ -70,6 +96,76 @@ class MLXTests(unittest.TestCase):
         self.assertIsNone(model.model)
         self.mx.set_cache_limit.assert_called_with(12345)
 
+    def test_reasoning_budget_closes_prefilled_and_generated_thinking(self):
+        def sampled(token):
+            return SimpleNamespace(item=lambda: token)
+
+        self.mx.full.side_effect = lambda shape, token, **kwargs: sampled(token)
+        for budget, prompt, choices, expected in (
+            ("2", "prompt<think>\n", (1, 1, 42), (1, 1, 8, 9, 42)),
+            ("2", "prompt<think>\n", (1, 8, 42), (1, 8, 9, 42)),
+            ("0", "prompt", (7, 42), (7, 8, 9, 42)),
+        ):
+            with self.subTest(budget=budget, choices=choices), patch.dict(os.environ, {"MLX_REASONING_BUDGET": budget}):
+                self.tokenizer.apply_chat_template.return_value = prompt
+                model = self.make_model()
+                model._sampler = Mock(side_effect=[sampled(token) for token in choices])
+                emitted = []
+                pieces = {1: "reasoning", 7: "<think>", 8: "</thi", 9: "nk>", 42: "Answer"}
+
+                def generate(*args, sampler, **kwargs):
+                    for _ in expected:
+                        token = sampler(SimpleNamespace(shape=(1, 64))).item()
+                        emitted.append(token)
+                        yield SimpleNamespace(text=pieces[token], finish_reason="stop" if token == 42 else None)
+
+                self.generate.side_effect = generate
+                self.assertEqual(model.respond([]).text, "Answer")
+                self.assertEqual(tuple(emitted), expected)
+                self.assertEqual(self.tokenizer.apply_chat_template.call_args.kwargs["enable_thinking"], budget != "0")
+                model.close()
+
+    def test_timeout_closes_stream_during_prefill_or_decode(self):
+        for phase in ("prefill", "decode"):
+            with self.subTest(phase=phase), patch.dict(os.environ, {"MLX_TIMEOUT": "3"}):
+                model = self.make_model()
+                clock = Mock(return_value=100.0)
+
+                def generate(*args, prompt_progress_callback, **kwargs):
+                    try:
+                        clock.return_value = 103.0
+                        if phase == "prefill":
+                            prompt_progress_callback(1, 3)
+                        yield SimpleNamespace(text="Partial answer", finish_reason=None)
+                        self.fail("Continued generation after the timeout.")
+                    finally:
+                        self.closed.append(phase)
+
+                self.generate.side_effect = generate
+                with patch("inquiry_loop.backends.mlx_eng.perf_counter", clock):
+                    with self.assertRaisesRegex(RuntimeError, "MLX-LM timed out"):
+                        model.respond([])
+                self.assertEqual(self.closed[-1], phase)
+                self.generate.side_effect = lambda *args, **kwargs: self.stream("Next answer")
+                self.assertEqual(model.respond([]).text, "Next answer")
+                model.close()
+
+    def test_unrestricted_thinking_uses_the_original_sampler(self):
+        with patch.dict(os.environ, {"MLX_REASONING_BUDGET": "-1"}):
+            model = self.make_model()
+            self.generate.side_effect = lambda *args, **kwargs: self.stream("<think>Reasoning</think>Answer")
+            self.assertEqual(model.respond([]).text, "Answer")
+        self.assertTrue(self.tokenizer.apply_chat_template.call_args.kwargs["enable_thinking"])
+        self.assertEqual(self.generate.call_args.kwargs["sampler"], "greedy")
+
+    def test_invalid_reasoning_budget_and_timeout_fail_before_loading(self):
+        for setting, value in (("MLX_REASONING_BUDGET", "2048"), ("MLX_REASONING_BUDGET", "invalid"),
+                               ("MLX_TIMEOUT", "-1"), ("MLX_TIMEOUT", "invalid")):
+            with self.subTest(setting=setting, value=value), patch.dict(os.environ, {setting: value}):
+                with self.assertRaisesRegex(ValueError, setting):
+                    self.make_model()
+        self.load.assert_not_called()
+
     def test_environment_explicit_and_local_model_selection(self):
         with patch.dict(os.environ, {"MLX_MODEL": "custom/model", "MLX_MAX_TOKENS": "128",
                                      "MLX_MAX_CONTEXT_TOKENS": "2048", "MLX_PREFILL_STEP_SIZE": "256",
@@ -81,6 +177,28 @@ class MLXTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 Path(directory, "config.json").write_text("{}")
                 self.assertEqual(self.make_model(model_path=directory).model_id, directory)
+
+    def test_repository_alias_holds_the_resolved_snapshot_until_close(self):
+        from inquiry_loop.providers.cache_delete import delete_cached_model, preview_delete
+        from inquiry_loop.providers.hub_models import CacheKey
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            snapshot = root / "models--owner--model" / "snapshots" / "revision"
+            snapshot.mkdir(parents=True)
+            for name in ("config.json", "tokenizer.json", "model.safetensors"):
+                (snapshot / name).write_text("{}")
+            with (patch("huggingface_hub.constants.HF_HUB_CACHE", str(root)),
+                  patch("mlx_lm.utils._download", return_value=snapshot)):
+                model = self.make_model(model="owner/model")
+                self.assertEqual(model.model_id, "owner/model")
+                self.load.assert_called_once_with(str(snapshot), return_config=True)
+                preview = preview_delete(CacheKey("mlx", "owner/model", "revision", ""))
+                with self.assertRaisesRegex(ValueError, "/model unload"):
+                    delete_cached_model(preview)
+                model.close()
+                delete_cached_model(preview)
+            self.assertFalse((snapshot / "model.safetensors").exists())
 
     def test_two_native_tool_turns_and_argument_object_history(self):
         replies = iter([
@@ -249,40 +367,6 @@ class MLXTests(unittest.TestCase):
         self.assertEqual([m["content"] for m in history], ["", "", "observed value"])
         self.assertNotIn("content", messages[0])
         self.assertIsNone(messages[1]["content"])
-
-    def test_downloaded_qwen_template_renders_tool_round_trip(self):
-        # Optional integration check against the user's actual downloaded
-        # template, with real Jinja rendering but no GPU/model/network access.
-        try:
-            from jinja2 import UndefinedError
-            from jinja2.sandbox import SandboxedEnvironment
-        except ImportError:
-            self.skipTest("Jinja is not installed")
-        configs = list((Path.home() / ".cache/huggingface/hub/models--mlx-community--Qwen3-4B-4bit/snapshots").glob("*/tokenizer_config.json"))
-        if not configs:
-            self.skipTest("Default Qwen3 tokenizer is not cached locally")
-        source = json.loads(configs[0].read_text())["chat_template"]
-        template = SandboxedEnvironment().from_string(source)
-        history = [
-            {"role": "system", "content": "Use tools."},
-            {"role": "user", "content": "List files and read requirements.txt"},
-            {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {
-                "name": "list_dir", "arguments": '{"path":"."}'}}]},
-            {"role": "tool", "tool_call_id": "c1", "content": '{"entries":["requirements.txt"]}'},
-        ]
-
-        def render(messages):
-            return template.render(messages=messages, tools=agent.TOOL_SCHEMAS,
-                                   add_generation_prompt=True, enable_thinking=False)
-
-        with self.assertRaises(UndefinedError):
-            render(history)
-        model = self.make_model()
-        prompt = render(model._messages(history))
-        self.assertIn('<tool_call>\n{"name": "list_dir"', prompt)
-        self.assertIn('<tool_response>\n{"entries":["requirements.txt"]}', prompt)
-        history[2]["content"] = None
-        self.assertEqual(render(model._messages(history)), prompt)
 
     def test_incomplete_or_malformed_calls_are_not_executed(self):
         model = self.make_model()

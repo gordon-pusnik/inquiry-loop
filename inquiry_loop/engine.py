@@ -55,8 +55,9 @@ def chat(messages: list[dict[str, str]], model, *, context=None) -> ModelRespons
         raise ValueError("Chat must end with a nonempty user message.")
 
     request = context.model_messages(model, prompt) if context is not None else prompt
-    response = ModelResponse.coerce(model.respond(request, allow_tools=False),
-                                    getattr(model, "last_stats", None))
+    raw_response = (context.respond(model, request, allow_tools=False) if context is not None
+                    else model.respond(request, allow_tools=False))
+    response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
     if response.tool_calls or response.finish_reason in ("tool_calls", "function_call"):
         raise ValueError("Chat received an unexpected tool call.")
     if not response.text.strip():

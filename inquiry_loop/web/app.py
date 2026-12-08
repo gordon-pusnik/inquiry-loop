@@ -1,0 +1,269 @@
+"""FastAPI service and resumable run streams for local or private LAN access."""
+
+import asyncio
+from base64 import b64decode
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from hashlib import sha256
+import hmac
+from ipaddress import ip_address, ip_network
+import json
+from pathlib import Path
+import secrets
+import shlex
+from threading import Lock
+from uuid import UUID
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from pydantic import BaseModel, Field
+
+from inquiry_loop.agent import MAX_STEPS
+from inquiry_loop.cancellation import Cancellation
+from inquiry_loop.paths import STATE_DIR
+from inquiry_loop.web.controller import Controller, is_prompt
+
+STATIC = Path(__file__).with_name("static")
+COOKIE = "inquiry_loop_local"
+LAN_USERNAME = "inquiry"
+_PRIVATE_LAN = tuple(ip_network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
+
+
+def is_lan_address(value):
+    try:
+        address = ip_address(value)
+    except ValueError:
+        return False
+    return any(address in network for network in _PRIVATE_LAN)
+
+
+def _basic_auth_matches(header, expected_digest):
+    scheme, _, encoded = header.partition(" ")
+    if scheme.lower() != "basic":
+        return False
+    try:
+        credentials = b64decode(encoded, validate=True)
+    except ValueError:
+        return False
+    return hmac.compare_digest(sha256(credentials).digest(), expected_digest)
+
+
+class Command(BaseModel):
+    id: UUID
+    text: str = Field(min_length=1, max_length=64_000)
+    confirm_delete: bool = False
+
+
+class Jobs:
+    def __init__(self, controller):
+        self.controller = controller
+        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inquiry-loop")
+        self.lock = Lock()
+        self.items = {}
+        self.requests = {}
+        self.state = controller.state()
+        self.active = None
+
+    def submit(self, identifier, text):
+        fingerprint = sha256(text.encode()).digest()
+        with self.lock:
+            if identifier in self.requests:
+                if self.requests[identifier] != fingerprint:
+                    raise HTTPException(409, "This command ID already belongs to a different request.")
+                return
+            if self.active is not None:
+                raise HTTPException(409, "Another command is running. Wait for it to finish.")
+            if len(self.requests) >= 16384:
+                raise HTTPException(507, "Restart the local web service to clear its command history.")
+            if len(self.items) >= 32:
+                del self.items[next(iter(self.items))]
+            self.requests[identifier] = fingerprint
+            cancellation = Cancellation() if is_prompt(text) else None
+            self.items[identifier] = {"events": [], "done": False, "cancellation": cancellation}
+            self.active = identifier
+            self.executor.submit(self._execute, identifier, text, cancellation)
+
+    def cancel(self, identifier):
+        with self.lock:
+            job = self.items.get(identifier)
+            if job is None:
+                raise HTTPException(404, "The command is no longer available.")
+            cancellation = job["cancellation"]
+            return identifier == self.active and cancellation is not None and cancellation.cancel()
+
+    def _execute(self, identifier, text, cancellation):
+        def emit(kind, payload):
+            data = json.dumps({"kind": kind, "payload": payload}, ensure_ascii=False, default=str)
+            with self.lock:
+                self.items[identifier]["events"].append(data)
+
+        try:
+            self.controller.dispatch(text, emit, cancellation)
+        except Exception as exc:
+            if cancellation is not None and cancellation.seal():
+                emit("stopped", {})
+            else:
+                emit("error", {"message": str(exc)})
+        finally:
+            try:
+                state = self.controller.state()
+            except Exception:
+                state = self.state
+                emit("error", {"message": "Could not refresh workspace state."})
+            with self.lock:
+                self.state = state
+                self.items[identifier]["done"] = True
+                self.active = None
+
+    def snapshot(self):
+        with self.lock:
+            return {"state": self.state, "active": self.active}
+
+    def read(self, identifier, offset):
+        with self.lock:
+            job = self.items.get(identifier)
+            return (job["events"][offset:], job["done"]) if job is not None else None
+
+    def close(self):
+        self.executor.submit(self.controller.close)
+        self.executor.shutdown(wait=True)
+
+    def initialize(self):
+        self.controller.initialize()
+        self.state = self.controller.state()
+
+
+def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend="stub",
+               model=None, model_path=None, base_url=None, max_steps=MAX_STEPS, port=8765,
+               lan_host=None, lan_password=None):
+    if lan_host is not None:
+        if not is_lan_address(lan_host):
+            raise ValueError("--lan-host requires a private IPv4 address assigned to this machine.")
+        if lan_password is None or len(lan_password) < 16 or not lan_password.strip():
+            raise ValueError("LAN access requires a password of at least 16 characters.")
+        credential_digest = sha256(f"{LAN_USERNAME}:{lan_password}".encode()).digest()
+        allowed_names = (lan_host,)
+    else:
+        credential_digest = None
+        allowed_names = ("127.0.0.1", "localhost", "[::1]")
+    port_suffix = f":{port}" if port != 80 else ""
+    origins = {f"{name}:{port}": f"http://{name}{port_suffix}" for name in allowed_names}
+    if port == 80:
+        origins.update({name: f"http://{name}" for name in allowed_names})
+    workspace = Path(workspace).expanduser().resolve(strict=True) if workspace is not None else None
+    if workspace is not None and not workspace.is_dir():
+        raise ValueError("Workspace must be a directory.")
+    controller = Controller(db=db, workspace=workspace, backend=backend, model=model,
+                            model_path=model_path, base_url=base_url, max_steps=max_steps)
+    jobs = Jobs(controller)
+    token = secrets.token_urlsafe(32)
+
+    @asynccontextmanager
+    async def lifespan(_):
+        try:
+            await asyncio.wrap_future(jobs.executor.submit(jobs.initialize))
+            yield
+        finally:
+            await asyncio.to_thread(jobs.close)
+
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.middleware("http")
+    async def protect(request: Request, call_next):
+        expected_origin = origins.get(request.headers.get("host", ""))
+        origin = request.headers.get("origin")
+        site = request.headers.get("sec-fetch-site")
+        if (expected_origin is None or site not in {None, "none", "same-origin"}
+                or (origin is not None and origin != expected_origin)
+                or (request.method == "POST" and origin != expected_origin)):
+            return JSONResponse({"detail": "Only same-origin requests to the configured address are accepted."},
+                                status_code=403)
+        if credential_digest is not None:
+            if request.client is None or not is_lan_address(request.client.host):
+                return JSONResponse({"detail": "LAN access requires a private IPv4 client."}, status_code=403)
+            if not _basic_auth_matches(request.headers.get("authorization", ""), credential_digest):
+                return JSONResponse({"detail": "Sign in to Inquiry Loop."}, status_code=401, headers={
+                    "WWW-Authenticate": 'Basic realm="Inquiry Loop", charset="UTF-8"',
+                    "Cache-Control": "no-store",
+                })
+        if request.url.path.startswith("/api/") and not hmac.compare_digest(
+                request.cookies.get(COOKIE, "").encode(), token.encode()):
+            return JSONResponse({"detail": "Open the local Inquiry Loop page first."}, status_code=403)
+        response = await call_next(request)
+        response.headers.update({
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+        })
+        return response
+
+    @app.get("/")
+    async def page():
+        response = FileResponse(STATIC / "index.html")
+        response.set_cookie(COOKIE, token, httponly=True, samesite="strict")
+        return response
+
+    @app.get("/assets/{name}")
+    async def asset(name: str):
+        if name not in {"app.js", "style.css", "favicon.png"}:
+            raise HTTPException(404)
+        return FileResponse(STATIC / name)
+
+    @app.get("/api/state")
+    async def state():
+        return jobs.snapshot()
+
+    @app.post("/api/commands", status_code=202)
+    async def submit(command: Command):
+        text = command.text.strip()
+        if not text:
+            raise HTTPException(422, "Enter a command or message.")
+        if text.startswith(("/session", "/model", "'/session", '"/session')):
+            try:
+                parts = shlex.split(text)
+            except ValueError:
+                parts = []
+            deletes = parts[:2] == ["/session", "delete"] or parts[:3] == ["/model", "delete", "confirm"]
+            if deletes and not command.confirm_delete:
+                raise HTTPException(422, "Confirm deletion before sending this command.")
+        identifier = str(command.id)
+        jobs.submit(identifier, text)
+        return {"id": identifier}
+
+    @app.get("/api/commands/{identifier}/events")
+    async def events(identifier: UUID, request: Request):
+        identifier = str(identifier)
+        if jobs.read(identifier, 0) is None:
+            raise HTTPException(404, "The command is no longer available.")
+        try:
+            offset = max(0, int(request.headers.get("last-event-id", "0")))
+        except ValueError:
+            offset = 0
+
+        async def stream():
+            cursor = offset
+            while not await request.is_disconnected():
+                updates = jobs.read(identifier, cursor)
+                if updates is None:
+                    yield 'event: update\ndata: {"kind":"error","payload":{"message":"The run buffer expired."}}\n\n'
+                    yield "event: done\ndata: {}\n\n"
+                    break
+                batch, done = updates
+                for event in batch:
+                    cursor += 1
+                    yield f"id: {cursor}\nevent: update\ndata: {event}\n\n"
+                if done:
+                    yield "event: done\ndata: {}\n\n"
+                    break
+                if not batch:
+                    yield ": waiting\n\n"
+                await asyncio.sleep(0.25)
+
+        return StreamingResponse(stream(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
+
+    @app.post("/api/commands/{identifier}/cancel")
+    async def cancel(identifier: UUID):
+        return {"accepted": jobs.cancel(str(identifier))}
+
+    return app
