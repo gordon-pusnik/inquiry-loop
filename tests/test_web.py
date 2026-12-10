@@ -209,17 +209,30 @@ class WebTests(unittest.TestCase):
             self.run_command("/research off", client=client)
             self.run_command("Earlier research question", client=client)
             research_id = self.state(client)["session"]
+            saved_ids = {chat_id, research_id}
             self.run_command("/new", client=client)
-            self.assertEqual(self.state(client)["mode"], "code")
-            self.assertEqual(self.state(client)["history"], [])
-            for command, mode in (("/chat", "chat"), ("/research", "research")):
+            state = self.state(client)
+            self.assertEqual(state["mode"], "code")
+            self.assertEqual(state["history"], [])
+            self.assertIsNone(state["session"])
+            self.assertCountEqual([item["id"] for item in state["sessions"]], saved_ids)
+            for command, mode in (("/chat", "chat"), ("/research", "research"), ("/code", "code")):
                 self.run_command(command, client=client)
                 state = self.state(client)
                 self.assertEqual(state["mode"], mode)
                 self.assertEqual(state["history"], [])
                 self.assertIsNone(state["session"])
+                self.assertCountEqual([item["id"] for item in state["sessions"]], saved_ids)
             self.run_command("/chat", client=client)
             self.run_command("New chat question", client=client)
+            state = self.state(client)
+            new_id = state["session"]
+            self.assertIsNotNone(new_id)
+            self.assertNotIn(new_id, saved_ids)
+            self.assertCountEqual([item["id"] for item in state["sessions"]], saved_ids | {new_id})
+            new_session = next(item for item in state["sessions"] if item["id"] == new_id)
+            self.assertEqual(new_session["mode"], "chat")
+            self.assertEqual(new_session["title"], "New chat question")
             self.assertEqual(model.respond.call_args.args[0], [{"role": "user", "content": "New chat question"}])
             for sid, question in ((chat_id, "Earlier chat question"), (research_id, "Earlier research question")):
                 self.run_command("/resume " + sid, client=client)

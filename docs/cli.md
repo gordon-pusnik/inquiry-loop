@@ -89,7 +89,7 @@ Use the Left and Right arrow keys to move within a question before submitting it
 | `/download OWNER/REPO [FILENAME]` | Cache a model snapshot or selected file and print its load command when available. |
 | `/status` | Show the active engine, model, cached revision where available, mode, and reasoning effort. In research mode, include the evidence setting and threshold, for example `Mode: research (enforce, threshold: 0.65)`. The threshold is `n/a` in off mode and in shadow mode without an explicit threshold. Works with `--no-trace`. |
 | `/research [off\|shadow [threshold]\|enforce [threshold]]` | Switch to research in the current session. With no argument, use `shadow`. |
-| `/new` | Start a clean session in the general agent mode while keeping the model loaded. |
+| `/new` | Start a fresh conversation in Code mode while keeping the model loaded. The first request creates a saved session in the selected mode when tracing is enabled. |
 | `/sessions` | List saved sessions and backend identities. |
 | `/session ID rename "TITLE"` | Rename a saved session by full ID or unique prefix. |
 | `/session delete ID` | Delete one saved session by full ID or unique prefix, including its runs and trace events. |
@@ -112,6 +112,8 @@ Reasoning effort: unavailable
 For llama.cpp, `/status` shows the path selected by `--model-path` or `LLAMA_MODEL_PATH`, including the GGUF filename when it comes from a Hugging Face snapshot. For MLX, it shows the model repository ID or local model directory.
 
 Use `/model` to switch without exiting. It keeps the current mode. An engine name alone selects its configured default from `.env`. An explicit ID or path applies to the running process. The CLI keeps a local model resident during a switch to OpenAI and unloads it before loading a different local model. Traced conversations stay with the backend, model, cached revision, and mode that created them. Returning to that combination restores its active conversation.
+
+Use `/new` followed by `/chat` or `/research` to start fresh in that mode. The reset clears the active conversation for every model and mode. Use `/sessions` and `/resume ID` to return to an earlier saved conversation.
 
 The default database is `.agent/sessions.sqlite3`. Use `--db PATH` to choose another location or `--no-trace` to work without persistence. With tracing disabled, mode switches still work and each request starts with fresh history. Resume requires the original backend, model identity, and working directory. It restores the mode and last completed checkpoint without replaying tool calls. Research resumes in shadow mode in a new CLI process. From the command line, use `python3 agent.py --resume ID --interactive`, or give `--resume ID` a follow-up request. Select the original backend and model if they differ from the defaults.
 

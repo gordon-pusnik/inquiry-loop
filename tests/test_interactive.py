@@ -172,6 +172,33 @@ class InteractiveTests(unittest.TestCase):
         self.assertNotIn("local chat", str(mlx.histories[3]))
         self.assertIn("Engine: openai\nModel: hosted-model\nMode: chat", output.getvalue())
 
+    def test_new_then_chat_starts_a_fresh_saved_conversation(self):
+        model = ReusableModel()
+        model.model_id = "/models/example.gguf"
+        first = "What is the capital of France?"
+        second = "What is the capital of Sweden?"
+        commands = ["/chat", first, "/new", "/status", "/chat", "/sessions", second, "/sessions", "/quit"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sessions.sqlite3"
+            with (patch("inquiry_loop.cli.create_model", return_value=model) as factory,
+                  patch("builtins.input", side_effect=commands),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(cli.main(["--llm=llama", "--db", str(path), "--interactive"]), 0)
+            with contextlib.closing(SessionStore(path)) as store:
+                sessions = store.list_sessions()
+                self.assertCountEqual([(row["mode"], row["title"]) for row in sessions],
+                                      [("chat", first), ("chat", second)])
+                for row in sessions:
+                    run, = store.runs(row["id"])
+                    self.assertEqual(run["request"], row["title"])
+        factory.assert_called_once()
+        self.assertEqual(model.histories, [[{"role": "user", "content": text}] for text in (first, second)])
+        text = output.getvalue()
+        self.assertIn("Mode: code\n", text)
+        self.assertNotIn("New session", text)
+        self.assertEqual(text.count(f"[chat] {first}"), 2)
+        self.assertEqual(text.count(f"[chat] {second}"), 1)
+
     def test_chat_without_tracing_starts_each_turn_fresh(self):
         model = ReusableModel()
         with (patch("inquiry_loop.cli.create_model", return_value=model),

@@ -301,7 +301,7 @@ class SessionRunner:
     def stats_text(self, prefix=None):
         sid = self.store.get_session(prefix)["id"] if prefix else self.sid
         if sid is None:
-            return 'No active session. Enter a task, /new, or /resume ID.'
+            return 'No active session. Enter a task or use /resume ID.'
         session = self.store.get_session(sid)
         runs = self.store.runs(sid)
         lines = [f'Session {sid}: {session["backend"]} / {session["model"]}',

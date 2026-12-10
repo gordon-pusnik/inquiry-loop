@@ -169,7 +169,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         print('/chat: text chat')
                         print('/code: general agent with tools')
                         print('/research [off|shadow [threshold]|enforce [threshold]]: switch to research')
-                        print('/new: clean conversation in default mode')
+                        print('/new: start a fresh conversation in Code mode and save it on the first request')
                         print('/sessions: list saved sessions')
                         print('/session ID rename "TITLE": rename a saved session')
                         print('/session delete ID|all: delete a saved session or all saved sessions')
@@ -260,11 +260,9 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         if models.model is None:
                             raise ValueError('No active model. Choose an engine with /model.')
                         mode = 'code'
+                        runners.clear()
                         runner = select_runner()
-                        if runner is not None:
-                            print(f'New session {runner.new()} (default mode)')
-                        else:
-                            print('Default mode (tracing disabled).')
+                        print('New conversation (Code mode).')
                         continue
                     if store is None:
                         raise ValueError('Session commands require tracing; restart without --no-trace.')

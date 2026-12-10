@@ -372,9 +372,8 @@ class Controller:
             self.mode = "code" if command == "/new" else command[1:]
             self.volatile = []
             if command == "/new":
+                # The first prompt creates a session for the selected mode.
                 self.runners.clear()
-                if (runner := self._runner()) is not None:
-                    runner.new()
         elif command == "/research":
             mode, *threshold = args or ["shadow"]
             if mode not in {"off", "shadow", "enforce"} or (threshold and (mode != "enforce" or len(threshold) != 1)):
