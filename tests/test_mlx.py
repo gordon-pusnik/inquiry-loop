@@ -15,6 +15,7 @@ from unittest.mock import Mock, patch
 from inquiry_loop import agent, cli
 from inquiry_loop.backends.mlx_eng import DEFAULT_MODEL, MLXModel
 from inquiry_loop.cancellation import Cancellation, RequestCancelled
+from inquiry_loop.engine import chat
 from inquiry_loop.research import run_research
 
 
@@ -426,14 +427,64 @@ class MLXTests(unittest.TestCase):
         self.generate.assert_not_called()
         self.tokenizer.encode.assert_called_once_with("formatted prompt", add_special_tokens=False)
 
-    def test_unsupported_tokenizer_or_model_load_error_restores_cache(self):
+    def test_text_only_model_can_chat_and_synthesize_research_with_native_template(self):
         self.tokenizer.has_tool_calling = False
-        with self.assertRaisesRegex(ValueError, "native tool-call"):
-            self.make_model()
-        self.mx.set_cache_limit.assert_called_with(12345)
+        self.tokenizer.tool_call_start = self.tokenizer.tool_call_end = None
+        self.tokenizer.think_start_tokens = self.tokenizer.think_end_tokens = None
+        with patch.dict(os.environ, {"MLX_REASONING_BUDGET": "1024"}):
+            model = self.make_model()
+        replies = iter(["Text answer.", "Phoenix has an estimate [S1]."])
+        self.generate.side_effect = lambda *args, **kwargs: self.stream(next(replies))
+        with self.assertRaisesRegex(ValueError, "select a tool-capable model for Code"):
+            agent.run_agent("List files", model)
+        self.generate.assert_not_called()
+        answer = chat([{"role": "user", "content": "Hello"}], model)
+        self.assertEqual((answer.text, answer.tool_calls), ("Text answer.", []))
+        self.assertIsNotNone(answer.stats["ttft_seconds"])
+        search = Mock(return_value={"status": "ok", "results": [
+            {"title": "Census", "url": "https://example.test", "snippet": "An estimate."},
+        ]})
+        self.assertIn("[S1](<https://example.test>)", run_research("Population of Phoenix?", model, search_fn=search))
+        for call in self.tokenizer.apply_chat_template.call_args_list:
+            self.assertIsNone(call.kwargs["tools"])
+            self.assertFalse(call.kwargs["enable_thinking"])
+        self.tokenizer.tool_parser.assert_not_called()
+
+    def test_base_model_without_template_uses_plain_text_prompt(self):
+        self.tokenizer.has_chat_template = self.tokenizer.has_tool_calling = False
+        self.tokenizer.tool_call_start = self.tokenizer.tool_call_end = None
+        model = self.make_model()
+        self.generate.side_effect = lambda *args, **kwargs: self.stream("Four")
+        messages = [{"role": "system", "content": "Answer briefly."},
+                    {"role": "user", "content": "What is two plus two?"}]
+        self.assertEqual(chat(messages, model).text, "Four")
+        self.tokenizer.apply_chat_template.assert_not_called()
+        self.tokenizer.encode.assert_called_once_with(
+            "System: Answer briefly.\n\nUser: What is two plus two?\n\nAssistant:", add_special_tokens=True)
+
+    def test_plain_text_prompt_stops_when_model_starts_another_turn(self):
+        self.tokenizer.has_chat_template = self.tokenizer.has_tool_calling = False
+        model = self.make_model()
+
+        def decode(*args, **kwargs):
+            try:
+                yield SimpleNamespace(text="Four.\n\nQues", finish_reason=None)
+                yield SimpleNamespace(text="tion: What is three plus three?", finish_reason=None)
+                self.fail("Continued after the next turn started.")
+            finally:
+                self.closed.append(True)
+
+        self.generate.side_effect = decode
+        answer = chat([{"role": "user", "content": "What is two plus two?"}], model)
+        self.assertEqual(answer.text, "Four.")
+        self.assertEqual(answer.finish_reason, "stop")
+        self.assertEqual(self.closed, [True])
+
+    def test_model_load_error_restores_cache(self):
         self.load.side_effect = RuntimeError("load failed")
         with self.assertRaisesRegex(RuntimeError, "load failed"):
             self.make_model()
+        self.mx.set_cache_limit.assert_called_with(12345)
 
     def test_invalid_budgets_model_path_and_selection(self):
         for options in ({"max_tokens": 0}, {"max_tokens": 32, "max_context_tokens": 32},

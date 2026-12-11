@@ -11,6 +11,7 @@ import gc
 import json
 import os
 from pathlib import Path
+import re
 import sys
 from time import perf_counter
 from uuid import uuid4
@@ -20,6 +21,7 @@ from inquiry_loop.providers.cache_locks import cache_mutation, model_cache_lease
 
 
 DEFAULT_MODEL = "mlx-community/Qwen3-4B-4bit"
+_PLAIN_TURN_START = re.compile(r"\n(?:Assistant|Question|System|User):")
 
 
 class _ThinkingSampler:
@@ -67,8 +69,8 @@ class _ThinkingSampler:
 class _VisibleText:
     """Recognize answer text across streamed chunks without parsing tool arguments."""
 
-    def __init__(self, tokenizer):
-        self.markers = [(tokenizer.tool_call_start, tokenizer.tool_call_end)]
+    def __init__(self, tokenizer, tool_markers):
+        self.markers = [tool_markers] if tool_markers else []
         think_start = getattr(tokenizer, "think_start", None)
         think_end = getattr(tokenizer, "think_end", None)
         if isinstance(think_start, str) and isinstance(think_end, str) and think_start and think_end:
@@ -180,15 +182,16 @@ class MLXModel:
                 self.max_context_tokens = min(self.max_context_tokens, context)
             if self.max_tokens >= self.max_context_tokens:
                 raise ValueError("MLX output budget must be smaller than this model's context limit.")
-            if (not self.tokenizer.has_tool_calling or not callable(self.tokenizer.tool_parser)
-                    or not self.tokenizer.tool_call_start or not self.tokenizer.tool_call_end):
-                raise ValueError("This MLX tokenizer has no supported native tool-call parser with explicit delimiters. Try the default Qwen3 model.")
+            tool_markers = (getattr(self.tokenizer, "tool_call_start", None),
+                            getattr(self.tokenizer, "tool_call_end", None))
+            self._tool_markers = (tool_markers if getattr(self.tokenizer, "has_tool_calling", False)
+                                  and callable(getattr(self.tokenizer, "tool_parser", None))
+                                  and all(isinstance(marker, str) and marker for marker in tool_markers) else None)
             start = getattr(self.tokenizer, "think_start_tokens", None)
             end = getattr(self.tokenizer, "think_end_tokens", None)
             has_markers = all(isinstance(marker, (list, tuple)) and marker for marker in (start, end))
             self._thinking_markers = (start, end) if has_markers else None
-            if self.enable_thinking and self._thinking_markers is None:
-                raise ValueError("This MLX tokenizer has no recognized thinking markers. Unset MLX_REASONING_BUDGET or set it to 0.")
+            self.enable_thinking = self.enable_thinking and has_markers
         except BaseException:
             self.close()
             raise
@@ -209,13 +212,13 @@ class MLXModel:
         return history
 
     def _parse_response(self, text):
-        start, end = self.tokenizer.tool_call_start, self.tokenizer.tool_call_end
+        start, end = self._tool_markers or (None, None)
         think_start = getattr(self.tokenizer, "think_start", None)
         think_end = getattr(self.tokenizer, "think_end", None)
         calls, answer = [], []
         position = 0
         while position < len(text):
-            if text.startswith(start, position):
+            if start and text.startswith(start, position):
                 stop = text.find(end, position + len(start))
                 if stop < 0:
                     raise ValueError("MLX-LM returned an incomplete tool call; no calls from this response were executed.")
@@ -243,7 +246,7 @@ class MLXModel:
                     raise ValueError("MLX-LM returned an unfinished reasoning block.")
                 position = stop + len(think_end)
             else:
-                markers = [text.find(start, position)]
+                markers = [text.find(start, position)] if start else []
                 if think_start and think_end:
                     markers.append(text.find(think_start, position))
                 stop = min((n for n in markers if n >= 0), default=len(text))
@@ -262,6 +265,9 @@ class MLXModel:
         started = perf_counter()
         if self.model is None:
             raise RuntimeError("The MLX model is closed.")
+        if allow_tools and self.tool_schemas and self._tool_markers is None:
+            raise ValueError("This MLX model has no supported native tool calling. Use Chat or Research, "
+                             "or select a tool-capable model for Code.")
         deadline = started + self.timeout_seconds if self.timeout_seconds else None
 
         def check_progress(*_):
@@ -274,15 +280,22 @@ class MLXModel:
         reset_peak = getattr(self.mx, "reset_peak_memory", None)
         if callable(reset_peak):
             reset_peak()
-        prompt = self.tokenizer.apply_chat_template(
-            self._messages(messages), tools=self.tool_schemas if allow_tools else None, tokenize=False,
-            add_generation_prompt=True, enable_thinking=self.enable_thinking,
-        )
-        tokens = self.tokenizer.encode(prompt, add_special_tokens=False)
+        history = self._messages(messages)
+        plain_prompt = getattr(self.tokenizer, "has_chat_template", True) is False
+        if plain_prompt:
+            turns = [f"{message['role'].capitalize()}: {message['content']}" for message in history]
+            prompt = "\n\n".join([*turns, "Assistant:"])
+            tokens = self.tokenizer.encode(prompt, add_special_tokens=True)
+        else:
+            prompt = self.tokenizer.apply_chat_template(
+                history, tools=self.tool_schemas if allow_tools else None, tokenize=False,
+                add_generation_prompt=True, enable_thinking=self.enable_thinking,
+            )
+            tokens = self.tokenizer.encode(prompt, add_special_tokens=False)
         check_progress()
         if len(tokens) + self.max_tokens > self.max_context_tokens:
             raise ValueError("MLX context budget exceeded. Shorten the task or adjust MLX_MAX_CONTEXT_TOKENS within your memory budget.")
-        visible = _VisibleText(self.tokenizer)
+        visible = _VisibleText(self.tokenizer, self._tool_markers)
         think_start = getattr(self.tokenizer, "think_start", None)
         inside = bool(isinstance(think_start, str) and think_start and prompt.rstrip().endswith(think_start))
         sampler = self._sampler
@@ -292,6 +305,7 @@ class MLXModel:
         if deadline is not None or cancellation is not None:
             options["prompt_progress_callback"] = check_progress
         parts, finish = [], None
+        plain_tail, plain_trim = "", 0
         if inside:
             parts.append(think_start)
             visible.feed(think_start)
@@ -304,6 +318,12 @@ class MLXModel:
                 check_progress()
                 parts.append(response.text)
                 finish = response.finish_reason
+                if plain_prompt:
+                    window = plain_tail + response.text
+                    if next_turn := _PLAIN_TURN_START.search(window):
+                        plain_trim = len(window) - next_turn.start()
+                        finish = "stop"
+                    plain_tail = window[-len("\nAssistant:"):]
                 if self.last_stats["ttft_seconds"] is None:
                     first_at = visible.feed(response.text, final=finish is not None)
                     if first_at is not None:
@@ -312,6 +332,8 @@ class MLXModel:
                     # MLX-LM reports peak_memory in GB, not bytes.
                     self.last_stats.update({name: getattr(response, name, None) for name in (
                         "prompt_tokens", "generation_tokens", "prompt_tps", "generation_tps", "peak_memory")})
+                if plain_trim:
+                    break
         finally:
             stream.close()
             # Each response uses a fresh prompt cache. Return unused buffers to
@@ -330,7 +352,10 @@ class MLXModel:
                 self.mx.clear_cache()
         if finish != "stop":
             raise ValueError(f"MLX-LM did not finish within its output budget ({self.max_tokens} tokens); partial output was discarded and no partial tool calls were executed. Request a concise assessment or increase MLX_MAX_TOKENS within the context budget.")
-        calls, text = self._parse_response("".join(parts))
+        generated = "".join(parts)
+        if plain_trim:
+            generated = generated[:-plain_trim]
+        calls, text = self._parse_response(generated)
         return ModelResponse.from_parts(calls, text, self.last_stats, finish)
 
     def close(self):

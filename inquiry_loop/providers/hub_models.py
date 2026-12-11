@@ -3,14 +3,17 @@
 from dataclasses import dataclass
 from itertools import zip_longest
 import json
+import os
 from pathlib import Path
 import re
 
 import httpx
+from dotenv import dotenv_values
 from huggingface_hub import HfApi, constants
 from huggingface_hub.errors import (
     GatedRepoError, HfHubHTTPError, LocalEntryNotFoundError, OfflineModeIsEnabled,
 )
+from inquiry_loop.paths import ENV_FILE
 from inquiry_loop.providers.cache_locks import cache_mutation
 
 
@@ -294,7 +297,10 @@ def _download(api, repo_id, filename, output, observe):
 
 
 def run_model_command(command, arguments, *, output=print, observe=None):
-    api = HfApi()
+    token = os.environ.get("HF_TOKEN", "").strip()
+    if not token:
+        token = (dotenv_values(ENV_FILE, interpolate=False).get("HF_TOKEN") or "").strip()
+    api = HfApi(token=token or None)
     try:
         if command == "/search":
             _search(api, arguments, output, observe)
@@ -305,7 +311,7 @@ def run_model_command(command, arguments, *, output=print, observe=None):
             with cache_mutation():
                 return _download(api, arguments[0], filename, output, observe)
     except GatedRepoError:
-        raise ValueError("Access is gated. Request access on Hugging Face and sign in with hf auth login.") from None
+        raise ValueError("Access is gated. Request access on Hugging Face, then set HF_TOKEN in .env or run hf auth login.") from None
     except HfHubHTTPError as exc:
         status = exc.response.status_code if exc.response is not None else "unknown"
         raise ValueError(f"Hugging Face rejected the request (HTTP {status}). Check the model ID and your access.") from None

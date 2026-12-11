@@ -1,5 +1,6 @@
 import contextlib
 import io
+import os
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
@@ -21,13 +22,29 @@ def weight(name, size):
 class HubModelTests(unittest.TestCase):
     def setUp(self):
         self.api = Mock()
-        self.enterContext(patch("inquiry_loop.providers.hub_models.HfApi", return_value=self.api))
+        self.api_factory = self.enterContext(patch("inquiry_loop.providers.hub_models.HfApi", return_value=self.api))
         self.output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
         self.set_files()
 
     def set_files(self, *names):
         self.api.model_info.return_value = SimpleNamespace(
             sha="revision", siblings=[SimpleNamespace(rfilename=name) for name in names])
+
+    def test_download_uses_dotenv_token_and_prefers_exported_token(self):
+        env_file = Path(self.enterContext(tempfile.TemporaryDirectory())) / ".env"
+        self.set_files("model.gguf")
+        self.api.hf_hub_download.return_value = "/cache/model.gguf"
+        with (patch("inquiry_loop.providers.hub_models.ENV_FILE", env_file),
+              patch.dict(os.environ, {}, clear=True)):
+            run_model_command("/download", ["owner/model"])
+            env_file.write_text("HF_TOKEN=hf_test_file\n")
+            run_model_command("/download", ["owner/model"])
+            os.environ["HF_TOKEN"] = "hf_test_exported"
+            run_model_command("/download", ["owner/model"])
+        self.assertEqual(self.api_factory.call_args_list, [
+            call(token=None), call(token="hf_test_file"), call(token="hf_test_exported"),
+        ])
+        self.assertNotIn("hf_test_", self.output.getvalue())
 
     def test_empty_search(self):
         self.api.list_models.return_value = iter([])

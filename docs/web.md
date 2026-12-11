@@ -34,7 +34,7 @@ When a llama.cpp model call hits a token limit, the activity area shows the prom
 
 To limit how many generated tokens a compatible GGUF model spends thinking, set `LLAMA_REASONING_BUDGET` in `.env` and restart the web process. The budget applies to each model call, including follow-up planning and final synthesis in Research. [llama.cpp settings](cli.md#local-gguf-models-with-llamacpp)
 
-For MLX models, use `MLX_REASONING_BUDGET` to opt in to capped thinking on compatible models and `MLX_TIMEOUT` to set a timeout in seconds. Both apply per model call. Restart the web process after editing `.env`. [MLX settings](cli.md#model-backends)
+MLX models without native tool calling can run in Chat and Research. Choose a tool-capable model for Code. For MLX models, use `MLX_REASONING_BUDGET` to opt in to capped thinking on compatible models and `MLX_TIMEOUT` to set a timeout in seconds. Both apply per model call. Restart the web process after editing `.env`. [MLX settings](cli.md#model-backends)
 
 Click **Stop** next to **Send** while a Chat, Code, or Research prompt is running. The composer becomes available again when the run has stopped. MLX stops at the next generation checkpoint. For active llama.cpp inference, stopping shuts down its private server and the next prompt reloads the selected GGUF automatically. Model loading and calls already in progress to tools or other providers may need to return first. Stopping keeps the last completed conversation checkpoint and any trace events already recorded. Changes already made by a tool stay in the workspace.
 

@@ -161,6 +161,8 @@ You> /model 1
 
 A repo with multiple GGUF variants lists filenames and download sizes in GiB so you can select a quantization in the next command. The size includes all shards for a split variant. If Hugging Face lacks complete size metadata, the CLI prints `size unknown`. The selected variant's shards download together and the load command uses the first shard. Other model repos download as snapshots unless you specify a file. Downloads go to the Hugging Face cache, normally `~/.cache/huggingface/hub`. The local `/models` commands read this cache offline and show complete candidates with their revision and weight size. To use a different cache for downloads and listings, export `HF_HUB_CACHE` before launching the CLI. For a gated repo, request access on Hugging Face and authenticate with `hf auth login`.
 
+Both the CLI and web app accept `HF_TOKEN` in the project’s `.env` for Hub search and downloads. A nonempty shell environment value takes precedence. Without either, Hugging Face can use the login saved by `hf auth login`. A read token must have access to the repository, and gated models require access approval on Hugging Face.
+
 After downloading, run the printed `/model` command or pick the model from the cache list. To start a future session with the same snapshot, pass its path with `--llm=llama --model-path PATH` or `--llm=mlx --model-path PATH`. Keep using the original `--llm=mlx --model OWNER/REPO` selection when resuming a legacy session saved with the repository ID.
 
 ### Delete a cached model
@@ -176,7 +178,7 @@ Outside Inquiry Loop, use `hf models ls --search TERM --filter mlx --limit 5` (o
 | Backend | Run command | Setup |
 | --- | --- | --- |
 | **OpenAI** | `python3 agent.py --llm=openai -i` | Set `OPENAI_API_KEY`. This is the default backend. |
-| **MLX-LM** | `python3 agent.py --llm=mlx -i` | Apple Silicon with compatible MLX weights and a tokenizer that supports native tool calls. Use `--model` for a model repository or `--model-path` for a local directory. |
+| **MLX-LM** | `python3 agent.py --llm=mlx -i` | Apple Silicon with compatible weights. Code mode requires a tokenizer with native tool calling. Use `--model` for a model repository or `--model-path` for a local directory. |
 | **llama.cpp** | `python3 agent.py --llm=llama --model-path /path/to/model.gguf -i` | Install the unified `llama` CLI or `llama-server` and use a local instruct GGUF with a tool-aware chat template. |
 | **Strata** | `python3 agent.py --llm=strata -i` | Start Strata and load a model. Copy the serving URL and model ID from its Serving screen. |
 | **AirLLM** | `python3 agent.py --llm=airllm --model-path /path/to/Qwen3-snapshot -i` | Experimental Apple Silicon backend. Install compatible AirLLM and MLX packages separately and supply a local dense Qwen3 snapshot. |
@@ -184,7 +186,9 @@ Outside Inquiry Loop, use `hf models ls --search TERM --filter mlx --limit 5` (o
 
 For MLX, set `MLX_MODEL` in `.env` or select a model on the command line. The built-in fallback is `mlx-community/Qwen3-4B-4bit`. The example config selects `mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit`. First use may download the selected weights, which are kept in the Hugging Face cache. `MLX_MAX_TOKENS` and `MLX_MAX_CONTEXT_TOKENS` control output and total context. The prompt must fit within the context after reserving the output budget.
 
-By default, Inquiry Loop asks the MLX chat template to disable thinking. Set `MLX_REASONING_BUDGET=1024` to request thinking and cap it at 1,024 tokens per model call. This requires a model with recognized reasoning delimiters. Set `0` to request no thinking or `-1` to request thinking without a separate cap. Thinking tokens and delimiters share the overall `MLX_MAX_TOKENS` budget.
+MLX models without native tool calling can run in `/chat` and synthesize answers in `/research`. If the tokenizer has no chat template, Inquiry Loop supplies a plain-text conversation prompt. Prefer an instruct checkpoint for following chat or citation instructions. Choose a tool-capable model such as the default Qwen3 for `/code` or a one-shot task that uses tools.
+
+By default, Inquiry Loop asks the MLX chat template to disable thinking. Set `MLX_REASONING_BUDGET=1024` to request thinking and cap it at 1,024 tokens per model call on models with recognized reasoning delimiters. Models without those delimiters run with thinking disabled. Set `0` to request no thinking or `-1` to request thinking without a separate cap. Thinking tokens and delimiters share the overall `MLX_MAX_TOKENS` budget.
 
 Set `MLX_TIMEOUT=300` for a five-minute limit on each MLX model call. Inquiry Loop checks the deadline between prompt prefill chunks and generated tokens. An in-flight GPU operation can finish before the timeout takes effect. Model loading and external searches have their own timing. The timeout is disabled by default or with `0`. Restart Inquiry Loop after changing these settings.
 
