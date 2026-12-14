@@ -50,7 +50,10 @@ def chat(messages: list[dict[str, str]], model, *, context=None) -> ModelRespons
             raise ValueError("Chat messages require a system, user, or assistant role and text content.")
         if "tool_calls" in message or "function_call" in message:
             raise ValueError("Chat messages cannot contain tool or function calls.")
-        prompt.append({"role": role, "content": content})
+        entry = {"role": role, "content": content}
+        if context is not None and role == 'user' and message.get('image'):
+            entry['image'] = message['image']
+        prompt.append(entry)
     if prompt[-1]["role"] != "user" or not prompt[-1]["content"].strip():
         raise ValueError("Chat must end with a nonempty user message.")
 

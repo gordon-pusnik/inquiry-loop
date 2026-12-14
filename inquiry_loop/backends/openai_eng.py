@@ -32,12 +32,24 @@ def available_models(term):
 
 
 class OpenAIModel:
+    # Models that support vision (multimodal input with images)
+    VISION_MODELS = {
+        "gpt-4o", "gpt-4o-mini", "gpt-4-vision-preview", "gpt-4-turbo", "gpt-4-turbo-vision",
+        "gpt-4.1", "gpt-4.1-mini", "o1", "o1-mini", "o3", "o3-mini"
+    }
+    
     def __init__(self, *, tool_schemas, model=None):
         from openai import OpenAI
 
         self.model = configured_openai_model(model)
         self.tool_schemas = tool_schemas
         self.client = OpenAI()
+        
+        # Detect vision support based on model name
+        self.supports_vision = any(
+            model_prefix in self.model.lower() 
+            for model_prefix in ("gpt-4", "o1", "o3")
+        )
 
     def respond(self, messages, *, allow_tools=True, **completion_options):
         self.last_stats = {}

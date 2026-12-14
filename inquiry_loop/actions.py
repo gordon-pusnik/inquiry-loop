@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING
 
 from inquiry_loop.engine import chat
 from inquiry_loop.interactive_models import SWITCHABLE
-from inquiry_loop.response_types import RunContext, RunStatus
+from inquiry_loop.response_types import RunContext, RunStatus, user_message
 
 if TYPE_CHECKING:
     from inquiry_loop.providers.hub_models import CacheKey
@@ -65,9 +65,9 @@ def _research_settings(mode, cutoff=None):
     return settings
 
 
-def _run_chat(request, model, *, max_steps, metrics, context=None):
+def _run_chat(request, model, *, max_steps, metrics, context=None, user_image=None):
     context = context if context is not None else RunContext()
-    messages = [*context.previous_messages, {"role": "user", "content": request}]
+    messages = [*context.previous_messages, user_message(request, user_image)]
     context.emit('model_started', {'step': 1, 'message_count': len(messages)})
     started = time.monotonic()
     response = chat(messages, model, context=context)
@@ -116,9 +116,9 @@ def _hub_models():
     return hub_models
 
 
-def model_entries(arguments):
+def model_entries(arguments, *, strata_base_url=None):
     if not arguments or arguments[0] not in SWITCHABLE:
-        raise ValueError('Usage: /models openai|mlx|llama [TERM]')
+        raise ValueError('Usage: /models openai|strata|mlx|llama [TERM]')
     backend, *query = arguments
     term = ' '.join(query)
     if backend == 'openai':
@@ -128,6 +128,11 @@ def model_entries(arguments):
             entries = [ModelEntry(backend, model, model) for model in available_models(term)]
         except ImportError as exc:
             raise ValueError('Install the OpenAI SDK with python3 -m pip install -r requirements.txt.') from exc
+    elif backend == 'strata':
+        from inquiry_loop.backends.strata_eng import available_models
+
+        entries = [ModelEntry(backend, model, model)
+                   for model in available_models(term, base_url=strata_base_url)]
     else:
         entries = []
         hub = _hub_models()
@@ -165,14 +170,21 @@ def local_model_path(backend, selection, *, check_path=None):
         raise ValueError(f'Could not inspect the local model: {selection}') from exc
 
 
-def _switch_model(models, arguments, listed_models, *, check_path=None):
+def _switch_model(models, arguments, listed_models, *, check_path=None, strata_options=None):
     if len(arguments) == 1 and arguments[0].isascii() and arguments[0].isdigit():
         entry = numbered_model(arguments[0], listed_models)
         arguments = (entry.backend, entry.selector)
     if len(arguments) not in (1, 2) or arguments[0] not in SWITCHABLE:
-        raise ValueError('Usage: /model NUMBER or /model openai|mlx|llama [MODEL_ID_OR_PATH]')
+        raise ValueError('Usage: /model NUMBER or /model openai|strata|mlx|llama [MODEL_ID_OR_PATH]')
     backend, *selection = arguments
-    if not selection:
+    if backend == 'strata':
+        options = dict(strata_options or {})
+        if selection:
+            if not selection[0].strip():
+                raise ValueError('Enter a Strata model ID.')
+            options['model'] = selection[0]
+        models.switch(backend, **options)
+    elif not selection:
         models.switch(backend)
     elif backend == 'openai':
         if not selection[0] or any(char.isspace() for char in selection[0]):

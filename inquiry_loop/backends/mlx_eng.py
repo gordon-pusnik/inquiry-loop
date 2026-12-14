@@ -258,6 +258,9 @@ class MLXModel:
         return calls, result
 
     supports_cancellation = True
+    # mlx-lm does not support vision/multimodal input. Vision requires mlx-vlm (separate package).
+    # Setting this to False ensures image tool results fall back to metadata-only mode.
+    supports_vision = False
 
     def respond(self, messages, *, allow_tools=True, cancellation=None):
         if cancellation is not None:

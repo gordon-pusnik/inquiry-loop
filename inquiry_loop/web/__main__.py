@@ -14,6 +14,7 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--lan-host", help="Private IPv4 address on this machine. Requires password authentication.")
     parser.add_argument("--workspace", help="Directory for Code mode")
+    parser.add_argument("--dev-image", help="Enable Code development tools with an approved local Docker image")
     parser.add_argument("--llm", choices=("stub", "openai", "mlx", "llama", "strata", "airllm"), default="stub")
     parser.add_argument("--model")
     parser.add_argument("--model-path")
@@ -48,7 +49,7 @@ def main():
         app = create_app(db=None if args.no_trace else args.db, workspace=args.workspace,
                          backend=args.llm, model=args.model, model_path=args.model_path,
                          base_url=args.base_url, max_steps=args.max_steps, port=args.port,
-                         lan_host=args.lan_host, lan_password=lan_password)
+                         lan_host=args.lan_host, lan_password=lan_password, dev_image=args.dev_image)
     except (ValueError, OSError) as exc:
         parser.exit(1, f"Error: {exc}\n")
     uvicorn.run(app, host=args.lan_host or "127.0.0.1", port=args.port, proxy_headers=False)

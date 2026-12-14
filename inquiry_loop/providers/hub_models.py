@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from itertools import zip_longest
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 
 import httpx
@@ -19,7 +19,9 @@ from inquiry_loop.providers.cache_locks import cache_mutation
 
 SEARCH_LIMIT = 5
 _GGUF_SHARD = re.compile(r"(.+)-(\d{5})-of-(\d{5})(\.gguf)", re.IGNORECASE)
-_GGUF_AUXILIARY = re.compile(r"(?:^|[-_.])mmproj(?:[-_.]|$)|(?:^|[-_.])imatrix\.gguf$")
+_PROJECTOR_TAG = re.compile(r"(?:^|[-_.])mmproj(?=$|[-_.])")
+_GGUF_QUANT = re.compile(r"(?:^|[-_.])(?:ud-)?(?:i?q\d[\w-]*|mxfp\w*|bf16|f16|f32)$")
+_PROJECTOR_PRECISION = ("f16", "bf16", "f32")
 _MLX_SHARD = re.compile(r"(.+)-(\d+)-of-(\d+)(\.safetensors)")
 _SEARCH_FORMATS = {"--mlx": "mlx", "--gguf": "gguf"}
 
@@ -54,7 +56,55 @@ def _gguf_files(filename, files):
 
 def _is_model_gguf(filename):
     basename = filename.rsplit("/", 1)[-1].lower()
-    return basename.endswith(".gguf") and not _GGUF_AUXILIARY.search(basename)
+    stem = basename.removesuffix(".gguf")
+    return (basename.endswith(".gguf") and not _PROJECTOR_TAG.search(stem)
+            and not re.search(r"(?:^|[-_.])imatrix$", stem))
+
+
+def _projector_candidates(model_filename, files):
+    """Rank projector files within the selected model's Hub revision."""
+    model = PurePosixPath(model_filename)
+    model_stem = _GGUF_SHARD.sub(r"\1\4", model.name).lower().removesuffix(".gguf")
+    family = _GGUF_QUANT.sub("", model_stem)
+    scopes = dict.fromkeys((model.parent, PurePosixPath(".")))
+    for parent in scopes:
+        matches = []
+        for filename in files:
+            path = PurePosixPath(filename)
+            stem = path.stem.lower()
+            if (path.parent != parent or path.suffix.lower() != ".gguf" or _GGUF_SHARD.fullmatch(path.name)
+                    or not _PROJECTOR_TAG.search(stem)):
+                continue
+            label = _PROJECTOR_TAG.sub("-", stem).strip("-_.")
+            identity = _GGUF_QUANT.sub("", label).strip("-_.")
+            # Media labels describe different projector variants and must
+            # stay distinct when a repository publishes more than one.
+            target = re.sub(r"(?:^|[-_.])(?:audio|vision|image|video)(?=$|[-_.])", "", identity).strip("-_.")
+            explicit = bool(family and target and (family == target or target.endswith("-" + family)))
+            if explicit or not target or not family:
+                matches.append((filename, identity, label, explicit))
+        if matches:
+            if any(item[3] for item in matches):
+                matches = [item for item in matches if item[3]]
+            return sorted(matches)
+    return []
+
+
+def matching_projector(model_filename, files):
+    """Return a selected projector and any plausible filenames for manual selection."""
+    matches = _projector_candidates(model_filename, files)
+    candidates = [item[0] for item in matches]
+    if len(matches) <= 1:
+        return (candidates[0] if candidates else None), candidates
+    if len({item[1] for item in matches}) == 1:
+        for precision in _PROJECTOR_PRECISION:
+            preferred = [name for name, _, label, _ in matches
+                         if label == precision or re.search(rf"[-_.]{precision}$", label)]
+            if len(preferred) == 1:
+                return preferred[0], candidates
+            if preferred:
+                break
+    return None, candidates
 
 
 def _metadata_size(item):
@@ -293,6 +343,14 @@ def _download(api, repo_id, filename, output, observe):
         api.hf_hub_download(repo_id, other, revision=model.sha)
     output(f"Cached file: {path}")
     if _is_model_gguf(filename):
+        projector, candidates = matching_projector(filenames[0], files)
+        if projector:
+            output(f"Downloading matching projector {repo_id}/{projector}...", flush=True)
+            projector_path = api.hf_hub_download(repo_id, projector, revision=model.sha)
+            output(f"Cached projector: {projector_path}")
+        elif candidates:
+            output("Several matching projectors are available. Choose one with "
+                   f"/download {repo_id} FILENAME: {', '.join(candidates)}")
         return "llama", path
 
 

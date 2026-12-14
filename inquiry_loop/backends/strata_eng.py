@@ -2,36 +2,126 @@
 
 from __future__ import annotations
 
-from inquiry_loop.response_types import ModelResponse
-
+from contextlib import closing
 import json
 import math
 import os
 from urllib.parse import urlsplit, urlunsplit
 
 from inquiry_loop.paths import ENV_FILE
+from inquiry_loop.response_types import ModelResponse
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
+_INSTALL_HELP = "Install the Strata client dependencies with python3 -m pip install -r requirements.txt."
+
+
+def _base_url(value):
+    parts = urlsplit(value.strip())
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or parts.username is not None or parts.password is not None
+            or parts.query or parts.fragment):
+        raise ValueError("Strata base URL must be an http(s) API address without credentials, query, or fragment.")
+    # Validate the port as well; a bare server address is convenient to copy.
+    _ = parts.port
+    path = parts.path.rstrip("/") or "/v1"
+    if not path.endswith("/v1"):
+        raise ValueError("Strata base URL must end in /v1, not /models or /chat/completions.")
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
+def _endpoint_settings(base_url, timeout=None):
+    try:
+        from dotenv import load_dotenv
+    except ImportError as exc:
+        raise ValueError(_INSTALL_HELP) from exc
+
+    load_dotenv(ENV_FILE, override=False)
+    url = _base_url(base_url or os.environ.get("STRATA_BASE_URL") or DEFAULT_BASE_URL)
+    timeout = float(timeout if timeout is not None else os.environ.get("STRATA_TIMEOUT", "300"))
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError("Strata timeout must be a positive finite value.")
+    return url, timeout
+
+
+def _client(base_url, timeout, api_key=None, http_client=None):
+    try:
+        import httpx
+        import openai
+    except ImportError as exc:
+        raise ValueError(_INSTALL_HELP) from exc
+
+    # Keep Strata credentials and requests independent of OpenAI and ambient proxies.
+    return openai.OpenAI(
+        base_url=base_url,
+        api_key=api_key or os.environ.get("STRATA_API_KEY") or "strata-local",
+        organization="", project="", max_retries=0, timeout=timeout,
+        http_client=http_client if http_client is not None else httpx.Client(trust_env=False),
+    )
+
+
+def _request(operation):
+    import openai
+
+    try:
+        return operation()
+    except openai.APITimeoutError as exc:
+        raise RuntimeError("Strata request timed out. Check the loaded model or increase STRATA_TIMEOUT; no automatic retry was made.") from exc
+    except openai.APIConnectionError as exc:
+        raise RuntimeError("Cannot connect to Strata. Start its API and check the Serving screen's address against --base-url or STRATA_BASE_URL.") from exc
+    except openai.APIStatusError as exc:
+        if exc.status_code in (401, 403):
+            message = "Strata rejected authentication. Set STRATA_API_KEY to the key configured in its Serving screen."
+        elif exc.status_code == 404:
+            message = "Strata endpoint or model was not found. Check the API base URL and model ID in its Serving screen."
+        else:
+            # Include the server's diagnostic (e.g. context overflow) but
+            # avoid SDK request headers, which may contain credentials.
+            body = exc.body if isinstance(exc.body, dict) else {}
+            error = body.get("error", body)
+            detail = error.get("message", "") if isinstance(error, dict) else ""
+            message = f"Strata returned HTTP {exc.status_code}. {str(detail)[:500]}".strip()
+        raise RuntimeError(message) from exc
+    except openai.APIError as exc:
+        raise RuntimeError("Strata returned an invalid API response.") from exc
+
+
+def _model_rows(response):
+    data = getattr(response, "data", None)
+    if not isinstance(data, list):
+        raise ValueError("Strata returned an invalid model list.")
+    return data
+
+
+def _model_ids(rows):
+    return list(dict.fromkeys(
+        item.id for item in rows
+        if isinstance(getattr(item, "id", None), str) and item.id.strip()
+    ))
+
+
+def _advertises_images(row):
+    architecture = getattr(row, "architecture", None)
+    modalities = (architecture.get("input_modalities") if isinstance(architecture, dict)
+                  else getattr(row, "input_modalities", None))
+    return isinstance(modalities, list) and "image" in modalities
+
+
+def available_models(term, *, base_url=None):
+    url, timeout = _endpoint_settings(base_url)
+    term = term.casefold()
+    with closing(_client(url, timeout)) as client:
+        return sorted(model for model in _model_ids(_model_rows(_request(client.models.list)))
+                      if term in model.casefold())
 
 
 class StrataModel:
     def __init__(self, *, tool_schemas, base_url=None, model=None, api_key=None,
                  timeout=None, max_tokens=None, enable_thinking=None, http_client=None):
-        # Keep imports lazy so OpenAI, AirLLM, and stub modes stay independent.
-        try:
-            import httpx
-            import openai
-            from dotenv import load_dotenv
-        except ImportError as exc:
-            raise ImportError("Install the Strata client dependencies with python3 -m pip install -r requirements.txt.") from exc
-
-        load_dotenv(ENV_FILE, override=False)
-        self.base_url = self._base_url(base_url or os.environ.get("STRATA_BASE_URL") or DEFAULT_BASE_URL)
-        self.timeout = float(timeout if timeout is not None else os.environ.get("STRATA_TIMEOUT", "300"))
+        self.base_url, self.timeout = _endpoint_settings(base_url, timeout)
         self.max_tokens = int(max_tokens if max_tokens is not None else os.environ.get("STRATA_MAX_TOKENS", "2048"))
-        if not math.isfinite(self.timeout) or self.timeout <= 0 or self.max_tokens <= 0:
-            raise ValueError("Strata timeout and max_tokens must be positive finite values.")
+        if self.max_tokens <= 0:
+            raise ValueError("Strata max_tokens must be positive.")
         if enable_thinking is None:
             setting = os.environ.get("STRATA_THINKING", "false").lower()
             if setting not in ("true", "false"):
@@ -39,69 +129,33 @@ class StrataModel:
             enable_thinking = setting == "true"
         self.enable_thinking = enable_thinking
         self.tool_schemas = tool_schemas
-        self._openai = openai
-        # Explicit URL/credential isolation: never inherit OPENAI_BASE_URL or
-        # OPENAI_API_KEY. Local requests must not use ambient HTTP proxies.
-        self.client = openai.OpenAI(
-            base_url=self.base_url,
-            api_key=api_key or os.environ.get("STRATA_API_KEY") or "strata-local",
-            organization="", project="", max_retries=0, timeout=self.timeout,
-            http_client=http_client if http_client is not None else httpx.Client(trust_env=False),
-        )
+        self.client = _client(self.base_url, self.timeout, api_key, http_client)
         try:
-            self.model = model or os.environ.get("STRATA_MODEL") or self._discover_model()
+            self.model = model or os.environ.get("STRATA_MODEL")
+            rows = None
+            if not self.model:
+                rows = _model_rows(_request(self.client.models.list))
+                self.model = self._discover_model(rows)
+            allowed = {item.strip() for item in os.environ.get("STRATA_VISION_MODELS", "").split(",")}
+            self.supports_user_images = self.model in allowed or self._reports_image_input(rows)
         except Exception:
             self.client.close()
             raise
 
+    def _reports_image_input(self, rows):
+        if rows is None:
+            try:
+                rows = _model_rows(_request(lambda: self.client.models.list(timeout=min(self.timeout, 2))))
+            except (RuntimeError, ValueError):
+                # An explicit text model can still work without a model-list endpoint.
+                return False
+        return any(getattr(row, "id", None) == self.model and _advertises_images(row) for row in rows)
+
     @staticmethod
-    def _base_url(value):
-        parts = urlsplit(value.strip())
-        if (parts.scheme not in ("http", "https") or not parts.hostname
-                or parts.username is not None or parts.password is not None
-                or parts.query or parts.fragment):
-            raise ValueError("Strata base URL must be an http(s) API address without credentials, query, or fragment.")
-        # Validate the port as well; a bare server address is convenient to copy.
-        _ = parts.port
-        path = parts.path.rstrip("/") or "/v1"
-        if not path.endswith("/v1"):
-            raise ValueError("Strata base URL must end in /v1, not /models or /chat/completions.")
-        return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
-
-    def _request(self, operation):
-        try:
-            return operation()
-        except self._openai.APITimeoutError as exc:
-            raise RuntimeError("Strata request timed out. Check the loaded model or increase STRATA_TIMEOUT; no automatic retry was made.") from exc
-        except self._openai.APIConnectionError as exc:
-            raise RuntimeError("Cannot connect to Strata. Start its API and check the Serving screen's address against --base-url or STRATA_BASE_URL.") from exc
-        except self._openai.APIStatusError as exc:
-            if exc.status_code in (401, 403):
-                message = "Strata rejected authentication. Set STRATA_API_KEY to the key configured in its Serving screen."
-            elif exc.status_code == 404:
-                message = "Strata endpoint or model was not found. Check the API base URL and model ID in its Serving screen."
-            else:
-                # Include the server's diagnostic (e.g. context overflow) but
-                # avoid SDK request headers, which may contain credentials.
-                body = exc.body if isinstance(exc.body, dict) else {}
-                error = body.get("error", body)
-                detail = error.get("message", "") if isinstance(error, dict) else ""
-                message = f"Strata returned HTTP {exc.status_code}. {str(detail)[:500]}".strip()
-            raise RuntimeError(message) from exc
-        except self._openai.APIError as exc:
-            raise RuntimeError("Strata returned an invalid API response.") from exc
-
-    def _discover_model(self):
-        response = self._request(self.client.models.list)
-        data = getattr(response, "data", None)
-        if not isinstance(data, list):
-            raise ValueError("Strata returned an invalid model list.")
-        ids = list(dict.fromkeys(
-            item.id for item in data
-            if isinstance(getattr(item, "id", None), str) and item.id.strip()
-        ))
+    def _discover_model(rows):
+        ids = _model_ids(rows)
         if not ids:
-            raise ValueError("Strata reports no models. Load the existing Gyro-S model in Strata first.")
+            raise ValueError("Strata reports no models. Load a model in Strata first.")
         if len(ids) != 1:
             raise ValueError("Strata reports multiple models. Select the Serving screen's model ID with --model or STRATA_MODEL.")
         return ids[0]
@@ -110,7 +164,7 @@ class StrataModel:
         self.last_stats = {}
         tools = ({"tools": self.tool_schemas, "tool_choice": "auto", "parallel_tool_calls": False}
                  if allow_tools else {})
-        response = self._request(lambda: self.client.chat.completions.create(
+        response = _request(lambda: self.client.chat.completions.create(
             model=self.model, messages=messages, stream=False, **tools,
             max_tokens=self.max_tokens,
             extra_body={"chat_template_kwargs": {"enable_thinking": self.enable_thinking}},

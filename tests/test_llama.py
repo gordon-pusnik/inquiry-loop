@@ -38,6 +38,8 @@ class LlamaTests(unittest.TestCase):
         self.db_path = Path(directory, "session.sqlite3")
         self.replies = []
         self.completions = []
+        self.vision = False
+        self.input_modalities = ["text"]
         self.process = Mock()
         self.process.poll.return_value = None
         self.start_server = self.enterContext(patch(
@@ -60,13 +62,64 @@ class LlamaTests(unittest.TestCase):
         alias = command[command.index("--alias") + 1]
         if request.url.path == "/health":
             return httpx.Response(200)
+        if request.url.path == "/props":
+            return (httpx.Response(200, json={"modalities": {"vision": True}})
+                    if self.vision else httpx.Response(404))
         if request.url.path == "/v1/models":
-            return httpx.Response(200, json={"data": [{"id": alias}]})
+            return httpx.Response(200, json={"data": [
+                {"id": alias, "architecture": {"input_modalities": self.input_modalities}},
+            ]})
         self.assertEqual(request.url.path, "/v1/chat/completions")
         payload = json.loads(request.content)
         self.assertEqual(payload["model"], alias)
         self.completions.append(payload)
         return self.replies.pop(0)
+
+    def test_cli_image_with_configured_projector(self):
+        from PIL import Image
+
+        projector = self.model_path.with_name("mmproj-F16.gguf")
+        projector.touch()
+        screenshot = self.model_path.with_name("screenshot.png")
+        Image.new("RGB", (16, 16), "red").save(screenshot)
+        self.vision = True
+        self.replies = [completion("Red.")]
+        settings = {"LLAMA_MODEL_PATH": str(self.model_path), "LLAMA_MMPROJ_PATH": str(projector)}
+        with patch.dict(os.environ, settings), contextlib.redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(cli.main(["--llm=llama", "--no-trace", "--image", str(screenshot), "What color?"]), 0)
+        command = self.start_server.call_args.args[0]
+        self.assertEqual(command[command.index("--mmproj") + 1], str(projector))
+        content = next(item["content"] for item in self.completions[0]["messages"] if item["role"] == "user")
+        self.assertEqual(content[0], {"type": "text", "text": "What color?"})
+        self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
+        self.assertIn("Red.", output.getvalue())
+
+    def test_detects_image_input_from_model_architecture(self):
+        self.input_modalities = ["text", "image"]
+        model = LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.addCleanup(model.close)
+        self.assertTrue(model.supports_vision)
+
+    def test_audio_only_model_does_not_enable_image_attachments(self):
+        self.input_modalities = ["text", "audio"]
+        model = LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.addCleanup(model.close)
+        self.assertFalse(model.supports_vision)
+
+    def test_cached_projector_is_paired_only_when_unambiguous(self):
+        snapshot = self.model_path.parent / "models--owner--model" / "snapshots" / "revision"
+        snapshot.mkdir(parents=True)
+        weights, projector = snapshot / "weights.gguf", snapshot / "mmproj-F16.gguf"
+        weights.touch()
+        projector.touch()
+        (snapshot / "mmproj-F32.gguf").touch()
+        model = LlamaModel(model_path=weights, tool_schemas=[])
+        self.addCleanup(model.close)
+        self.assertEqual(model.projector_path, projector)
+        (snapshot / "mmproj-audio-Q8.gguf").touch()
+        another = LlamaModel(model_path=weights, tool_schemas=[])
+        self.addCleanup(another.close)
+        self.assertIsNone(another.projector_path)
 
     def test_runs_cli_tool_call_and_passes_observation_back(self):
         self.replies = [completion(calls=[{

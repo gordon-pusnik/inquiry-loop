@@ -8,7 +8,7 @@ from inquiry_loop.response_types import ModelResponse, REPLAY_ITEMS_KEY
 
 
 REASONING_EFFORTS = ("low", "medium", "high", "max")
-_MODEL_FAMILIES = ("gpt-6.2-sol", "gpt-6.2-astra")
+_MODEL_FAMILIES = ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra")
 
 
 def uses_responses(model):
@@ -30,7 +30,12 @@ def _input_items(messages):
                           "output": message["content"]})
             continue
         if message.get("content") is not None:
-            items.append({"role": "developer" if role == "system" else role, "content": message["content"]})
+            content = message['content']
+            if role == 'user' and isinstance(content, list):
+                content = [({'type': 'input_text', 'text': part['text']} if part['type'] == 'text'
+                            else {'type': 'input_image', 'image_url': part['image_url']['url'], 'detail': 'auto'})
+                           for part in content]
+            items.append({"role": "developer" if role == "system" else role, "content": content})
         for call in message.get("tool_calls", ()):
             call_id = call["id"]
             if call_id not in emitted_calls:
@@ -43,6 +48,7 @@ def _input_items(messages):
 
 class OpenAIResponsesModel:
     preserves_replay_items = True
+    supports_user_images = True
 
     def __init__(self, *, tool_schemas, model):
         from openai import OpenAI

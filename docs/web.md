@@ -15,13 +15,29 @@ python3 -m inquiry_loop.web --llm llama --model-path /path/to/model.gguf
 python3 -m inquiry_loop.web --llm openai --model gpt-6.2-sol
 ```
 
-The native process uses Metal for MLX on Apple silicon and can run llama.cpp on macOS or Linux when the corresponding executable is installed. Start with `--llm strata --base-url URL --model ID` to use an administrator-configured Strata endpoint. Use the usual environment variables for backend and provider credentials. To see all startup options, run `python3 -m inquiry_loop.web --help`. [CLI configuration](cli.md#configuration)
+The native process uses Metal for MLX on Apple silicon and can run llama.cpp on macOS or Linux when the corresponding executable is installed. To see all startup options, run `python3 -m inquiry_loop.web --help`.
+
+To use Strata, set `STRATA_BASE_URL` in the web server's `.env`, then choose **Strata** in **Model library**. Click **List models** and pick a model, or click **Load default** to use `STRATA_MODEL` or the only model served. You can also start with `python3 -m inquiry_loop.web --llm strata` and optionally pass `--base-url URL` or `--model ID`. The web server connects to the endpoint, so for Strata on another machine use an address reachable from the web server. Restart the web process after editing `.env`. [Strata configuration](cli.md#strata)
 
 ## Workflows
 
-- **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Browser Git supports inspection through `status`, `log`, `diff`, and `show`, with a limited set of options. Code file access stays in the configured workspace and excludes application configuration, session storage, and Git metadata.
+For image attachments with Strata or llama.cpp, configure the vision model on the server running Inquiry Loop. Set `STRATA_VISION_MODELS` if Strata omits image capability metadata, or configure a [matching llama.cpp projector](cli.md#vision-ggufs). Restart the web process after changing `.env`.
+
+When you download a GGUF from the Model library, Inquiry Loop also caches a matching multimodal projector from the same Hugging Face revision when it can select one unambiguously.
+
+In Chat or Code, select a [vision-capable model](limitations.md#image-input-by-backend), then click **+ Attach image** or paste a screenshot into the composer. Check the thumbnail, type a question and click **Send**. Use **Remove image** to cancel before sending. The file can be outside the workspace; the browser sends only the selected image. Attachments are unavailable in Research.
+
+Attach one PNG, JPEG, GIF or WebP up to 10 MiB and 25 megapixels. The server sends the first frame as a PNG with a maximum side of 2,048 pixels to the selected model. With tracing enabled, saved conversations retain the processed image and can resend it on subsequent turns.
+
+Separately, in Code mode, enable **Show tool calls** and expand a successful `read_file_image` result to preview a workspace image and see its dimensions and size. The preview works with text-only models, too.
+
+Build the [development image](cli.md#compile-and-run-workspace-code), then launch the web server with `--workspace /path/to/project --dev-image inquiry-loop-dev:local` to enable Python, C/C++, Rust, Cargo, and Make in Code mode. Commands run in an offline scratch copy. **Stop** cancels the active command and cleans up its container. [Run Inquiry Loop tests from the browser](#run-inquiry-loop-tests-from-the-browser).
+
+- **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Browser Git supports inspection through `status`, `log`, `diff`, and `show`, with a limited set of options. To inspect specific files, use `git diff -- FILE` or `git diff HEAD -- FILE` and quote paths containing spaces. Code file access stays in the configured workspace and excludes application configuration, session storage, and Git metadata.
+
+  Use `git log -1 --pretty=fuller HEAD` for commit details or `git log -1 --format="%H %s%n%b" HEAD` for the hash, subject, and body. For line previews, `head -25 FILE` and `head -n 25 FILE` accept any positive line count within the command's output and time limits.
 - **Public research** uses Tavily and a selected synthesis model. Switch among off, shadow, and enforce in the interface or enter `/research enforce 0.65`. Sources show their citation IDs and clickable URLs. The app expands grouped citations such as `[S1, S2]` and accepts a follow-up plan returned in a single JSON code block. Research skips confirmed 404 and 410 responses before synthesis. The Jev verdict appears below the sources, including when you reopen a saved session. Enforce shows both checks when it reassesses evidence from a focused follow-up.
-- **Model library** lists the local Hugging Face cache or models available to the configured OpenAI project. Hub search shows up to five unique repositories, each with a format, a VRAM estimate, and a **Download** button. When a GGUF repository offers several variants, each appears in one row with a **Download** button and its download size in GiB. The size includes all shards for a split variant and shows **Size unknown** if Hugging Face lacks complete size metadata. Runtime memory also includes the context cache and inference buffers. Completed model downloads offer a load action. Use `/model 1` after a list or select the model directly. Explicit browser paths must be in the cache or match the startup model path.
+- **Model library** lists the local Hugging Face cache or models available through the configured OpenAI or Strata API. Hub search shows up to five unique repositories, each with a format, a VRAM estimate, and a **Download** button. When a GGUF repository offers several variants, each appears in one row with a **Download** button and its download size in GiB. The size includes all shards for a split variant and shows **Size unknown** if Hugging Face lacks complete size metadata. Runtime memory also includes the context cache and inference buffers. Completed model downloads offer a load action. Use `/model 1` after a list or select the model directly. Explicit browser paths must be in the cache or match the startup model path.
 - **Delete a cached model** from its row in the local Model library, or enter `/model delete NUMBER`. The preview lists the exact files and estimated disk space. If the model is loaded, use **Unload local model** in the web app or `/model unload` in the CLI that holds it, then retry. A partial deletion offers **Review remaining files**. Shared cache files and saved conversations are preserved. [Cache deletion details](cli.md#delete-a-cached-model)
 - **Sessions** provides resume, rename, run statistics, and deletion. Choose **Rename** beside a saved session, or enter `/session ID rename "TITLE"` in the composer. Selecting a saved session loads its original model if needed, then restores its conversation and mode in the matching workspace. Sessions created from the cache picker load the saved revision. External model files and endpoints require the corresponding startup configuration. There is a browser confirmation before deletion. Use **End workspace session** to release model resources and reset the active conversation.
 - **New conversation** opens a blank thread with Code selected. You can switch to Chat or Research before sending your first prompt. The session appears in Saved sessions once the first prompt starts a run in the selected mode. Earlier threads are still available in Saved sessions.
@@ -37,6 +53,19 @@ To limit how many generated tokens a compatible GGUF model spends thinking, set 
 MLX models without native tool calling can run in Chat and Research. Choose a tool-capable model for Code. For MLX models, use `MLX_REASONING_BUDGET` to opt in to capped thinking on compatible models and `MLX_TIMEOUT` to set a timeout in seconds. Both apply per model call. Restart the web process after editing `.env`. [MLX settings](cli.md#model-backends)
 
 Click **Stop** next to **Send** while a Chat, Code, or Research prompt is running. The composer becomes available again when the run has stopped. MLX stops at the next generation checkpoint. For active llama.cpp inference, stopping shuts down its private server and the next prompt reloads the selected GGUF automatically. Model loading and calls already in progress to tools or other providers may need to return first. Stopping keeps the last completed conversation checkpoint and any trace events already recorded. Changes already made by a tool stay in the workspace.
+
+## Run Inquiry Loop tests from the browser
+
+From the Inquiry Loop repository root, rebuild even if you already have the old image, then restart the web server:
+
+```bash
+docker build -f docker/development.Dockerfile -t inquiry-loop-dev:local .
+python3 -m inquiry_loop.web --workspace . --dev-image inquiry-loop-dev:local
+```
+
+The final `.` gives Docker access to both requirements files. The build needs network access to install the web and base dependencies, Git and Node.js. Rebuild after changing requirements. The offline runner does not use the web server's Python environment.
+
+Select a tool-capable model (not the scripted stub), switch to **Code**, enable **Show tool calls**, and send: “Use run_workspace to run `python3 -m unittest discover` from the workspace root and report the exit code and test summary.” Expand the tool result to see the summary on stderr. Avoid `-v` for the full suite: the runner stops commands that exceed 8,000 bytes on either output stream. If needed, run a single module such as `python3 -m unittest tests.test_web`.
 
 ## State and access
 

@@ -1,0 +1,194 @@
+"""Run development commands in a short-lived, offline Docker container."""
+
+import os
+from pathlib import Path, PurePosixPath
+import selectors
+import shutil
+import stat
+import subprocess
+import tarfile
+import tempfile
+import time
+from uuid import uuid4
+
+
+PROGRAMS = frozenset({"python3", "cc", "gcc", "c++", "g++", "rustc", "cargo", "make"})
+DEVELOPMENT_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "run_workspace",
+        "description": "Run python3, gcc, g++, rustc, cargo, make, or a built executable such as ./hello "
+                       "inside an offline workspace copy. Pass arguments individually. Build outputs remain "
+                       "available inside this request. Use write_file to save source edits.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "program": {"type": "string"},
+                "args": {"type": "array", "items": {"type": "string"}},
+                "cwd": {"type": "string", "description": "Workspace-relative directory. Defaults to ."},
+            },
+            "required": ["program", "args"],
+            "additionalProperties": False,
+        },
+    },
+}
+SKIP_DIRECTORIES = {".venv", "__pycache__", "node_modules", "target", ".pytest_cache"}
+SNAPSHOT_LIMIT = 128 * 1024 ** 2
+FILE_LIMIT = 20_000
+COMMAND_TIMEOUT = 60
+
+
+def _relative(value):
+    if not isinstance(value, str) or not value or "\x00" in value:
+        raise ValueError("Use a workspace-relative path.")
+    path = PurePosixPath(value)
+    if path.is_absolute() or ".." in path.parts:
+        raise ValueError("Use a workspace-relative path.")
+    return path
+
+
+def _workspace_archive(root, output, excluded, check_cancelled):
+    total, count = 0, 0
+    with tarfile.open(fileobj=output, mode="w") as archive:
+        for directory, dirs, files, dir_fd in os.fwalk(root, follow_symlinks=False):
+            relative = Path(directory).relative_to(root)
+            dirs[:] = [name for name in dirs if name not in SKIP_DIRECTORIES
+                       and not excluded(relative / name)]
+            check_cancelled()
+            if relative.parts:
+                member = tarfile.TarInfo(relative.as_posix())
+                member.type, member.mode = tarfile.DIRTYPE, 0o755
+                archive.addfile(member)
+            count += 1
+            for name in files:
+                check_cancelled()
+                path = relative / name
+                if excluded(path):
+                    continue
+                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    continue
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+                with os.fdopen(fd, "rb") as file:
+                    info = os.fstat(file.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        continue
+                    total += info.st_size
+                    count += 1
+                    if total > SNAPSHOT_LIMIT or count > FILE_LIMIT:
+                        raise ValueError("The workspace copy exceeds the development runner's size limit.")
+                    member = tarfile.TarInfo(path.as_posix())
+                    member.size, member.mode = info.st_size, 0o644 | (info.st_mode & 0o111)
+                    archive.addfile(member, file)
+            if count > FILE_LIMIT:
+                raise ValueError("The workspace copy contains too many entries.")
+    output.seek(0)
+
+
+class DevelopmentRunner:
+    def __init__(self, root, image, *, excluded, check_cancelled):
+        self.root = root
+        self.image = image
+        self.excluded = excluded
+        self.check_cancelled = check_cancelled
+        self.container = None
+        self.docker = None
+        self.dirty = True
+
+    def _command(self, arguments, *, stdin=None, timeout=COMMAND_TIMEOUT, check=True):
+        if check:
+            self.check_cancelled()
+        deadline = time.monotonic() + timeout
+        output = {"stdout": bytearray(), "stderr": bytearray()}
+        limits = {"stdout": 8000, "stderr": 8000}
+        timed_out = truncated = False
+        with subprocess.Popen(
+            [*self.docker, *arguments], stdin=stdin if stdin is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={"PATH": os.defpath},
+        ) as process, selectors.DefaultSelector() as selector:
+            selector.register(process.stdout, selectors.EVENT_READ, "stdout")
+            selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+            try:
+                while selector.get_map() or process.poll() is None:
+                    if check:
+                        self.check_cancelled()
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        break
+                    for key, _ in selector.select(min(remaining, 0.1)):
+                        chunk = os.read(key.fd, 8192)
+                        if not chunk:
+                            selector.unregister(key.fd)
+                            continue
+                        buffer = output[key.data]
+                        space = limits[key.data] - len(buffer)
+                        buffer.extend(chunk[:space])
+                        truncated |= len(chunk) > space
+                    if truncated:
+                        break
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        return {**{name: value.decode("utf-8", "replace") for name, value in output.items()},
+                "exit_code": process.returncode, "timed_out": timed_out, "output_limit_exceeded": truncated}
+
+    def _setup(self, arguments, *, stdin=None):
+        result = self._command(arguments, stdin=stdin)
+        if result["exit_code"] or result["timed_out"] or result["output_limit_exceeded"]:
+            detail = result["stderr"].strip()
+            raise RuntimeError(f"Could not initialize the development runner. {detail}".strip())
+
+    def _start(self):
+        binary = shutil.which("docker")
+        if binary is None:
+            raise RuntimeError("The development runner requires the Docker CLI and a running local Docker engine.")
+        socket = Path("/var/run/docker.sock")
+        desktop_socket = Path.home() / ".docker/run/docker.sock"
+        if not socket.is_socket() and desktop_socket.is_socket():
+            socket = desktop_socket
+        self.docker = [binary, "--host", f"unix://{socket}"]
+        self.container = f"inquiry-loop-dev-{uuid4().hex}"
+        self._setup([
+            "create", "--name", self.container, "--pull=never", "--network=none",
+            "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges", "--no-healthcheck",
+            "--user", "65534:65534", "--init", "--pids-limit", "128",
+            "--cpus", "2", "--memory", "1g", "--memory-swap", "1g", "--log-driver", "none",
+            "--tmpfs", "/workspace:rw,exec,nosuid,nodev,size=512m,mode=1777",
+            "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
+            "--env", "CARGO_HOME=/tmp/cargo", "--env", "CARGO_NET_OFFLINE=true",
+            "--workdir", "/workspace", "--entrypoint", "/bin/sleep", "--", self.image, "infinity",
+        ])
+        self._setup(["start", self.container])
+
+    def run(self, program, args, cwd="."):
+        directory = _relative(cwd)
+        if not isinstance(program, str) or program not in PROGRAMS:
+            if not isinstance(program, str) or not program.startswith("./") or _relative(program) == PurePosixPath("."):
+                raise ValueError("Choose an approved development tool or a relative executable such as ./hello.")
+        if (not isinstance(args, list) or len(args) > 128
+                or any(not isinstance(arg, str) or len(arg) > 8192 or "\x00" in arg for arg in args)):
+            raise ValueError("Pass arguments as a list of at most 128 strings.")
+        try:
+            if self.dirty:
+                with tempfile.TemporaryFile() as archive:
+                    _workspace_archive(self.root, archive, self.excluded, self.check_cancelled)
+                    if self.container is None:
+                        self._start()
+                    self._setup(["exec", "-i", self.container, "tar", "-xf", "-", "-C", "/workspace"], stdin=archive)
+                self.dirty = False
+            result = self._command(["exec", "--workdir", str(PurePosixPath("/workspace") / directory),
+                                    self.container, program, *args])
+            if result["timed_out"] or result["output_limit_exceeded"]:
+                self.close()
+            return result
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        if self.container is not None:
+            name, self.container = self.container, None
+            self.dirty = True
+            self._command(["rm", "-fv", name], check=False, timeout=10)

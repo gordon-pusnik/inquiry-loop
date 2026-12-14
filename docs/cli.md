@@ -7,9 +7,16 @@ Run these commands from the repository root. See the [Getting Started](../README
 | Setting | Used by |
 | --- | --- |
 | `OPENAI_API_KEY` | OpenAI model requests. `AGENT_MODEL` overrides the default `gpt-4o-mini`. |
-| `OPENAI_REASONING_EFFORT` | Initial reasoning effort for GPT-6.2 Sol and Astra. Values are `low`, `medium`, `high`, and `max`. Defaults to `medium`. |
+| `OPENAI_REASONING_EFFORT` | Initial reasoning effort for the supported OpenAI Responses models. Values are `low`, `medium`, `high`, and `max`. Defaults to `medium`. |
 | `LLAMA_MODEL_PATH` | Default local GGUF file for `--llm=llama`. `--model-path` overrides it for one run. |
 | `LLAMA_SERVER` | Optional path to the unified `llama` or standalone `llama-server` executable. |
+| `LLAMA_CONTEXT_SIZE`, `LLAMA_MAX_TOKENS`, `LLAMA_GPU_LAYERS`, `LLAMA_TIMEOUT`, `LLAMA_REASONING_BUDGET` | [llama.cpp context, generation, GPU, timeout and thinking limits](#local-gguf-models-with-llamacpp). |
+| `MLX_MODEL`, `MLX_MAX_TOKENS`, `MLX_MAX_CONTEXT_TOKENS`, `MLX_REASONING_BUDGET`, `MLX_TIMEOUT` | [MLX model and per-call limits](#model-backends). |
+| `STRATA_BASE_URL` | [Strata endpoint](#strata), default `http://127.0.0.1:8080/v1`. |
+| `STRATA_API_KEY` | Credential for a Strata server that requires authentication. |
+| `STRATA_MODEL` | Default served model ID. Optional if the endpoint lists exactly one model. |
+| `STRATA_MAX_TOKENS` | Strata output token budget. |
+| `HF_TOKEN`, `HF_HUB_CACHE` | [Hugging Face access and cache location](#find-and-download-models). Export `HF_HUB_CACHE` before startup. |
 | `TAVILY_API_KEY` | Ranked search with Tavily, the general-agent default and the research-mode provider. |
 | `SEARCH_PROVIDER` | General-agent search only. Set `instant-answer` for limited, keyless lookup instead of Tavily. |
 | `TYPESAFE_API_KEY` | Jev evidence checks. `JEV_MODEL` selects a model version and defaults to `jev-latest`. |
@@ -23,7 +30,22 @@ python3 agent.py "List the files here and summarize requirements.txt"
 python3 agent.py --llm=mlx --interactive
 ```
 
-The general agent can use `list_dir`, `read_file`, `search_file`, `write_file`, `run_shell`, and `search_web`. File reads return a continuation offset for large files. The CLI reports partial inspection when the recorded reads leave gaps. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default run budget is 16 model responses, including the final answer. Use `--max-steps` to change it.
+These tools are available in Code mode, not Chat or Research:
+
+| Tool | Purpose |
+| --- | --- |
+| `list_dir` | List directory entries. |
+| `read_file` | Read a page of UTF-8 text. |
+| `search_file` | Find literal text and its location in a file. |
+| `read_file_image` | Read a PNG, JPEG, GIF, or WebP file up to 10 MiB. |
+| `write_file` | Save a complete UTF-8 file or replace one exact match. |
+| `run_shell` | Run an allowlisted host command, including Git. |
+| `search_web` | Look up sources with the configured search provider. |
+| `run_workspace` | Compile or run code in an offline Docker copy. Requires [`--dev-image`](#compile-and-run-workspace-code). |
+
+For images, `max_dimension` defaults to 1,024 pixels (range 64–4,096). With Pillow installed, larger images are resized proportionally. The tool returns metadata and base64 data; [backend support](limitations.md#image-input-by-backend) determines whether the agent forwards the image or just metadata to the model.
+
+Text file reads return a continuation offset for large files. The CLI reports partial inspection when the recorded reads leave gaps. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default run budget is 16 model responses, including the final answer. Use `--max-steps` to change it.
 
 In `/code` mode, ask the agent to edit a file and save it. The `write_file` tool can replace one exact excerpt by supplying `old_text` and the replacement `content`. An absent or repeated excerpt leaves the file untouched. With only `path` and `content`, the tool saves a complete UTF-8 file.
 
@@ -67,23 +89,52 @@ Research expands comma-separated citations such as `[S1, S2]` to `[S1] [S2]` and
 
 A Jev error alone never triggers a search; coverage is reported as unassessed. An unsuccessful follow-up leaves the initial excerpts available. Enforcement is capped at two searches, two Jev checks, and two LLM calls. With `--max-steps 1`, it reserves the single model call for the answer. Enforcement is not yet validated to improve citation support on held-out questions; see the [benchmark guide](benchmarks.md#search-and-research).
 
+## Attach an image
+
+Select a [vision-capable model](limitations.md#image-input-by-backend). To send a screenshot directly with a one-shot Code request, run:
+
+```bash
+python3 agent.py --image "$HOME/Desktop/My screenshot.png" "Explain this dashboard."
+```
+
+For Strata, use a served model with image input. If the server's model list does not advertise that capability, set `STRATA_VISION_MODELS=MODEL_ID` in `.env`. Use comma-separated exact IDs for multiple models. For llama.cpp, see [vision GGUF setup](#vision-ggufs). Restart Inquiry Loop after editing `.env`.
+
+For tool-free Chat, start `python3 agent.py -i`, then enter:
+
+```text
+You> /chat
+You> /attach "~/Desktop/My screenshot.png"
+You> /attach
+You> What does the memory chart show?
+```
+
+You can also type `/attach ` and drag a file from Finder into Terminal. Quoted paths and backslash-escaped spaces work. On macOS, press Control–Shift–Command–4, select a region, then enter `/paste` to attach the clipboard image. This does not submit a prompt.
+
+`--image PATH -i` starts with one pending image. `/attach` shows its name, original format and processed dimensions. `/detach` removes it. Switching between Chat and Code keeps it. Replacing it (even unsuccessfully), changing models, entering Research, `/new` or `/resume` clears it. Reattach after a failed submission. Images cannot be used with Research or the stub.
+
+The CLI reads the selected file directly, even outside a `--dev-image` workspace. This does not grant tools access to its directory. PNG, JPEG, GIF and WebP inputs are limited to 10 MiB and 25 megapixels. The first frame is converted to PNG with a longest side of at most 2,048 pixels. Hosted models receive that image. It is attached to one prompt, but traced conversations save it in SQLite and can resend it as history. Use `--no-trace` for independent requests without local persistence.
+
 ## Interactive sessions
 
 Use the Left and Right arrow keys to move within a question before submitting it. This works in a terminal when Python has `readline` support.
 
 | Command | Behavior |
 | --- | --- |
-| `/models openai\|mlx\|llama [TERM]` | List OpenAI project model IDs or cached local models. Optionally filter the results. |
+| `/models openai\|strata\|mlx\|llama [TERM]` | List models from the selected API or local cache. Optionally filter the results. |
 | `/model NUMBER` | Select an entry from the latest successful `/models` list. |
 | `/model delete NUMBER` | Preview and confirm deletion of one MLX or GGUF entry from the latest local model list. |
 | `/model delete retry` | Review and retry a deletion that removed only part of the previewed file set. |
 | `/model unload` | Close the resident local model, including one retained while OpenAI is active. |
 | `/model openai MODEL_ID` | Select a specific model ID on the configured OpenAI API project. |
+| `/model strata MODEL_ID` | Select a specific model ID at the configured Strata endpoint. |
 | `/model mlx SNAPSHOT_PATH` or `/model llama GGUF_PATH` | Load a local snapshot or GGUF. Quote paths containing spaces. |
-| `/model openai\|mlx\|llama` | Switch to that engine's configured model and keep the active research settings. |
+| `/model openai\|strata\|mlx\|llama` | Switch to that engine's configured model and keep the active research settings. |
 | `/effort [low\|medium\|high\|max]` | Show or set reasoning effort for a supported OpenAI model. |
 | `/tool_calls on\|off` | Show or hide tool activity and skipped-source notices in the current CLI process. Defaults to on. |
-| `/chat` | Enter text chat and restore its conversation for the current model. Chat makes a single model call per turn and uses no tools. |
+| `/chat` | Enter tool-free Chat and restore its conversation for the current model. Chat makes one model call per turn. |
+| `/attach [PATH]` | [Attach an image](#attach-an-image) for the next Chat or Code prompt, or inspect the pending image. |
+| `/paste` | Attach an image from the macOS clipboard. |
+| `/detach` | Remove the pending image. |
 | `/code` | Enter the general agent and restore its tool-using conversation. This is the default at launch. |
 | `/search [--mlx\|--gguf] TERM` | Find up to five local models on Hugging Face. |
 | `/download OWNER/REPO [FILENAME]` | Cache a model snapshot or selected file and print its load command when available. |
@@ -145,6 +196,20 @@ You> /status
 
 After the final switch you are back in your MLX chat. OpenAI reasoning effort is remembered per model during the process. To start directly with an OpenAI model, pass `--llm=openai --model MODEL_ID`. Use a fresh `/research` question for a cited comparison. Each research request uses only that question and its retrieved evidence.
 
+## Compile and run workspace code
+
+With a local Docker engine running, build the development image once and launch the CLI from the project you want the agent to work on.
+
+```bash
+# From the Inquiry Loop checkout
+docker build -f docker/development.Dockerfile -t inquiry-loop-dev:local .
+
+# From your coding workspace
+python3 /path/to/inquiry-loop/agent.py --interactive --dev-image inquiry-loop-dev:local
+```
+
+In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS. The runner uses an offline scratch copy and retains build outputs for the current request. Use `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
+
 ## Find and download models
 
 In an interactive session, `/search TERM` lists up to five Hugging Face model IDs, alternating MLX and GGUF matches ranked by downloads within each format. Results show estimated VRAM for weights when size metadata is available. The context cache and runtime buffers require additional memory. Use `/search --mlx TERM` or `/search --gguf TERM` to select one format. Use `/download OWNER/REPO` to cache a model by ID. Both commands contact Hugging Face directly. After installing the Python dependencies, run `python3 agent.py --stub --no-trace --interactive` to use them before you have a model.
@@ -192,11 +257,15 @@ By default, Inquiry Loop asks the MLX chat template to disable thinking. Set `ML
 
 Set `MLX_TIMEOUT=300` for a five-minute limit on each MLX model call. Inquiry Loop checks the deadline between prompt prefill chunks and generated tokens. An in-flight GPU operation can finish before the timeout takes effect. Model loading and external searches have their own timing. The timeout is disabled by default or with `0`. Restart Inquiry Loop after changing these settings.
 
-For Strata, set `STRATA_BASE_URL` and `STRATA_MODEL` in `.env`, or pass `--base-url` and `--model`. The default endpoint is `http://127.0.0.1:8080/v1`, and the client automatically selects the model when the server lists exactly one. Set `STRATA_API_KEY` if the server requires it. `STRATA_MAX_TOKENS` sets the output budget.
+### Strata
+
+For Strata, set `STRATA_BASE_URL` in `.env`. The default is `http://127.0.0.1:8080/v1`. For a separate machine, use its reachable IP address or hostname, such as `http://192.168.1.50:8080/v1`, and configure Strata to listen on an interface reachable from Inquiry Loop. Set `STRATA_API_KEY` if the server requires it. Use `STRATA_MODEL` to set the default model ID, or let Inquiry Loop select it when the server lists exactly one. `STRATA_MAX_TOKENS` sets the output budget.
+
+Start with `python3 agent.py --llm=strata -i` or switch from another backend with `/model strata`. Use `/models strata [TERM]` to list served model IDs, then `/model NUMBER` or `/model strata MODEL_ID` to select one. With `--llm=strata` at startup, `--base-url` and `--model` override the defaults for that process. Restart Inquiry Loop after changing the endpoint in `.env`.
 
 ### OpenAI models and reasoning effort
 
-Choose `gpt-6.2-sol` or `gpt-6.2-astra` with `--model` at startup or with `/model openai MODEL_ID` during a session. Both use the OpenAI Responses API for chat, coding tools, and research synthesis. The default `gpt-4o-mini` uses Chat Completions. Set `AGENT_MODEL` in `.env` to change the startup default. [OpenAI model guide](https://developers.openai.com/api/docs/guides/latest-model)
+Choose `gpt-6.2-sol`, `gpt-6.2-astra`, or `gpt-6.3-astra` with `--model` at startup or with `/model openai MODEL_ID` during a session. The CLI and web app use the OpenAI Responses API for these models in Chat, Code, and Research. The default `gpt-4o-mini` uses Chat Completions. Set `AGENT_MODEL` in `.env` to change the startup default. [OpenAI model guide](https://developers.openai.com/api/docs/guides/latest-model)
 
 ```bash
 OPENAI_REASONING_EFFORT=medium python3 agent.py --llm=openai --model gpt-6.2-sol --interactive
@@ -234,8 +303,12 @@ hf download bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF \
 
 Use the `.gguf` snapshot path printed by `hf download` for `LLAMA_MODEL_PATH`.
 
+#### Vision GGUFs
+
+`/download` caches a matching multimodal projector alongside the selected model GGUF when it finds one in the same Hugging Face revision. If a projector is offered in multiple precisions, the picker prefers F16. If there are several distinct matches, it lists their filenames so you can choose one with `/download OWNER/REPO MMPROJ_FILENAME`. For a local file or an explicit pairing, set both `LLAMA_MODEL_PATH` and `LLAMA_MMPROJ_PATH` in `.env`. The explicit projector applies only to that model. The same pairing logic can cache an audio-capable projector. Inquiry Loop currently accepts image attachments when llama.cpp reports image input.
+
 ## Scope and data handling
 
-The general agent’s file tools operate with the running user’s permissions. They can access paths outside the project and overwrite existing files. Use a dedicated working directory or an OS sandbox if you need to limit that access.
+Without `--dev-image`, CLI file tools operate with the running user’s permissions and can access paths outside the project. With `--dev-image`, the CLI uses the same workspace restrictions as the web app, rooted at the current working directory. Only `run_workspace` runs in Docker. `write_file` changes real files and `run_shell` runs allowed commands on the host. Use an OS sandbox if you need stronger isolation.
 
-With hosted inference, tool observations can be sent to the configured provider. MLX, llama.cpp, AirLLM, and a local Strata endpoint keep model execution on your machine. Tavily receives web queries, and TypeSafe receives the public research question and excerpts when Jev is enabled. Hosted incident benchmarks send only public runbook excerpts and synthetic case evidence. SQLite traces can retain requests, excerpts, tool output, and answers.
+With API inference, prompts and tool observations can be sent to the configured provider, including a Strata endpoint on another machine. MLX, llama.cpp, and AirLLM run on your machine. Tavily receives web queries, and TypeSafe receives the public research question and excerpts when Jev is enabled. Hosted incident benchmarks send only public runbook excerpts and synthetic case evidence. SQLite traces can retain requests, excerpts, tool output, and answers.

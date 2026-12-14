@@ -49,7 +49,15 @@
       <form id="composer" class="composer">
         <label for="message" class="visually-hidden">Message or slash command</label>
         <textarea id="message" rows="2" maxlength="64000" placeholder="Write a message or type /help"></textarea>
+        <input hidden type="file" id="image-picker" accept="image/png,image/jpeg,image/webp,image/gif">
+        <div id="attachment" hidden>
+          <img id="attachment-preview" alt="Attached image preview">
+          <span id="attachment-name"></span>
+          <button type="button" id="remove-image">Remove image</button>
+        </div>
+        <span class="muted" id="attachment-status" role="status" hidden></span>
         <div class="compose-actions">
+          <button type="button" id="attach-image" title="Choose an image or paste a screenshot">+ Attach image</button>
           <span class="muted">⌘ / Ctrl + Enter to send</span>
           <div class="button-row">
             <button id="stop-request" type="button" hidden>Stop</button>
@@ -64,7 +72,7 @@
       <button data-command="/model unload">Unload local model</button>
       <div class="section-heading"><h2>Model library</h2></div>
       <form id="models-form" class="controls">
-        <label>Backend <select id="backend"><option value="mlx">MLX</option><option value="llama">llama.cpp</option><option value="openai">OpenAI</option></select></label>
+        <label>Backend <select id="backend"><option value="mlx">MLX</option><option value="llama">llama.cpp</option><option value="openai">OpenAI</option><option value="strata">Strata</option></select></label>
         <label>Filter <input id="model-filter" placeholder="Model name or revision"></label>
         <div class="button-row"><button type="submit">List models</button><button type="button" id="load-default">Load default</button></div>
       </form>

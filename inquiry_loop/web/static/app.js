@@ -8,6 +8,66 @@ const thinkingStatus = get("thinking-status");
 const stopRequest = get("stop-request");
 const composer = get("composer");
 const message = get("message");
+const picker = get("image-picker");
+const attach = get("attach-image");
+const preview = get("attachment-preview");
+let attachment = null;
+let reading = null;
+let imageWarning = "";
+const imageNotice = "Sending shares this image with the selected model. Tracing saves it with the conversation.";
+
+function attachmentStatus(text) {
+  get("attachment-status").textContent = text;
+  get("attachment-status").hidden = !text;
+}
+
+function clearImage() {
+  reading = null;
+  attachment = null;
+  picker.value = "";
+  preview.removeAttribute("src");
+  get("attachment-name").textContent = "";
+  get("attachment").hidden = true;
+  attachmentStatus("");
+}
+
+function chooseImage(file) {
+  if (!file || submitting) return;
+  clearImage();
+  if (attach.hidden) return attachmentStatus("Images are available in Chat and Code only.");
+  if (!["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.type) || file.size > 10 * 1024 ** 2) {
+    return attachmentStatus("Choose a PNG, JPEG, GIF or WebP image up to 10 MiB.");
+  }
+  const reader = new FileReader();
+  reading = reader;
+  attachmentStatus("Reading image…");
+  reader.onerror = () => {
+    if (reading !== reader) return;
+    reading = null;
+    attachmentStatus("Could not read this file. Choose another image.");
+  };
+  reader.onload = () => {
+    if (reading !== reader) return;
+    reading = null;
+    attachment = reader.result;
+    preview.src = attachment;
+    get("attachment-name").textContent = file.name || "Screenshot";
+    get("attachment").hidden = false;
+    attachmentStatus(imageWarning || imageNotice);
+    message.focus();
+  };
+  reader.readAsDataURL(file);
+}
+attach.onclick = () => picker.click();
+picker.onchange = () => chooseImage(picker.files[0]);
+get("remove-image").onclick = () => { clearImage(); message.focus(); };
+message.addEventListener("paste", (event) => {
+  const file = Array.from(event.clipboardData?.files || []).find((item) => item.type.startsWith("image/"));
+  if (file) {
+    event.preventDefault();
+    chooseImage(file);
+  }
+});
 const renameDialog = get("rename-session");
 const renameForm = get("rename-form");
 const sessionTitle = get("session-title");
@@ -113,7 +173,7 @@ async function copyResponse(text) {
   }
 }
 
-function messageCard(role, text, evidenceChecks = []) {
+function messageCard(role, text, evidenceChecks = [], image = null) {
   const card = node("article", undefined, "message " + role);
   const content = node("p");
   // Accept link syntax produced by the research workflow and use DOM text nodes.
@@ -157,6 +217,12 @@ function messageCard(role, text, evidenceChecks = []) {
     header.append(actions);
   }
   card.append(header, content);
+  if (role === "user" && image?.startsWith("data:image/png;base64,")) {
+    const img = node("img", undefined, "message-image");
+    img.alt = "Attached image";
+    img.src = image;
+    card.append(img);
+  }
   if (evidenceChecks.length) {
     const evidence = node("footer", undefined, "evidence-verdicts");
     for (const summary of evidenceChecks) evidence.append(node("p", summary));
@@ -216,6 +282,11 @@ function render(state, preserveThread = false) {
     control.setAttribute("aria-pressed", String(control.dataset.mode === state.mode));
   }
   get("research-settings").hidden = state.mode !== "research";
+  attach.hidden = state.mode === "research";
+  imageWarning = state.accepts_images === false || (!state.backend && state.default_backend === 'stub')
+    ? "Select a vision-capable model before sending this image." : "";
+  if (attach.hidden && (attachment || reading)) clearImage();
+  if (attachment) attachmentStatus(imageWarning || "Sent to the selected model. Saved with the conversation when tracing is on.");
   get("evidence").value = state.evidence.evidence_check;
   get("cutoff").value = String(state.evidence.supported_cutoff ?? 0.60);
   get("cutoff-label").hidden = get("evidence").value !== "enforce";
@@ -227,7 +298,7 @@ function render(state, preserveThread = false) {
     const previousTop = conversation.scrollTop;
     threadKey = key;
     thread.replaceChildren(...state.history.map(
-      ({role, content, evidence_checks}) => messageCard(role, content, evidence_checks),
+      ({role, content, evidence_checks, image}) => messageCard(role, content, evidence_checks, image),
     ));
     if (!state.history.length) thread.append(node("p", "Send a message to start.", "muted"));
     if (follow) scrollToLatest();
@@ -239,7 +310,7 @@ function showEvent({kind, payload}) {
   const follow = kind === "request" || atLatestMessage();
   if (kind === "request") {
     if (thread.firstChild?.className === "muted") thread.replaceChildren();
-    thread.append(messageCard("user", payload.text));
+    thread.append(messageCard("user", payload.text, [], payload.image));
     thinkingStatus.hidden = false;
   } else if (kind === "outcome") {
     thinkingStatus.hidden = true;
@@ -263,7 +334,29 @@ function showEvent({kind, payload}) {
   } else if (kind === "tool_started") {
     note("Tool started · " + payload.call.name).classList.add("tool-call");
   } else if (kind === "tool_result") {
-    activity(payload.name + " result", payload).classList.add("tool-call");
+    const image = payload.observation;
+    if (payload.name === "read_file_image" && image?.data_base64 &&
+        ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(image.mime_type)) {
+      const details = node("details", undefined, "result tool-call");
+      details.append(node("summary", payload.name + " result"));
+      const imgContainer = node("div", undefined, "image-preview");
+      const img = node("img");
+      img.src = `data:${image.mime_type};base64,${image.data_base64}`;
+      img.alt = image.path || "Workspace image";
+      imgContainer.append(img);
+      const meta = node("div", undefined, "image-meta");
+      if (image.format) meta.append(node("span", `Format: ${image.format}`));
+      if (image.width && image.height) meta.append(node("span", `Dimensions: ${image.width}×${image.height}`));
+      if (image.size_bytes) meta.append(node("span", `Size: ${(image.size_bytes / 1024).toFixed(1)} KB`));
+      details.append(imgContainer, meta);
+      const rawDetails = node("details");
+      rawDetails.append(node("summary", "Show raw data"));
+      rawDetails.append(node("pre", JSON.stringify(payload, null, 2)));
+      details.append(rawDetails);
+      results.append(details);
+    } else {
+      activity(payload.name + " result", payload).classList.add("tool-call");
+    }
   } else if (kind === "source_links_filtered") {
     note(payload.message).classList.add("tool-call");
   } else if (kind === "evidence_check") {
@@ -420,7 +513,7 @@ function watch(id, isRunningPrompt = false) {
   };
 }
 
-async function send(text, confirmModel = false) {
+async function send(text, confirmModel = false, image = null) {
   if (submitting || !text.trim()) return;
   const deletion = /^\/session\s+(?:"delete"|'delete'|delete)(?:\s|$)/.test(text.trim());
   if (deletion && !window.confirm("Delete the selected saved session or sessions and their run traces?")) return;
@@ -431,9 +524,12 @@ async function send(text, confirmModel = false) {
   failedRun = false;
   const id = requestId();
   const pending = {id, text, confirm_delete: deletion || confirmModel};
-  sessionStorage.setItem("inquiryPending", JSON.stringify(pending));
   try {
-    await submit(pending);
+    // Reconnection needs only the command ID and prompt type, not the image bytes.
+    sessionStorage.setItem("inquiryPending", JSON.stringify(pending));
+    await submit(image ? {...pending, image} : pending);
+    if (/^\/(new|resume|quit|exit)(\s|$)/.test(text) || /^(quit|exit)$/i.test(text)) clearImage();
+    return true;
   } catch (error) {
     if (error.rejected) sessionStorage.removeItem("inquiryPending");
     note(error.message, true);
@@ -465,12 +561,21 @@ renameForm.addEventListener("submit", (event) => {
   renameDialog.close();
   send(command("/session", renameForm.dataset.sessionId, "rename", sessionTitle.value));
 });
-composer.addEventListener("submit", (event) => {
+composer.addEventListener("submit", async (event) => {
   event.preventDefault();
-  const text = message.value.trim();
-  if (!text || submitting) return;
-  send(text);
-  message.value = "";
+  if (submitting || reading) return;
+  const draft = message.value;
+  const text = draft.trim();
+  if (!text) {
+    if (attachment) attachmentStatus("Add a question about the image before sending.");
+    return;
+  }
+  const image = isPrompt(text) ? attachment : null;
+  if (image && imageWarning) return attachmentStatus(imageWarning);
+  if (await send(text, false, image)) {
+    if (message.value === draft) message.value = "";
+    if (image) clearImage();
+  }
 });
 message.addEventListener("keydown", (event) => {
   if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {

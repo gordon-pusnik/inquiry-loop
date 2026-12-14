@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from inquiry_loop.paths import ENV_FILE
 from inquiry_loop.providers.cache_locks import model_cache_lease
+from inquiry_loop.providers.hub_models import matching_projector
 from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError
 
 
@@ -34,6 +35,29 @@ def resolve_server(model_path=None):
     if not binary:
         raise ValueError("Could not find llama-server or llama. Install llama.cpp or set LLAMA_SERVER to its executable.")
     return path, binary
+
+
+def _projector_path(model_path):
+    configured = os.environ.get("LLAMA_MMPROJ_PATH")
+    default_model = os.environ.get("LLAMA_MODEL_PATH")
+    if configured and default_model and model_path.resolve() == Path(default_model).expanduser().resolve():
+        path = Path(configured).expanduser().absolute()
+        if path.suffix.lower() != ".gguf" or not path.is_file() or path.resolve() == model_path.resolve():
+            raise ValueError("LLAMA_MMPROJ_PATH must be a separate, existing projector GGUF.")
+        return path
+    # Only auto-pair files from the selected repository revision. Arbitrary
+    # local folders may contain projectors for unrelated models.
+    snapshot = next((path for path in model_path.parents
+                     if path.parent.name == "snapshots" and path.parent.parent.name.startswith("models--")), None)
+    if snapshot is None:
+        return None
+    cache = snapshot.parent.parent.parent.resolve()
+    directories = {model_path.parent, snapshot}
+    candidates = {path.relative_to(snapshot).as_posix() for directory in directories for path in directory.iterdir()
+                  if path.suffix.lower() == ".gguf" and path.is_file()
+                  and path.resolve().is_relative_to(cache) and path.resolve() != model_path.resolve()}
+    selected, _ = matching_projector(model_path.relative_to(snapshot).as_posix(), candidates)
+    return snapshot / selected if selected else None
 
 
 class LlamaModel:
@@ -70,6 +94,9 @@ class LlamaModel:
         self._cache_lease = ExitStack()
         try:
             self._cache_lease.enter_context(model_cache_lease(self.model_path))
+            self.projector_path = _projector_path(self.model_path)
+            if self.projector_path is not None:
+                self._cache_lease.enter_context(model_cache_lease(self.projector_path))
             self._launch(*self._launch_args)
         except BaseException:
             self.close()
@@ -93,6 +120,8 @@ class LlamaModel:
         ]
         if self.reasoning_budget is not None:
             command.extend(["--reasoning-budget", str(self.reasoning_budget)])
+        if self.projector_path is not None:
+            command.extend(["--mmproj", str(self.projector_path)])
         with tempfile.TemporaryFile() as log:
             try:
                 self._process = subprocess.Popen(command, env=env, stdin=subprocess.DEVNULL,
@@ -127,12 +156,56 @@ class LlamaModel:
                     models = self._client.get("/v1/models", timeout=1)
                     if models.is_success and any(item.get("id") == self._alias
                                                  for item in models.json().get("data", [])):
+                        # Detect vision capability from server metadata
+                        self._detect_vision_capability()
                         return
                     raise RuntimeError("llama-server did not identify the requested model on its loopback port.")
             except httpx.TransportError:
                 pass
             time.sleep(0.1)
         raise RuntimeError("Timed out loading the GGUF in llama-server. Check available memory or increase LLAMA_TIMEOUT.")
+
+    def _detect_vision_capability(self):
+        """Query the server to determine if vision/multimodal is supported."""
+        import httpx
+        self.supports_vision = False
+
+        try:
+            # Try /props endpoint first (newer llama.cpp versions)
+            props_response = self._client.get("/props", timeout=2)
+            if props_response.is_success:
+                props = props_response.json()
+                modalities = props.get("modalities", {}) if isinstance(props, dict) else {}
+                if isinstance(modalities, dict) and type(modalities.get("vision")) is bool:
+                    self.supports_vision = modalities["vision"]
+                    return
+        except (httpx.RequestError, ValueError):
+            pass
+
+        try:
+            # Fallback to /v1/models capabilities field
+            models_response = self._client.get("/v1/models", timeout=2)
+            if models_response.is_success:
+                data = models_response.json().get("data", [])
+                for model in data:
+                    if model.get("id") == self._alias:
+                        architecture = model.get("architecture")
+                        inputs = architecture.get("input_modalities") if isinstance(architecture, dict) else None
+                        if isinstance(inputs, list):
+                            self.supports_vision = "image" in inputs
+                            return
+                        capabilities = model.get("capabilities", {})
+                        if isinstance(capabilities, dict) and capabilities.get("multimodal") is True:
+                            self.supports_vision = True
+                            return
+                        # Also check for vision in a list format
+                        caps_list = model.get("capabilities", [])
+                        if isinstance(caps_list, list) and "vision" in caps_list:
+                            self.supports_vision = True
+                            return
+        except (httpx.RequestError, ValueError, AttributeError, TypeError):
+            # If detection fails, default to no vision support
+            pass
 
     def _complete(self, payload):
         import httpx

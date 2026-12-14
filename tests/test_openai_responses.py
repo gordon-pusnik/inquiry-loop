@@ -12,6 +12,7 @@ import httpx
 from openai import OpenAI
 
 from inquiry_loop import agent, cli, research
+from inquiry_loop.backends.openai_responses_eng import uses_responses
 from inquiry_loop.engine import create_model
 from inquiry_loop.session_store import SessionStore
 
@@ -56,6 +57,11 @@ class ResponsesTests(unittest.TestCase):
             "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
             **options,
         })
+
+    def test_gpt_6_3_astra_alias_and_snapshot_use_responses(self):
+        self.assertTrue(uses_responses("gpt-6.3-astra"))
+        self.assertTrue(uses_responses("gpt-6.3-astra-2026-12-01"))
+        self.assertFalse(uses_responses("gpt-4o-mini"))
 
     def test_code_tool_round_trip_and_resume_preserve_native_items(self):
         self.replies = [

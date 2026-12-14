@@ -21,6 +21,7 @@ class Element {
 
   addEventListener(type, handler) { this.listeners[type] = handler; }
   setAttribute(name, value) { this[name] = value; }
+  removeAttribute(name) { delete this[name]; }
   append(...children) { this.children.push(...children); }
   replaceChildren(...children) { this.children = children; }
   focus() { document.activeElement = this; }
@@ -55,6 +56,19 @@ const { send, showEvent } = await import(moduleUrl);
 const checkbox = get("show-tool-calls");
 const results = get("results");
 const thinking = get("thinking-status");
+const imageObservation = {path: "example.png", mime_type: "image/png", data_base64: "iVBORw0KGgo=",
+                          width: 64, height: 64, format: "png", size_bytes: 1024};
+results.replaceChildren();
+showEvent({kind: "tool_result", payload: {name: "read_file_image", observation: imageObservation}});
+const preview = results.children[0];
+assert.equal(preview.className, "result tool-call");
+assert.equal(preview.children[1].children[0].src, "data:image/png;base64,iVBORw0KGgo=");
+assert.equal(preview.children[1].children[0].alt, "example.png");
+assert.equal(preview.children[2].children[1].textContent, "Dimensions: 64×64");
+showEvent({kind: "tool_result", payload: {
+  name: "read_file_image", observation: {...imageObservation, mime_type: "image/svg+xml"},
+}});
+assert.equal(results.children[1].children.length, 2);
 results.replaceChildren();
 assert.equal(checkbox.checked, false);
 assert.equal(results.classList.has("hide-tool-calls"), true);
@@ -210,3 +224,50 @@ assert.equal(firstVariant.children[2].dataset.command, "/download 'fixture/model
 assert.deepEqual(secondVariant.children.map((element) => element.textContent),
                  ["split/model-Q8-00001-of-00002.gguf", "Size unknown", "Download"]);
 assert.equal(secondVariant.children[2].dataset.command, "/download 'fixture/model' 'split/model-Q8-00001-of-00002.gguf'");
+
+// Finish the cancellation above and exercise the composer and saved-history render.
+Element.prototype.querySelector = () => null;
+const view = {mode: 'chat', backend: 'openai', accepts_images: true, sessions: [], history: [], evidence: {}};
+const getState = async () => ({ok: true, json: async () => ({state: view})});
+globalThis.fetch = getState;
+await eventSource.listeners.done();
+const picture = 'data:image/png;base64,iVBORw0KGgo=';
+const screenshot = {name: 'screen.png', type: 'image/png', size: 8};
+globalThis.FileReader = class {
+  readAsDataURL(file) { assert.equal(file, screenshot); this.result = picture; this.onload(); }
+};
+const input = get('image-picker');
+input.files = [screenshot];
+input.onchange();
+assert.equal(get('attachment-preview').src, picture);
+get('remove-image').onclick();
+assert.equal(get('attachment').hidden, true);
+const draft = get('message');
+const submitDraft = () => get('composer').listeners.submit({preventDefault() {}});
+draft.listeners.paste({clipboardData: {files: [screenshot]}, preventDefault() {}});
+assert.equal(get('attachment').hidden, false);
+draft.value = 'Describe this';
+let storedPending;
+globalThis.sessionStorage.setItem = (_, value) => { storedPending = value; };
+globalThis.fetch = async () => ({ok: false, json: async () => ({detail: 'Busy'})});
+await submitDraft();
+assert.equal(draft.value, 'Describe this');
+assert.equal(get('attachment-preview').src, picture);
+let submitted;
+globalThis.fetch = async (url, options) => {
+  assert.equal(url, '/api/commands');
+  submitted = JSON.parse(options.body);
+  return {ok: true};
+};
+await submitDraft();
+assert.equal(submitted.image, picture);
+assert.equal(submitted.text, 'Describe this');
+assert.equal(storedPending.includes(picture), false);
+assert.equal(get('attachment').hidden, true);
+assert.equal(draft.value, '');
+showEvent({kind: 'request', payload: submitted});
+assert.equal(get('thread').children.at(-1).children.at(-1).src, picture);
+view.history = [{role: 'user', content: submitted.text, image: picture}];
+globalThis.fetch = getState;
+await eventSource.listeners.done();
+assert.equal(get('thread').children[0].children.at(-1).src, picture);

@@ -121,6 +121,303 @@ class ToolTests(unittest.TestCase):
         result = agent.run_agent("List files", agent.StubModel(), verbose=False)
         self.assertTrue(result.startswith("Done."))
 
+    def test_read_file_image_valid_png(self):
+        """Test reading a valid PNG image."""
+        with tempfile.TemporaryDirectory() as directory:
+            # Create a minimal valid PNG (1x1 red pixel)
+            png_data = (
+                b'\x89PNG\r\n\x1a\n'  # PNG signature
+                b'\x00\x00\x00\rIHDR'  # IHDR chunk
+                b'\x00\x00\x00\x01'  # width: 1
+                b'\x00\x00\x00\x01'  # height: 1
+                b'\x08\x02'  # bit depth: 8, color type: 2 (RGB)
+                b'\x00\x00\x00'  # compression, filter, interlace
+                b'\x90wS\xde'  # CRC
+                b'\x00\x00\x00\x0cIDATx'  # IDAT chunk
+                b'\x98cca\xf0?\x80\x00\x00\x06\n\x00\x09'  # compressed data
+                b'\xed\xa2\xf9?'  # CRC
+                b'\x00\x00\x00\x00IEND'  # IEND chunk
+                b'\xaeB`\x82'  # CRC
+            )
+            
+            path = Path(directory) / "test.png"
+            path.write_bytes(png_data)
+            
+            result = agent.read_file_image(str(path))
+            
+            self.assertEqual(result["format"], "png")
+            self.assertEqual(result["mime_type"], "image/png")
+            self.assertIn("data_base64", result)
+            self.assertGreater(result["size_bytes"], 0)
+            
+            # Verify base64 is valid
+            import base64
+            decoded = base64.b64decode(result["data_base64"])
+            self.assertEqual(decoded, png_data)
+
+    def test_read_file_image_with_resizing(self):
+        """Test image resizing when PIL is available."""
+        try:
+            from PIL import Image
+            
+            with tempfile.TemporaryDirectory() as directory:
+                # Create a large test image (2000x1000)
+                img = Image.new('RGB', (2000, 1000), color='red')
+                path = Path(directory) / "large.jpg"
+                img.save(path, format='JPEG')
+                
+                result = agent.read_file_image(str(path), max_dimension=500)
+                
+                self.assertEqual(result["format"], "jpeg")
+                # After resizing, max dimension should be <= 500
+                self.assertLessEqual(max(result["width"], result["height"]), 500)
+                
+        except ImportError:
+            # PIL not available, skip this test
+            pass
+
+    def test_read_file_image_unsupported_format(self):
+        """Test that unsupported formats are rejected."""
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test.txt"
+            path.write_text("not an image")
+            
+            with self.assertRaises(ValueError) as ctx:
+                agent.read_file_image(str(path))
+            
+            self.assertIn("Unsupported image format", str(ctx.exception))
+
+    def test_read_file_image_file_not_found(self):
+        """Test error handling for missing files."""
+        with self.assertRaises(ValueError) as ctx:
+            agent.read_file_image("/nonexistent/path/image.png")
+        
+        self.assertIn("not found", str(ctx.exception))
+
+    def test_read_file_image_too_large(self):
+        """Test that oversized images are rejected."""
+        with tempfile.TemporaryDirectory() as directory:
+            # Create a file larger than 10 MB
+            path = Path(directory) / "large.png"
+            path.write_bytes(b'\x89PNG\r\n\x1a\n' + b'\x00' * (11 * 1024 * 1024))
+            
+            with self.assertRaises(ValueError) as ctx:
+                agent.read_file_image(str(path))
+            
+            self.assertIn("exceeds 10 MB", str(ctx.exception))
+
+    def test_read_file_image_invalid_max_dimension(self):
+        """Test validation of max_dimension parameter."""
+        with tempfile.TemporaryDirectory() as directory:
+            png_data = b'\x89PNG\r\n\x1a\n' + b'\x00' * 100
+            path = Path(directory) / "test.png"
+            path.write_bytes(png_data)
+            
+            for invalid in (0, 63, 4097, -1):
+                with self.subTest(max_dimension=invalid), self.assertRaises(ValueError):
+                    agent.read_file_image(str(path), max_dimension=invalid)
+
+    def test_read_file_image_with_resizing(self):
+        """Test image resizing when PIL is available."""
+        try:
+            from PIL import Image
+            
+            with tempfile.TemporaryDirectory() as directory:
+                # Create a large test image (2000x1000)
+                img = Image.new('RGB', (2000, 1000), color='red')
+                path = Path(directory) / "large.jpg"
+                img.save(path, format='JPEG')
+                
+                result = agent.read_file_image(str(path), max_dimension=500)
+                
+                self.assertEqual(result["format"], "jpeg")
+                # After resizing, max dimension should be <= 500
+                self.assertLessEqual(max(result["width"], result["height"]), 500)
+                
+        except ImportError:
+            # PIL not available, skip this test
+            pass
+
+    def test_multimodal_message_formatting_with_vision_model(self):
+        """Test that image results are formatted as multimodal content for vision models."""
+        with tempfile.TemporaryDirectory() as directory:
+            # Create a simple test image
+            png_data = (
+                b'\x89PNG\r\n\x1a\n'
+                b'\x00\x00\x00\rIHDR'
+                b'\x00\x00\x00\x01'
+                b'\x00\x00\x00\x01'
+                b'\x08\x02'
+                b'\x00\x00\x00'
+                b'\x90wS\xde'
+                b'\x00\x00\x00\x0cIDATx'
+                b'\x98cca\xf0?\x80\x00\x00\x06\n\x00\x09'
+                b'\xed\xa2\xf9?'
+                b'\x00\x00\x00\x00IEND'
+                b'\xaeB`\x82'
+            )
+            path = Path(directory) / "test.png"
+            path.write_bytes(png_data)
+            
+            # Create a vision-capable model class
+            class VisionModel:
+                supports_vision = True
+                def __init__(self):
+                    self.call_count = 0
+                    self.call_messages = []
+                
+                def respond(self, messages, **kwargs):
+                    self.call_messages.append(messages)
+                    self.call_count += 1
+                    
+                    if self.call_count == 1:
+                        # First call: request image tool
+                        return ([{"id": "img1", "function": {
+                            "name": "read_file_image", 
+                            "arguments": json.dumps({"path": str(path)})
+                        }}], "")
+                    else:
+                        # Second call: provide final answer
+                        return ([], "Done analyzing the image")
+            
+            model = VisionModel()
+            
+            result = agent.run_agent("Analyze this image", model, verbose=False)
+            
+            # Check that we have at least 2 calls
+            self.assertGreaterEqual(len(model.call_messages), 2)
+            second_call_messages = model.call_messages[1]
+            
+            # Find the tool message
+            tool_message = None
+            for msg in second_call_messages:
+                if msg.get("role") == "tool":
+                    tool_message = msg
+                    break
+            
+            self.assertIsNotNone(tool_message)
+            # Content should be a list (multimodal), not a string
+            self.assertIsInstance(tool_message["content"], list)
+            
+            # Should have text and image_url parts
+            content_types = [part["type"] for part in tool_message["content"]]
+            self.assertIn("text", content_types)
+            self.assertIn("image_url", content_types)
+
+    def test_multimodal_message_formatting_without_vision_model(self):
+        """Test that image results fall back to metadata-only for non-vision models."""
+        with tempfile.TemporaryDirectory() as directory:
+            # Create a simple test image
+            png_data = (
+                b'\x89PNG\r\n\x1a\n'
+                b'\x00\x00\x00\rIHDR'
+                b'\x00\x00\x00\x01'
+                b'\x00\x00\x00\x01'
+                b'\x08\x02'
+                b'\x00\x00\x00'
+                b'\x90wS\xde'
+                b'\x00\x00\x00\x0cIDATx'
+                b'\x98cca\xf0?\x80\x00\x00\x06\n\x00\x09'
+                b'\xed\xa2\xf9?'
+                b'\x00\x00\x00\x00IEND'
+                b'\xaeB`\x82'
+            )
+            path = Path(directory) / "test.png"
+            path.write_bytes(png_data)
+            
+            # Create a non-vision model class
+            class NonVisionModel:
+                supports_vision = False
+                def __init__(self):
+                    self.call_count = 0
+                    self.call_messages = []
+                
+                def respond(self, messages, **kwargs):
+                    self.call_messages.append(messages)
+                    self.call_count += 1
+                    
+                    if self.call_count == 1:
+                        # First call: request image tool
+                        return ([{"id": "img1", "function": {
+                            "name": "read_file_image", 
+                            "arguments": json.dumps({"path": str(path)})
+                        }}], "")
+                    else:
+                        # Second call: provide final answer
+                        return ([], "Done (but couldn't see the image)")
+            
+            model = NonVisionModel()
+            
+            result = agent.run_agent("Analyze this image", model, verbose=False)
+            
+            # Check that we have at least 2 calls
+            self.assertGreaterEqual(len(model.call_messages), 2)
+            second_call_messages = model.call_messages[1]
+            
+            # Find the tool message
+            tool_message = None
+            for msg in second_call_messages:
+                if msg.get("role") == "tool":
+                    tool_message = msg
+                    break
+            
+            self.assertIsNotNone(tool_message)
+            # Content should be a string (JSON), not a list
+            self.assertIsInstance(tool_message["content"], str)
+            
+            # Parse the JSON and check for fallback note
+            observation = json.loads(tool_message["content"])
+            self.assertIn("note", observation)
+            self.assertIn("does not support vision", observation["note"])
+
+    def test_llama_vision_detection_mock(self):
+        """Test that llama.cpp backend detects vision capability from server metadata."""
+        # This test verifies the detection logic structure without requiring a real server
+        from inquiry_loop.backends.llama_eng import LlamaModel
+        
+        # Create a mock client that simulates server responses
+        class MockResponse:
+            def __init__(self, data, success=True):
+                self._data = data
+                self.is_success = success
+            
+            def json(self):
+                return self._data
+        
+        class MockClient:
+            def __init__(self, vision_supported):
+                self.vision_supported = vision_supported
+            
+            def get(self, endpoint, timeout=None):
+                if endpoint == "/props":
+                    if self.vision_supported:
+                        return MockResponse({"modalities": {"vision": True}})
+                    else:
+                        return MockResponse({"modalities": {"vision": False}})
+                elif endpoint == "/v1/models":
+                    capabilities = {"multimodal": True} if self.vision_supported else {}
+                    return MockResponse({"data": [{"id": "test-model", "capabilities": capabilities}]})
+                return MockResponse({}, success=False)
+        
+        # Test with vision support
+        model = LlamaModel.__new__(LlamaModel)
+        model._alias = "test-model"
+        model._client = MockClient(vision_supported=True)
+        model._detect_vision_capability()
+        self.assertTrue(model.supports_vision)
+        
+        # Test without vision support
+        model._client = MockClient(vision_supported=False)
+        model._detect_vision_capability()
+        self.assertFalse(model.supports_vision)
+
+    def test_mlx_supports_vision_is_false(self):
+        """Test that MLX backend explicitly sets supports_vision to False."""
+        from inquiry_loop.backends.mlx_eng import MLXModel
+        
+        # Check the class attribute directly (doesn't require instantiating)
+        self.assertFalse(MLXModel.supports_vision)
+
 
 if __name__ == "__main__":
     unittest.main()

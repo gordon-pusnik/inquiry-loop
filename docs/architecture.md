@@ -10,7 +10,10 @@ flowchart TD
     Clients -->|"/search and /download"| Hub["Hugging Face Hub"]
     Hub -->|Weights and model files| Cache[("Local Hugging Face cache")]
 
-    Agent -->|Request tool| Tools["File, command, and web tools"]
+    Agent -->|Request tool| Tools["Host file and image tools, restricted shell, web search"]
+    Agent -->|"run_workspace with --dev-image"| Runner["Development runner"]
+    Runner -->|Copy filtered workspace| Container["Offline Docker container"]
+    Container -->|Output and exit status| Agent
     Tools -->|Return observation| Agent
     Tools -->|Default web search| Web["Tavily Search API"]
     Agent <--> Models["OpenAI, MLX-LM, llama.cpp, Strata, AirLLM, and offline stub"]
@@ -35,6 +38,14 @@ The llama.cpp adapter starts a loopback server for the selected GGUF, sends chat
 
 The interactive `/search` and `/download` commands call Hugging Face through its SDK. They operate independently of the loaded model and write downloads to the shared Hugging Face cache. [Model discovery and downloads](cli.md#find-and-download-models)
 
+## Development runner
+
+With [`--dev-image`](cli.md#compile-and-run-workspace-code), the CLI and web app use the same workspace tools. `run_shell` still runs restricted commands on the host. Only `run_workspace` starts a container.
+
+1. The first command copies a filtered snapshot into a non-root, offline Linux container. There are no host mounts. The snapshot excludes `.git`, `.env` and `.env.*`, `.agent`, session storage, links, and directories such as `.venv`, `node_modules`, and `target`. Dependencies must be in the image or the copied project.
+2. Commands in the same request reuse the container and its build outputs. `write_file` saves to the host workspace and triggers a fresh copy over the scratch files before the next command. Container edits never sync back automatically.
+3. A command stops after 60 seconds or if stdout or stderr exceeds 8,000 bytes. On timeout, excessive output, cancellation, or request completion, the runner removes the container and its temporary files. **Stop** does not undo host edits.
+
 ## Repository layout
 
 | Path | Role |
@@ -43,6 +54,8 @@ The interactive `/search` and `/download` commands call Hugging Face through its
 | [`inquiry_loop/cli.py`](../inquiry_loop/cli.py), [`inquiry_loop/agent.py`](../inquiry_loop/agent.py) | Argument parsing, backend selection, interactive sessions, and the general agent loop and tools. |
 | [`inquiry_loop/engine.py`](../inquiry_loop/engine.py) | Shared backend construction and tool-free text chat for product callers. |
 | [`inquiry_loop/actions.py`](../inquiry_loop/actions.py), [`inquiry_loop/web/`](../inquiry_loop/web/) | Shared workflow setup and model actions, plus the local FastAPI service and browser UI. |
+| [`inquiry_loop/web/workspace.py`](../inquiry_loop/web/workspace.py) | Workspace access rules and development tool wiring for both clients. |
+| [`inquiry_loop/development.py`](../inquiry_loop/development.py), [`docker/`](../docker/) | Workspace snapshots, Docker command execution and cleanup, and the development image build files. |
 | [`inquiry_loop/research.py`](../inquiry_loop/research.py) | Bounded search and cited synthesis, with optional Jev evidence checks. |
 | [`inquiry_loop/request_metrics.py`](../inquiry_loop/request_metrics.py), [`inquiry_loop/response_types.py`](../inquiry_loop/response_types.py) | Token-throughput reporting and shared model response types. |
 | [`inquiry_loop/session_store.py`](../inquiry_loop/session_store.py), [`inquiry_loop/paths.py`](../inquiry_loop/paths.py) | SQLite sessions, execution events, checkpoints and process locks; shared repository paths. `.env` and `.agent/` stay at the root. |

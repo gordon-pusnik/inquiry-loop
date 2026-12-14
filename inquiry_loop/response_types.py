@@ -69,6 +69,29 @@ class RunResult:
     error: str | None = None
 
 
+def accepts_images(model):
+    return (getattr(model, 'supports_vision', False) is True or
+            getattr(model, 'supports_user_images', False) is True)
+
+
+def user_message(text, image=None):
+    message = {'role': 'user', 'content': text}
+    if image:
+        message['image'] = image
+    return message
+
+
+def _with_image(model, message):
+    if message.get('role') != 'user' or not message.get('image'):
+        return message
+    if not accepts_images(model):
+        raise ValueError('This conversation includes images. Select a vision-capable model.')
+    return {'role': 'user', 'content': [
+        {'type': 'text', 'text': message['content']},
+        {'type': 'image_url', 'image_url': {'url': message['image']}},
+    ]}
+
+
 @dataclass
 class RunContext:
     previous_messages: list = field(default_factory=list)
@@ -96,6 +119,8 @@ class RunContext:
         return response
 
     def model_messages(self, model, messages):
+        if any(message.get('image') for message in messages):
+            messages = [_with_image(model, message) for message in messages]
         if not self.replay_items or getattr(model, "preserves_replay_items", False) is not True:
             return messages
         prompt = []

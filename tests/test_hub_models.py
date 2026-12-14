@@ -139,22 +139,46 @@ class HubModelTests(unittest.TestCase):
         self.api.hf_hub_download.assert_not_called()
         self.api.snapshot_download.assert_not_called()
 
-    def test_single_variant_uses_one_file_and_excludes_projector(self):
+    def test_single_variant_downloads_matching_projector_but_excludes_imatrix(self):
         self.set_files("nested/Q4_K_M.gguf", "model-mmproj-f16.gguf", "model-imatrix.gguf")
         run_model_command("/download", ["owner/model"])
-        self.api.hf_hub_download.assert_called_once_with("owner/model", "nested/Q4_K_M.gguf", revision="revision")
+        self.assertEqual(self.api.hf_hub_download.call_args_list, [
+            call("owner/model", "nested/Q4_K_M.gguf", revision="revision"),
+            call("owner/model", "model-mmproj-f16.gguf", revision="revision"),
+        ])
         self.api.snapshot_download.assert_not_called()
 
     def test_selecting_split_gguf_downloads_all_shards_of_that_variant(self):
         first = "quant/Q4_K_M-00001-of-00002.gguf"
         second = "quant/Q4_K_M-00002-of-00002.gguf"
-        self.set_files(first, second, "Q5_K_M.gguf")
-        self.api.hf_hub_download.side_effect = ["/cache/" + first, "/cache/" + second]
+        projector = "mmproj-F16.gguf"
+        self.set_files(first, second, "Q5_K_M.gguf", projector, "mmproj-F32.gguf")
+        self.api.hf_hub_download.side_effect = ["/cache/" + filename for filename in (first, second, projector)]
         run_model_command("/download", ["owner/model", second])
         self.assertEqual(self.api.hf_hub_download.call_args_list, [
             call("owner/model", first, revision="revision"), call("owner/model", second, revision="revision"),
+            call("owner/model", projector, revision="revision"),
         ])
         self.assertIn("Cached file: /cache/" + first, self.output.getvalue())
+
+    def test_distinct_media_projectors_require_an_explicit_choice(self):
+        self.set_files("model-Q4.gguf", "mmproj-model-audio-F16.gguf", "mmproj-model-vision-F16.gguf")
+        run_model_command("/download", ["owner/model", "model-Q4.gguf"])
+        self.api.hf_hub_download.assert_called_once_with("owner/model", "model-Q4.gguf", revision="revision")
+        self.assertIn("Several matching projectors", self.output.getvalue())
+        self.api.hf_hub_download.reset_mock()
+        run_model_command("/download", ["owner/model", "mmproj-model-audio-F16.gguf"])
+        self.api.hf_hub_download.assert_called_once_with("owner/model", "mmproj-model-audio-F16.gguf",
+                                                        revision="revision")
+
+    def test_named_audio_projector_matches_only_its_model(self):
+        self.set_files("speaker-Q4.gguf", "other-Q4.gguf", "mmproj-speaker-audio-F16.gguf")
+        run_model_command("/download", ["owner/model", "other-Q4.gguf"])
+        run_model_command("/download", ["owner/model", "speaker-Q4.gguf"])
+        self.assertEqual(self.api.hf_hub_download.call_args_list, [
+            call("owner/model", name, revision="revision") for name in (
+                "other-Q4.gguf", "speaker-Q4.gguf", "mmproj-speaker-audio-F16.gguf")
+        ])
 
     def test_offline_cache_lists_complete_revisions_and_quantizations(self):
         cache = Path(self.enterContext(tempfile.TemporaryDirectory()))

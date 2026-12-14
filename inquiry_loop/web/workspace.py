@@ -7,6 +7,12 @@ import shlex
 import stat
 
 from inquiry_loop import agent
+from inquiry_loop.development import DevelopmentRunner
+from inquiry_loop.response_types import RunContext
+
+
+_GIT_LOG_PRETTY = {"oneline", "short", "medium", "full", "fuller", "reference", "email", "raw"}
+_GIT_LOG_FORMAT = re.compile(r"(?:[^%]|%(?:[%HhTtPpsbBnf]|[ac][nNeEdDrRtTiIs]))*")
 
 
 def _protected(parts):
@@ -15,9 +21,43 @@ def _protected(parts):
                for part in parts)
 
 
+def _database_path(db):
+    return Path(db).expanduser().resolve() if db not in (None, ":memory:") else None
+
+
+def _session_file(path, database):
+    return database is not None and (
+        path == database or path.is_relative_to(database.with_name(database.name + ".locks"))
+        or (path.parent == database.parent and path.name.startswith(database.name + "-"))
+    )
+
+
+def run_development_agent(request, model, *, root, image, db=None, context=None, **options):
+    context = context if context is not None else RunContext()
+    root = root.resolve()
+    database = _database_path(db)
+    development = DevelopmentRunner(
+        root, image, check_cancelled=context.check_cancelled,
+        excluded=lambda path: _protected(path.parts) or _session_file(root / path, database),
+    )
+    tools = workspace_tools(root, db=db)
+    write_file = tools["write_file"]
+
+    def save(*args, **kwargs):
+        result = write_file(*args, **kwargs)
+        development.dirty = True
+        return result
+
+    tools.update(run_workspace=development.run, write_file=save)
+    try:
+        return agent.run_agent(request, model, context=context, tools=tools, **options)
+    finally:
+        development.close()
+
+
 def workspace_tools(root, *, db=None):
     root = root.resolve()
-    database = Path(db).expanduser().resolve() if db not in (None, ":memory:") else None
+    database = _database_path(db)
 
     def path_in_workspace(value):
         path = root / value
@@ -26,9 +66,7 @@ def workspace_tools(root, *, db=None):
             raise ValueError("Path must stay inside the workspace.")
         if _protected(path.relative_to(root).parts) or _protected(resolved.relative_to(root).parts):
             raise ValueError("Path is reserved for service configuration or metadata.")
-        if database and (resolved == database or
-                         resolved.is_relative_to(database.with_name(database.name + ".locks")) or
-                         (resolved.parent == database.parent and resolved.name.startswith(database.name + "-"))):
+        if _session_file(resolved, database):
             raise ValueError("Path is reserved for session storage.")
         return resolved
 
@@ -64,9 +102,40 @@ def workspace_tools(root, *, db=None):
                        "log": {"--oneline", "--all", "--stat", "--name-only"},
                        "diff": {"--stat", "--cached", "--staged", "--name-only"},
                        "show": {"--stat", "--name-only", "--oneline"}}[operation]
-            if any(flag not in allowed and not re.fullmatch(r"-[1-9][0-9]?|[0-9a-f]{4,40}|HEAD[~^]?[0-9]*", flag)
-                   for flag in flags):
+
+            def valid_flag(value):
+                if operation == "log":
+                    if value.startswith("--pretty="):
+                        return value.partition("=")[2] in _GIT_LOG_PRETTY
+                    if value.startswith("--format="):
+                        return _GIT_LOG_FORMAT.fullmatch(value.partition("=")[2])
+                return value in allowed or re.fullmatch(r"-[1-9][0-9]?|[0-9a-f]{4,40}|HEAD[~^]?[0-9]*", value)
+
+            paths = []
+            if operation == "diff":
+                if "--" in flags:
+                    split = flags.index("--")
+                    flags, paths = flags[:split], flags[split + 1:]
+                else:
+                    split = next((i for i, flag in enumerate(flags) if not valid_flag(flag)), len(flags))
+                    flags, paths = flags[:split], flags[split:]
+                    if any(path.startswith("-") for path in paths):
+                        raise ValueError("Use supported Git options and put paths beginning with '-' after '--'.")
+                relative_paths = []
+                for path in paths:
+                    if not path or ".." in Path(path).parts:
+                        raise ValueError("Use literal paths inside the workspace.")
+                    path_in_workspace(path)
+                    # Preserve the file's Git name, even when it is a symlink.
+                    relative_paths.append("./" + (root / path).relative_to(root).as_posix())
+                paths = relative_paths
+                environment["GIT_LITERAL_PATHSPECS"] = "1"
+            if any(not valid_flag(flag) for flag in flags):
                 raise ValueError("Use supported Git options and commit IDs.")
+            if operation == "log":
+                # Force literal formatting instead of resolving a repo-configured pretty alias.
+                flags = ["--format=tformat:" + flag.partition("=")[2] if flag.startswith("--format=") else flag
+                         for flag in flags]
             environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
                                GIT_OPTIONAL_LOCKS="0", GIT_TERMINAL_PROMPT="0")
             git = ["--git-dir", str(git_dir), "--work-tree", str(root)]
@@ -81,14 +150,28 @@ def workspace_tools(root, *, db=None):
                     "-c", "core.pager=cat", operation, *flags]
             if operation in {"diff", "show", "log"}:
                 args.extend(["--no-ext-diff", "--no-textconv"])
+            if operation == "diff":
+                args.extend(["--", *paths])
         elif name == "ls":
             args = [arg if arg in {"-l", "-a", "-la", "-al", "-1"}
                     else str(path_in_workspace(arg)) for arg in args]
         elif name in {"cat", "wc", "head", "tail", "mkdir"}:
+            options = []
+            if name in {"head", "tail"} and args:
+                if args[0] == "-n":
+                    if len(args) < 2 or not re.fullmatch(r"[0-9]+", args[1]):
+                        raise ValueError("Use a positive line count with -n.")
+                    options, args = args[:2], args[2:]
+                elif count := re.fullmatch(r"-(?:n)?([0-9]+)", args[0]):
+                    options, args = ["-n", count[1]], args[1:]
+                if options and not options[1].strip("0"):
+                    raise ValueError("Use a positive line count.")
+                if args and args[0] == "--":
+                    args = args[1:]
             paths = [path_in_workspace(arg) for arg in args]
             if name != "mkdir" and any(not path.is_file() for path in paths):
                 raise ValueError("Use regular workspace files for this command.")
-            args = [str(path) for path in paths]
+            args = [*options, *(str(path) for path in paths)]
         elif name not in {"pwd", "echo", "date"} or (args and name != "echo"):
             raise ValueError("Use the supported workspace commands or file tools.")
         return agent.run_shell(shlex.join([name, *args]), cwd=root, env=environment)
@@ -97,6 +180,8 @@ def workspace_tools(root, *, db=None):
         "list_dir": lambda path=".": invoke("list_dir", path),
         "read_file": lambda path, offset=0, limit=agent.FILE_PREVIEW_LIMIT:
             invoke("read_file", path, offset=offset, limit=limit),
+        "read_file_image": lambda path, max_dimension=1024:
+            invoke("read_file_image", path, max_dimension=max_dimension),
         "search_file": lambda path, query, max_results=10:
             invoke("search_file", path, query=query, max_results=max_results),
         "write_file": lambda path, content, old_text=None:

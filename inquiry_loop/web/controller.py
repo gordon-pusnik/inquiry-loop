@@ -20,15 +20,15 @@ from inquiry_loop.cancellation import RequestCancelled
 from inquiry_loop.interactive_models import InteractiveModels
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.research import format_evidence_check
-from inquiry_loop.response_types import RunContext, RunStatus
+from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
 from inquiry_loop.session_store import SessionRunner, SessionStore
-from inquiry_loop.web.workspace import workspace_tools
+from inquiry_loop.web.workspace import run_development_agent, workspace_tools
 
 HELP = [
     ("/chat", "Chat without tools"),
     ("/code", "Run the coding agent in the selected workspace"),
     ("/research [off|shadow|enforce [threshold]]", "Research a public question"),
-    ("/models openai|mlx|llama [TERM]", "List available or cached models"),
+    ("/models openai|strata|mlx|llama [TERM]", "List available or cached models"),
     ("/model NUMBER", "Select from the latest list"),
     ("/model BACKEND [ID_OR_PATH]", "Load a model"),
     ("/model delete NUMBER", "Preview and delete a cached MLX or GGUF model"),
@@ -54,14 +54,18 @@ def is_prompt(text):
 
 
 class Controller:
-    def __init__(self, *, db, workspace, backend, model, model_path, base_url, max_steps):
+    def __init__(self, *, db, workspace, backend, model, model_path, base_url, max_steps, dev_image=None):
         self.db = db
         self.workspace = workspace
         self.backend = backend
         self.options = {"model": model, "model_path": model_path, "base_url": base_url}
+        self.strata_options = {key: value for key, value in self.options.items()
+                               if backend == "strata" and key in ("model", "base_url") and value is not None}
         self.max_steps = max_steps
         self.store = None
-        self.models = InteractiveModels(agent.create_model, None, None)
+        self.dev_image = dev_image
+        factory = partial(agent.create_model, development_tools=True) if dev_image else agent.create_model
+        self.models = InteractiveModels(factory, None, None)
         self.runners = {}
         self.listed_models = []
         self.catalog_args = []
@@ -127,6 +131,7 @@ class Controller:
                             answer["evidence_checks"] = [format_evidence_check(check) for check in checks]
         return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
                 "revision": revision.name if revision else None, "host": self.host,
+                "accepts_images": accepts_images(model) if model is not None else None,
                 "workspace": str(self.workspace) if self.workspace else None,
                 "effort": getattr(model, "reasoning_effort", None), "evidence": self.evidence,
                 "session": runner.sid if runner else None, "tracing": self.db is not None,
@@ -151,10 +156,11 @@ class Controller:
             if not identity or any(char.isspace() for char in identity):
                 raise ValueError("The saved session has no valid OpenAI model ID.")
             return {"model": identity}, None
-        if backend == "strata" and self.backend == "strata":
+        if backend == "strata":
             model, separator, _ = identity.rpartition(" @ ")
             if model and separator:
-                return {"model": model, "base_url": self.options["base_url"]}, None
+                return {**self.strata_options, "model": model}, None
+            raise ValueError("The saved session has no valid Strata model and endpoint.")
         if backend == "airllm" and self.backend == "airllm":
             return {"model_path": self.options["model_path"]}, None
         if backend not in {"llama", "mlx"}:
@@ -213,8 +219,11 @@ class Controller:
         if self.mode == "research":
             self.evidence = _research_settings("shadow")
 
-    def _request(self, text, emit, cancellation):
-        emit("request", {"text": text})
+    def _request(self, text, emit, cancellation, image=None):
+        if image and self.mode not in ('chat', 'code'):
+            raise ValueError('Attach images only in Chat or Code.')
+        attachment = {'image': image} if image else {}
+        emit("request", {"text": text, **attachment})
         if cancellation is not None:
             cancellation.check()
         self._load_default()
@@ -225,7 +234,11 @@ class Controller:
         if self.mode == "code":
             if self.workspace is None:
                 raise ValueError("Configure a workspace with --workspace to run Code.")
-            workflow = partial(agent.run_agent, verbose=False, tools=workspace_tools(self.workspace, db=self.db))
+            if self.dev_image:
+                workflow = partial(run_development_agent, root=self.workspace, image=self.dev_image,
+                                   db=self.db, verbose=False)
+            else:
+                workflow = partial(agent.run_agent, verbose=False, tools=workspace_tools(self.workspace, db=self.db))
         elif self.mode == "research":
             if isinstance(model, StubModel):
                 raise ValueError("Research requires a real synthesis model.")
@@ -234,6 +247,10 @@ class Controller:
                                           warn=lambda message: emit("notice", {"message": message}))
         else:
             workflow = _run_chat
+        if image:
+            if not accepts_images(model):
+                raise ValueError('This model cannot receive images. Select a vision-capable model and retry.')
+            workflow = partial(workflow, user_image=image)
         metrics = RequestMetrics()
         started = time.perf_counter()
         runner = self._runner()
@@ -254,7 +271,7 @@ class Controller:
         interrupted = status == RunStatus.INTERRUPTED.value
         summaries = [] if interrupted else [format_evidence_check(check) for check in evidence_checks]
         if runner is None and not interrupted:
-            self.volatile = [{"role": "user", "content": text},
+            self.volatile = [{"role": "user", "content": text, **attachment},
                              {"role": "assistant", "content": answer, "evidence_checks": summaries}]
         emit("outcome", {"answer": answer, "error": error, "status": status, "run_id": run_id,
                          "timing": metrics.summary(time.perf_counter() - started, self.models.backend),
@@ -291,7 +308,7 @@ class Controller:
             raise ValueError('Use /sessions, /session ID rename "TITLE", /session delete ID|all, /resume ID, or /stats [ID].')
 
     def _list_models(self, args, emit):
-        self.listed_models = model_entries(args)
+        self.listed_models = model_entries(args, strata_base_url=self.strata_options.get("base_url"))
         self.catalog_args = args
         self.model_rows = {}
         items = []
@@ -327,7 +344,7 @@ class Controller:
             catalog_args = self.catalog_args
             self.listed_models = []
             self.model_rows.clear()
-            if catalog_args and catalog_args[0] != "openai":
+            if catalog_args and catalog_args[0] in ("mlx", "llama"):
                 self._list_models(catalog_args, emit)
             return
         if len(args) != 1:
@@ -347,11 +364,11 @@ class Controller:
             details.update(files=self.partial_deletion.remaining, estimated_space=None)
         emit("model_delete_preview", {**details, "token": token})
 
-    def dispatch(self, text, emit, cancellation=None):
+    def dispatch(self, text, emit, cancellation=None, *, image=None):
         self.initialize()
         text = text.strip()
         if is_prompt(text):
-            self._request(text, emit, cancellation)
+            self._request(text, emit, cancellation, image)
             return
         command, *args = shlex.split(text)
         if command in {"/quit", "/exit", "quit", "exit"} and not args:
@@ -391,11 +408,12 @@ class Controller:
                 unloaded = self.models.unload_local()
                 emit("notice", {"message": "Local model unloaded." if unloaded else "No local model is loaded."})
                 return
-            if args == [self.backend] and self.backend in {"stub", "strata", "airllm"}:
+            if args == [self.backend] and self.backend in {"stub", "airllm"}:
                 options = {key: value for key, value in self.options.items() if value is not None}
                 self.models.switch(self.backend, **({"stub": True} if self.backend == "stub" else options))
             else:
-                _switch_model(self.models, args, self.listed_models, check_path=self._check_model_path)
+                _switch_model(self.models, args, self.listed_models, check_path=self._check_model_path,
+                              strata_options=self.strata_options)
             self.volatile = []
         elif command == "/effort":
             if args:

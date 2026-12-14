@@ -3,6 +3,7 @@
 from contextlib import closing
 from functools import partial
 import json
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -15,11 +16,13 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 try:
+    import httpx
     from fastapi.testclient import TestClient
 except ImportError:
     raise unittest.SkipTest("Install requirements-web.txt to test the browser interface.") from None
 
 from inquiry_loop import research
+from inquiry_loop.backends import strata_eng
 from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError
 from inquiry_loop.session_store import SessionStore
 from inquiry_loop.web.app import create_app
@@ -66,8 +69,108 @@ class WebTests(unittest.TestCase):
     def state(self, client=None):
         return (client if client is not None else self.client).get("/api/state").json()["state"]
 
+    def image_prompt(self, client, *, text='Describe this screenshot', image=None, status=202):
+        if image is None:
+            from base64 import b64encode
+            from io import BytesIO
+            from PIL import Image
+            data = BytesIO()
+            Image.new('RGB', (3000, 1800), 'red').save(data, 'PNG')
+            image = 'data:image/png;base64,' + b64encode(data.getvalue()).decode()
+        identifier = str(uuid4())
+        response = client.post('/api/commands', headers={'Origin': ORIGIN},
+                               json={'id': identifier, 'text': text, 'image': image})
+        self.assertEqual(response.status_code, status, response.text[:300])
+        if status == 202:
+            return updates(client.get(f'/api/commands/{identifier}/events'))
+
+    def test_chat_attachment_stream_checkpoint_and_resume(self):
+        from base64 import b64decode
+        from io import BytesIO
+        from PIL import Image
+        model = SimpleNamespace(model='fixture', supports_vision=True, close=Mock(),
+                                respond=Mock(return_value=ModelResponse([], 'Red.')))
+        with patch('inquiry_loop.web.controller.agent.create_model', return_value=model):
+            client = self.open_client(db=self.db, backend='openai')
+            events = self.image_prompt(client)
+            self.assertEqual(events[-1]['kind'], 'outcome', str(events[-1])[:250])
+            image = events[0]['payload']['image']
+            with Image.open(BytesIO(b64decode(image.split(',')[1]))) as uploaded:
+                self.assertEqual(uploaded.width, 2048)
+                self.assertEqual(uploaded.getpixel((0, 0))[:3], (255, 0, 0))
+            first = model.respond.call_args.args[0][0]['content']
+            self.assertEqual(first[1]['image_url']['url'], image)
+            self.assertFalse(model.respond.call_args.kwargs['allow_tools'])
+            sid = self.state(client)['session']
+            self.run_command('/new', client=client)
+            self.run_command('/resume ' + sid, client=client)
+            self.assertEqual(self.state(client)['history'][0]['image'], image)
+            self.run_command('Which color?', client=client)
+            messages = model.respond.call_args.args[0]
+            self.assertEqual(messages[0]['content'], first)
+            self.assertEqual(messages[-1]['content'], 'Which color?')
+            self.assertEqual(list(self.workspace.iterdir()), [self.workspace / 'agent.py'])
+
+    def test_code_attachment_responses_with_development_runner(self):
+        api = Mock()
+        api.responses.create.return_value = SimpleNamespace(status='completed', output=[],
+                                                            output_text='Red.', usage=None)
+        with patch('openai.OpenAI', return_value=api), patch('inquiry_loop.web.workspace.DevelopmentRunner') as runner:
+            client = self.open_client(db=None, backend='openai', model='gpt-6.3-astra', dev_image='dev-image')
+            self.run_command('/code', client=client)
+            events = self.image_prompt(client)
+            self.assertEqual(events[-1]['kind'], 'outcome', str(events[-1])[:250])
+            self.assertEqual(runner.call_args.args[1], 'dev-image')
+            content = api.responses.create.call_args.kwargs['input'][-1]['content']
+            self.assertEqual(content[0]['type'], 'input_text')
+            self.assertEqual(content[1]['type'], 'input_image')
+            self.assertEqual(content[1]['image_url'], self.state(client)['history'][0]['image'])
+
+    def test_strata_attachment_reaches_the_configured_api(self):
+        requests = []
+        endpoint = "http://strata.example:8080/v1"
+
+        def respond(request):
+            self.assertEqual(request.url.path, "/v1/chat/completions")
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "stop", "message": {"content": "Red."},
+            }]})
+
+        make_client = strata_eng._client
+
+        def mock_transport(url, timeout, api_key=None, http_client=None):
+            return make_client(url, timeout, api_key, httpx.Client(transport=httpx.MockTransport(respond)))
+
+        with (patch.dict(os.environ, {"STRATA_VISION_MODELS": "vision-model"}),
+              patch("inquiry_loop.backends.strata_eng._client", side_effect=mock_transport)):
+            client = self.open_client(db=None, backend="strata", model="vision-model", base_url=endpoint)
+            self.run_command("/model strata", client=client)
+            self.assertTrue(self.state(client)["accepts_images"])
+            events = self.image_prompt(client)
+        self.assertEqual(events[-1]["payload"]["answer"], "Red.")
+        request, = requests
+        self.assertEqual(request["model"], "vision-model")
+        self.assertTrue(request["messages"][-1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,"))
+
+    def test_image_rejections(self):
+        for value in ('https://example.com/image.png', 'data:image/png;base64,AAAA',
+                      'data:image/svg+xml;base64,AAAA', 'data:image/jpeg;base64,!!!'):
+            self.image_prompt(self.client, image=value, status=422)
+        self.image_prompt(self.client, text='/new', image='invalid', status=422)
+        with patch('inquiry_loop.web.app.MAX_IMAGE_BYTES', 100):
+            self.image_prompt(self.client, status=413)
+        events = self.image_prompt(self.client)
+        self.assertIn('vision-capable', events[-1]['payload']['message'])
+        self.assertFalse(self.state()['history'])
+        self.run_command('/research')
+        self.image_prompt(self.client, status=422)
+
     def test_assets_and_same_origin_protection(self):
-        page = self.client.get("/").text
+        response = self.client.get("/")
+        page = response.text
+        policy = response.headers["content-security-policy"]
+        self.assertIn("default-src 'self'; img-src 'self' data:;", policy)
         self.assertIn("Model library", page)
         self.assertIn('rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png"', page)
         favicon = self.client.get("/assets/favicon.png")
@@ -79,6 +182,48 @@ class WebTests(unittest.TestCase):
         self.assertEqual(self.client.post("/api/commands", headers={"Origin": "https://example.test"}).status_code, 403)
         with TestClient(create_app(db=None), base_url=ORIGIN) as stranger:
             self.assertEqual(stranger.get("/api/state").status_code, 403)
+
+    def test_strata_model_library_chat_and_resume_from_default_web_launch(self):
+        base_url = "http://strata.example:8080/v1"
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            if request.method == "GET":
+                return httpx.Response(200, json={"data": [{"id": "gyro-s"}]})
+            return httpx.Response(200, json={"choices": [{
+                "finish_reason": "stop", "message": {"content": "Strata reply"},
+            }]})
+
+        make_client = strata_eng._client
+
+        def mock_transport(url, timeout, api_key=None, http_client=None):
+            return make_client(url, timeout, api_key, httpx.Client(transport=httpx.MockTransport(respond)))
+
+        self.assertIn('<option value="strata">Strata</option>', self.client.get("/").text)
+        with patch.dict(os.environ, {"STRATA_BASE_URL": base_url, "STRATA_API_KEY": "test-strata-key"}), patch(
+                "inquiry_loop.backends.strata_eng._client", side_effect=mock_transport):
+            events = self.run_command("/models strata gyro")
+            items = next(event["payload"]["items"] for event in events if event["kind"] == "models")
+            self.assertEqual(items, [{"backend": "strata", "selector": "gyro-s", "label": "gyro-s", "row": None}])
+            self.run_command("/model 1")
+            self.run_command("hello")
+            state = self.state()
+            self.assertEqual(state["backend"], "strata")
+            self.assertEqual(state["model"], f"gyro-s @ {base_url}")
+            self.assertEqual(state["history"][-1]["content"], "Strata reply")
+            self.assertIsNotNone(state["session"])
+            fresh_client = self.open_client(db=self.db)
+            self.run_command(f'/resume {state["session"]}', client=fresh_client)
+            self.assertEqual(self.state(fresh_client)["history"], state["history"])
+            self.assertEqual(self.state(fresh_client)["model"], state["model"])
+
+        self.assertEqual([str(request.url) for request in requests], [
+            f"{base_url}/models", f"{base_url}/models",
+            f"{base_url}/chat/completions", f"{base_url}/models",
+        ])
+        self.assertTrue(all(request.headers["authorization"] == "Bearer test-strata-key" for request in requests))
+        self.assertEqual(json.loads(requests[2].content)["model"], "gyro-s")
 
     def test_conversation_scroll_contains_activity_and_keeps_composer_outside(self):
         page = self.client.get("/").text
@@ -102,6 +247,70 @@ class WebTests(unittest.TestCase):
         script = Path(__file__).with_name("web_tool_calls.mjs")
         result = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_image_tool_streams_preview_data_for_a_text_only_model(self):
+        favicon = self.client.get("/assets/favicon.png").content
+        (self.workspace / "example.png").write_bytes(favicon)
+        call = {"id": "image", "function": {"name": "read_file_image",
+                                             "arguments": '{"path":"example.png"}'}}
+        model = SimpleNamespace(model="fixture", close=Mock(), supports_vision=False,
+                                respond=Mock(side_effect=[ModelResponse([call], ""), ModelResponse([], "Read it.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=None, backend="openai")
+            self.run_command("/code", client=client)
+            events = self.run_command("Read example.png", client=client)
+        image_event, = [event["payload"] for event in events if event["kind"] == "tool_result"]
+        self.assertEqual(image_event["name"], "read_file_image")
+        self.assertEqual(image_event["observation"]["mime_type"], "image/png")
+        self.assertTrue(image_event["observation"]["data_base64"].startswith("iVBORw0KGgo"))
+        transcript = model.respond.call_args.args[0]
+        self.assertNotIn("data_base64", next(message["content"] for message in transcript if message["role"] == "tool"))
+
+    def test_code_runs_a_development_command_with_an_opt_in_image(self):
+        call = {"id": "compile", "function": {
+            "name": "run_workspace", "arguments": '{"program":"cargo","args":["test"]}',
+        }}
+        model = SimpleNamespace(model="fixture", close=Mock(),
+                                respond=Mock(side_effect=[ModelResponse([call], ""), ModelResponse([], "Built.")]))
+        with (patch("inquiry_loop.web.controller.agent.create_model", return_value=model) as create,
+              patch("inquiry_loop.web.workspace.DevelopmentRunner") as factory):
+            factory.return_value.run.return_value = {"exit_code": 0, "stdout": "tests passed"}
+            client = self.open_client(db=None, backend="openai", dev_image="dev-image")
+            self.run_command("/code", client=client)
+            events = self.run_command("Run Cargo tests", client=client)
+        self.assertTrue(create.call_args.kwargs["development_tools"])
+        factory.return_value.run.assert_called_once_with(program="cargo", args=["test"])
+        factory.return_value.close.assert_called_once()
+        tool, = [event["payload"]["observation"] for event in events if event["kind"] == "tool_result"]
+        self.assertEqual(tool["stdout"], "tests passed")
+
+    def test_gpt_6_3_astra_web_code_uses_responses_with_reasoning_and_tools(self):
+        client_api = Mock()
+        call = {"type": "function_call", "call_id": "make-test", "name": "run_workspace",
+                "arguments": '{"program":"make","args":["test"]}'}
+        client_api.responses.create.side_effect = [
+            SimpleNamespace(status="completed", output=[Mock(to_dict=Mock(return_value=call))],
+                            output_text="", usage=None),
+            SimpleNamespace(status="completed", output=[], output_text="Tests passed.", usage=None),
+        ]
+        with (patch("openai.OpenAI", return_value=client_api),
+              patch("inquiry_loop.web.workspace.DevelopmentRunner") as factory):
+            factory.return_value.run.return_value = {"exit_code": 0, "stdout": "passed"}
+            client = self.open_client(db=None, dev_image="dev-image")
+            self.assertEqual(self.run_command("/model openai gpt-6.3-astra", client=client), [])
+            self.run_command("/code", client=client)
+            self.assertEqual(self.run_command("/effort high", client=client), [])
+            events = self.run_command("Run the tests.", client=client)
+        first, second = [request.kwargs for request in client_api.responses.create.call_args_list]
+        self.assertEqual(first["model"], "gpt-6.3-astra")
+        self.assertEqual(first["reasoning"], {"effort": "high"})
+        self.assertIn("run_workspace", [tool["name"] for tool in first["tools"]])
+        self.assertEqual(second["input"][-1]["type"], "function_call_output")
+        self.assertEqual(second["input"][-1]["call_id"], "make-test")
+        client_api.chat.completions.create.assert_not_called()
+        factory.return_value.run.assert_called_once_with(program="make", args=["test"])
+        outcome, = [event["payload"] for event in events if event["kind"] == "outcome"]
+        self.assertEqual(outcome["answer"], "Tests passed.")
 
     def test_web_code_mode_saves_an_edit_only_inside_the_workspace(self):
         path = self.workspace / "draft.txt"
@@ -590,7 +799,7 @@ class WebTests(unittest.TestCase):
         api = Mock()
         api.list_models.return_value = [SimpleNamespace(id="fixture/model")]
         api.model_info.return_value = info
-        api.hf_hub_download.return_value = "/cache/model-Q4.gguf"
+        api.hf_hub_download.side_effect = lambda repo, filename, **options: f"/cache/{filename}"
         with patch("inquiry_loop.providers.hub_models.HfApi", return_value=api):
             result = self.run_command("/search --gguf fixture")
             match, = [event["payload"] for event in result if event["kind"] == "search_match"]
@@ -609,6 +818,10 @@ class WebTests(unittest.TestCase):
             result = self.run_command("/download fixture/model model-Q4.gguf")
             download, = [event["payload"] for event in result if event["kind"] == "download"]
             self.assertEqual(download, {"backend": "llama", "path": "/cache/model-Q4.gguf"})
+            self.assertEqual([request.args[1] for request in api.hf_hub_download.call_args_list],
+                             ["model-Q4.gguf", "mmproj-F16.gguf"])
+            self.assertTrue(all(request.kwargs["revision"] == "revision"
+                                for request in api.hf_hub_download.call_args_list))
 
     def test_cached_model_delete_requires_the_current_confirmed_preview(self):
         cache = self.workspace / "cache"
@@ -653,3 +866,76 @@ class WebTests(unittest.TestCase):
             tools["run_shell"]("git -c core.fsmonitor=anything status")
         subprocess.run(["git", "init", "--quiet", str(self.workspace)], check=True, capture_output=True)
         self.assertIn("new.txt", tools["run_shell"]("git status --short")["stdout"])
+
+    @unittest.skipUnless(shutil.which("git"), "Git is needed for workspace diff tests.")
+    def test_workspace_git_diff_accepts_literal_paths(self):
+        def git(*args):
+            subprocess.run(["git", *args], cwd=self.workspace, check=True, capture_output=True)
+
+        git("init", "--quiet")
+        paths = ["agent.py", "notes with spaces.md", "removed.txt", "literal[1].txt", "literal1.txt", "-option.txt"]
+        for path in paths:
+            (self.workspace / path).write_text("original\n")
+        git("add", "--", *paths)
+        git("-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
+            "commit", "--quiet", "-m", "Baseline")
+        for index, path in enumerate(paths):
+            (self.workspace / path).write_text(f"changed {index}\n")
+        (self.workspace / "removed.txt").unlink()
+        git("add", "--", "notes with spaces.md")
+        run = workspace_tools(self.workspace, db=self.workspace / "trace.sqlite3")["run_shell"]
+        for command, expected in (
+            ("git diff agent.py", "+changed 0"),
+            ("git diff -- agent.py", "+changed 0"),
+            ('git diff HEAD -- "notes with spaces.md"', "+changed 1"),
+            ('git diff --cached "notes with spaces.md"', "+changed 1"),
+            ("git diff -- removed.txt", "deleted file mode"),
+            ('git diff -- "literal[1].txt"', "+changed 3"),
+            ("git diff -- -option.txt", "+changed 5"),
+        ):
+            with self.subTest(command=command):
+                result = run(command)
+                self.assertEqual(result["exit_code"], 0, result["stderr"])
+                self.assertIn(expected, result["stdout"])
+                self.assertNotIn("+changed 4", result["stdout"])
+
+        (self.workspace / "outside-link").symlink_to(self.workspace.parent / "outside.txt")
+        for command in ("git diff --no-index agent.py ../outside.txt", "git diff ../outside.txt",
+                        "git diff -- outside-link", "git diff -- .env", "git diff -- trace.sqlite3"):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                run(command)
+
+    @unittest.skipUnless(shutil.which("git"), "Git is needed for workspace log tests.")
+    def test_workspace_git_log_supports_pretty_and_custom_formats(self):
+        def git(*args):
+            return subprocess.run(["git", *args], cwd=self.workspace, check=True, capture_output=True, text=True)
+
+        git("init", "--quiet")
+        git("add", "--", "agent.py")
+        git("-c", "user.name=Test", "-c", "user.email=test@example.test", "-c", "commit.gpgsign=false",
+            "commit", "--quiet", "-m", "Fixture subject", "-m", "Fixture body")
+        commit = git("rev-parse", "HEAD").stdout.strip()
+        run = workspace_tools(self.workspace)["run_shell"]
+        custom = run('git log -1 --format="%H %s%n%b" HEAD')
+        self.assertEqual(custom["exit_code"], 0, custom["stderr"])
+        self.assertEqual(custom["stdout"].splitlines()[:2], [f"{commit} Fixture subject", "Fixture body"])
+        fuller = run("git log -1 --pretty=fuller HEAD")
+        self.assertEqual(fuller["exit_code"], 0, fuller["stderr"])
+        self.assertIn("CommitDate:", fuller["stdout"])
+        for command in ("git log --pretty=configured-alias HEAD", 'git log --format="%G?" HEAD'):
+            with self.subTest(command=command), self.assertRaises(ValueError):
+                run(command)
+
+    def test_workspace_head_accepts_different_line_counts_and_checks_paths(self):
+        lines = [f"Line {i}" for i in range(150)]
+        (self.workspace / "test lines.py").write_text("\n".join(lines) + "\n")
+        run = workspace_tools(self.workspace)["run_shell"]
+        for option, count in (("-1", 1), ("-3", 3), ("-10", 10), ("-n 27", 27), ("-n120", 120)):
+            with self.subTest(option=option):
+                result = run(f'head {option} "test lines.py"')
+                self.assertEqual(result["exit_code"], 0, result["stderr"])
+                self.assertEqual(result["stdout"].splitlines(), lines[:count])
+        with self.assertRaises(ValueError):
+            run("head -10 ../outside.txt")
+        with self.assertRaises(ValueError):
+            run("head -n invalid agent.py")

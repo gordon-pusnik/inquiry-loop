@@ -16,7 +16,7 @@ from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.engine import create_model as create_engine_model
 from inquiry_loop.providers.web_search import search_web
 from inquiry_loop.request_metrics import RequestMetrics
-from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus
+from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus, user_message
 
 MAX_STEPS = 16  # model-response budget, including the final assessment
 SHELL_TIMEOUT = 15
@@ -107,6 +107,92 @@ def write_file(path: str, content: str, *, old_text: str | None = None) -> Dict[
     return {"path": path, "bytes_written": len(data)}
 
 
+def read_file_image(path: str, max_dimension: int = 1024) -> Dict[str, Any]:
+    """Read an image file and return base64-encoded data with metadata."""
+    import base64
+    
+    if not isinstance(max_dimension, int) or max_dimension < 64 or max_dimension > 4096:
+        raise ValueError("max_dimension must be an integer between 64 and 4096")
+    
+    # Check file exists and is readable
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        raise ValueError(f"Image file not found: {path}")
+    except PermissionError:
+        raise ValueError(f"Permission denied reading image: {path}")
+    
+    # Enforce size limit (10 MB)
+    if len(data) > 10 * 1024 * 1024:
+        raise ValueError("Image file exceeds 10 MB limit")
+    
+    # Detect format from magic bytes
+    format_map = {
+        b'\x89PNG\r\n\x1a\n': 'png',
+        b'\xff\xd8\xff': 'jpeg',
+        b'GIF87a': 'gif',
+        b'GIF89a': 'gif',
+        b'RIFF': 'webp',  # Will verify further below
+    }
+    
+    detected_format = None
+    for magic, fmt in format_map.items():
+        if data.startswith(magic):
+            detected_format = fmt
+            break
+    
+    if not detected_format:
+        raise ValueError("Unsupported image format. Supported: PNG, JPEG, GIF, WebP")
+    
+    # For WebP, verify RIFF header more carefully
+    if detected_format == 'webp':
+        if len(data) < 12 or data[8:12] != b'WEBP':
+            raise ValueError("Invalid WebP file")
+    
+    # Try to get dimensions using PIL if available, otherwise estimate
+    width = height = None
+    try:
+        from PIL import Image
+        import io
+        
+        img = Image.open(io.BytesIO(data))
+        width, height = img.size
+        
+        # Resize if needed (maintain aspect ratio)
+        if max(width, height) > max_dimension:
+            if width > height:
+                new_width = max_dimension
+                new_height = int(height * max_dimension / width)
+            else:
+                new_height = max_dimension
+                new_width = int(width * max_dimension / height)
+            
+            img = img.resize((new_width, new_height), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            img.save(buf, format=detected_format.upper())
+            data = buf.getvalue()
+            width, height = new_width, new_height
+            
+    except ImportError:
+        # PIL not available - return original data without resizing
+        pass
+    except Exception as e:
+        raise ValueError(f"Failed to process image: {e}")
+    
+    encoded = base64.b64encode(data).decode('utf-8')
+    
+    return {
+        "path": path,
+        "format": detected_format,
+        "width": width,
+        "height": height,
+        "size_bytes": len(data),
+        "data_base64": encoded,
+        "mime_type": f"image/{detected_format}",
+    }
+
+
 def run_shell(command: str, *, cwd=None, env=None) -> Dict[str, Any]:
     allowed = {"ls", "cat", "wc", "head", "tail", "echo", "pwd", "date", "mkdir", "git"}
     try:
@@ -175,6 +261,7 @@ TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "search_web": search_web,
     "list_dir": list_dir,
     "read_file": read_file,
+    "read_file_image": read_file_image,
     "search_file": search_file,
     "write_file": write_file,
     "run_shell": run_shell,
@@ -226,6 +313,27 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "read_file_image",
+            "description": "Read an image file (PNG, JPEG, GIF, WebP) and return base64-encoded data with metadata. Use this when you need to analyze or describe visual content. The tool optionally resizes large images to fit within max_dimension pixels.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Path to the image file"},
+                    "max_dimension": {
+                        "type": "integer",
+                        "minimum": 64,
+                        "maximum": 4096,
+                        "default": 1024,
+                        "description": "Maximum width or height in pixels. Images larger than this will be resized maintaining aspect ratio."
+                    }
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "search_file",
             "description": "Find a case-sensitive literal string in a UTF-8 file; return line numbers, character offsets, and short snippets. Use read_file at a returned offset to inspect nearby code. Reports if the search scan or results were limited.",
             "parameters": {
@@ -256,7 +364,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "run_shell",
-            "description": "Run one executable: ls, cat, wc, head, tail, echo, pwd, date, mkdir, git. Use git for version control, such as git status --short, git diff, or git log -5 --oneline. No shell pipelines, redirection, chaining, or sed. For file inspection use read_file(offset, limit) and search_file instead.",
+            "description": "Run one executable: ls, cat, wc, head, tail, echo, pwd, date, mkdir, git. Use git for version control, such as git status --short, git diff -- FILE, or git log -5 --oneline. No shell pipelines, redirection, chaining, or sed. For file inspection use read_file(offset, limit) and search_file instead.",
             "parameters": {
                 "type": "object",
                 "properties": {"command": {"type": "string"}},
@@ -303,7 +411,7 @@ def _read_scope_note(reads) -> str:
 
 def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = True,
               metrics: RequestMetrics | None = None, context: RunContext | None = None, *,
-              tools=None) -> str:
+              tools=None, user_image=None) -> str:
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
     context = context if context is not None else RunContext()
@@ -336,7 +444,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             ),
         },
         *copy.deepcopy(context.previous_messages),
-        {"role": "user", "content": request},
+        user_message(request, user_image),
     ]
 
     reads = {}
@@ -400,6 +508,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     observation = tools[call["name"]](**args)
                 except Exception as exc:  # a failed tool is an observation, not a crash
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
+                context.check_cancelled()
 
             context.emit('tool_result', {'step': step + 1, 'call_id': call['id'],
                                          'name': call['name'], 'observation': observation,
@@ -431,17 +540,65 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     "function": {"name": call["name"], "arguments": call["arguments"]},
                 }],
             })
-            messages.append({
-                "role": "tool",
-                "tool_call_id": call["id"],
-                "content": json.dumps(observation),
-            })
+            
+            # For image tool results, format as multimodal content if the model supports vision
+            if not failed and call["name"] == "read_file_image" and "data_base64" in observation:
+                # Check if model supports vision (multimodal content)
+                supports_vision = getattr(model, "supports_vision", False)
+                
+                if supports_vision:
+                    # Format as multimodal content with image URL
+                    mime_type = observation.get("mime_type", "image/png")
+                    image_url = f"data:{mime_type};base64,{observation['data_base64']}"
+                    
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": f"Image loaded: {observation['path']} ({observation['width']}x{observation['height']}, {observation['size_bytes']} bytes)"
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": image_url}
+                            }
+                        ]
+                    })
+                else:
+                    # Fallback: return metadata only without base64 data
+                    fallback_observation = {
+                        "path": observation["path"],
+                        "format": observation["format"],
+                        "width": observation.get("width"),
+                        "height": observation.get("height"),
+                        "size_bytes": observation["size_bytes"],
+                        "mime_type": observation["mime_type"],
+                        "note": "Image data not included: current model does not support vision. Use a vision-capable backend to analyze image content."
+                    }
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": json.dumps(fallback_observation),
+                    })
+            else:
+                # Standard text observation
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": call["id"],
+                    "content": json.dumps(observation),
+                })
 
     return context.finish(RunStatus.STEP_LIMIT, "Stopped: reached the step budget without an answer.", messages)
 
 
 def create_model(llm: str = "openai", *, stub: bool = False, model_path=None,
-                 base_url=None, model=None):
+                 base_url=None, model=None, development_tools=False):
     """Load the selected backend with the CLI agent's tool descriptions."""
+    schemas = TOOL_SCHEMAS
+    if development_tools:
+        from inquiry_loop.development import DEVELOPMENT_SCHEMA
+
+        schemas = [*schemas, DEVELOPMENT_SCHEMA]
     return create_engine_model(llm, stub=stub, model_path=model_path, base_url=base_url,
-                               model=model, tool_schemas=TOOL_SCHEMAS)
+                               model=model, tool_schemas=schemas)

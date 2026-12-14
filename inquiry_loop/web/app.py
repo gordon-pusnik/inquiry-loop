@@ -19,6 +19,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from inquiry_loop.agent import MAX_STEPS
+from inquiry_loop.attachments import MAX_IMAGE_BYTES, ImageTooLarge, prepare_image
 from inquiry_loop.cancellation import Cancellation
 from inquiry_loop.paths import STATE_DIR
 from inquiry_loop.web.controller import Controller, is_prompt
@@ -48,7 +49,26 @@ def _basic_auth_matches(header, expected_digest):
     return hmac.compare_digest(sha256(credentials).digest(), expected_digest)
 
 
+def validated_image(value):
+    """Accept only bounded inline raster images, never paths or remote URLs."""
+    if len(value) > 4 * ((MAX_IMAGE_BYTES + 2) // 3) + 32:
+        raise HTTPException(413, "Choose an image up to 10 MiB.")
+    header, _, encoded = value.partition(',')
+    formats = {'data:image/png;base64': 'PNG', 'data:image/jpeg;base64': 'JPEG',
+               'data:image/webp;base64': 'WEBP', 'data:image/gif;base64': 'GIF'}
+    if header not in formats:
+        raise HTTPException(422, "Attach a PNG, JPEG, WebP or GIF image.")
+    try:
+        data = b64decode(encoded, validate=True)
+        return prepare_image(data, 'Upload', expected=formats[header]).url
+    except ImageTooLarge as exc:
+        raise HTTPException(413, str(exc)) from None
+    except ValueError:
+        raise HTTPException(422, "Unable to read the attached image.") from None
+
+
 class Command(BaseModel):
+    image: str | None = None
     id: UUID
     text: str = Field(min_length=1, max_length=64_000)
     confirm_delete: bool = False
@@ -64,8 +84,8 @@ class Jobs:
         self.state = controller.state()
         self.active = None
 
-    def submit(self, identifier, text):
-        fingerprint = sha256(text.encode()).digest()
+    def submit(self, identifier, text, image=None):
+        fingerprint = sha256(json.dumps([text, image]).encode()).digest()
         with self.lock:
             if identifier in self.requests:
                 if self.requests[identifier] != fingerprint:
@@ -81,7 +101,7 @@ class Jobs:
             cancellation = Cancellation() if is_prompt(text) else None
             self.items[identifier] = {"events": [], "done": False, "cancellation": cancellation}
             self.active = identifier
-            self.executor.submit(self._execute, identifier, text, cancellation)
+            self.executor.submit(self._execute, identifier, text, cancellation, image)
 
     def cancel(self, identifier):
         with self.lock:
@@ -91,14 +111,14 @@ class Jobs:
             cancellation = job["cancellation"]
             return identifier == self.active and cancellation is not None and cancellation.cancel()
 
-    def _execute(self, identifier, text, cancellation):
+    def _execute(self, identifier, text, cancellation, image):
         def emit(kind, payload):
             data = json.dumps({"kind": kind, "payload": payload}, ensure_ascii=False, default=str)
             with self.lock:
                 self.items[identifier]["events"].append(data)
 
         try:
-            self.controller.dispatch(text, emit, cancellation)
+            self.controller.dispatch(text, emit, cancellation, image=image)
         except Exception as exc:
             if cancellation is not None and cancellation.seal():
                 emit("stopped", {})
@@ -135,7 +155,7 @@ class Jobs:
 
 def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend="stub",
                model=None, model_path=None, base_url=None, max_steps=MAX_STEPS, port=8765,
-               lan_host=None, lan_password=None):
+               lan_host=None, lan_password=None, dev_image=None):
     if lan_host is not None:
         if not is_lan_address(lan_host):
             raise ValueError("--lan-host requires a private IPv4 address assigned to this machine.")
@@ -153,8 +173,10 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
     workspace = Path(workspace).expanduser().resolve(strict=True) if workspace is not None else None
     if workspace is not None and not workspace.is_dir():
         raise ValueError("Workspace must be a directory.")
+    if dev_image and workspace is None:
+        raise ValueError("The development runner requires --workspace.")
     controller = Controller(db=db, workspace=workspace, backend=backend, model=model,
-                            model_path=model_path, base_url=base_url, max_steps=max_steps)
+                            model_path=model_path, base_url=base_url, max_steps=max_steps, dev_image=dev_image)
     jobs = Jobs(controller)
     token = secrets.token_urlsafe(32)
 
@@ -194,7 +216,9 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
             "Cache-Control": "no-store",
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
-            "Content-Security-Policy": "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'",
+            "Content-Security-Policy": (
+                "default-src 'self'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'"
+            ),
         })
         return response
 
@@ -228,7 +252,12 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
             if deletes and not command.confirm_delete:
                 raise HTTPException(422, "Confirm deletion before sending this command.")
         identifier = str(command.id)
-        jobs.submit(identifier, text)
+        image = None
+        if command.image is not None:
+            if not is_prompt(text) or jobs.snapshot()['state']['mode'] == 'research':
+                raise HTTPException(422, 'Attach images only to Chat or Code messages.')
+            image = await asyncio.to_thread(validated_image, command.image)
+        jobs.submit(identifier, text, image)
         return {"id": identifier}
 
     @app.get("/api/commands/{identifier}/events")

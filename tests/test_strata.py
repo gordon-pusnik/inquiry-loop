@@ -13,7 +13,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from inquiry_loop import agent, cli
-from inquiry_loop.backends.strata_eng import StrataModel
+from inquiry_loop.backends.strata_eng import StrataModel, _base_url
+from inquiry_loop.response_types import accepts_images
 
 
 def completion(text="done", calls=None, finish=None):
@@ -101,8 +102,43 @@ class StrataTests(unittest.TestCase):
         self.assertEqual(request["max_tokens"], 256)
         self.assertTrue(request["extra_body"]["chat_template_kwargs"]["enable_thinking"])
         self.assertEqual(model.timeout, 90)
-        self.client.models.list.assert_not_called()
-        self.assertEqual(StrataModel._base_url(settings["STRATA_BASE_URL"]), "http://localhost:9000/v1")
+        self.client.models.list.assert_called_once_with(timeout=2)
+        self.assertEqual(_base_url(settings["STRATA_BASE_URL"]), "http://localhost:9000/v1")
+
+    def test_image_capability_belongs_to_selected_model(self):
+        self.client.models.list.return_value = SimpleNamespace(data=[
+            SimpleNamespace(id="vision", architecture={"input_modalities": ["text", "image"]}),
+            SimpleNamespace(id="text", architecture={"input_modalities": ["text"]}),
+        ])
+        self.assertTrue(accepts_images(self.make_model(model="vision")))
+        self.assertFalse(accepts_images(self.make_model(model="text")))
+
+    def test_configured_image_model_works_without_discovery_metadata(self):
+        self.client.models.list.side_effect = APIStatusError(404)
+        with patch.dict(os.environ, {"STRATA_VISION_MODELS": "other, gyro-s"}):
+            self.assertTrue(accepts_images(self.make_model(model="gyro-s")))
+            self.client.models.list.assert_not_called()
+            self.assertFalse(accepts_images(self.make_model(model="gyro-s-text")))
+
+    def test_interactive_cli_lists_and_selects_models_at_the_startup_endpoint(self):
+        self.client.models.list.return_value = SimpleNamespace(data=[
+            SimpleNamespace(id="other"), SimpleNamespace(id="Gyro-S"), SimpleNamespace(id="Gyro-S"),
+        ])
+        settings = {"STRATA_BASE_URL": "http://strata.example:8080/v1",
+                    "STRATA_MODEL": "configured", "STRATA_API_KEY": "strata-key"}
+        output = io.StringIO()
+        with patch.dict(os.environ, settings), contextlib.redirect_stdout(output), patch(
+                "builtins.input", side_effect=["/chat", "/models strata gyro", "/model 1", "hello", "/quit"]):
+            result = cli.main(["--no-trace", "--llm=strata", "-i", "--base-url=http://override.example:9000/v1"])
+        self.assertEqual(result, 0)
+        self.assertIn("1. Gyro-S", output.getvalue())
+        self.assertNotIn("\n2. ", output.getvalue())
+        self.assertIn("Model: Gyro-S @ http://override.example:9000/v1", output.getvalue())
+        self.assertIn("done", output.getvalue())
+        self.assertEqual(self.client.chat.completions.create.call_args.kwargs["model"], "Gyro-S")
+        for call in self.sdk.OpenAI.call_args_list:
+            self.assertEqual(call.kwargs["base_url"], "http://override.example:9000/v1")
+            self.assertEqual(call.kwargs["api_key"], "strata-key")
 
     def test_reports_native_decode_timings_and_clears_old_stats(self):
         response = completion()
@@ -190,7 +226,7 @@ class StrataTests(unittest.TestCase):
         for url in ("ftp://localhost/v1", "http://name:secret@localhost/v1", "http://localhost/v1?key=secret",
                     "http://localhost/v1/models", "http://localhost:invalid/v1"):
             with self.subTest(url=url), self.assertRaises(ValueError):
-                StrataModel._base_url(url)
+                _base_url(url)
         for options in ({"timeout": 0}, {"timeout": float("nan")}, {"max_tokens": 0}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.make_model(model="gyro-s", **options)

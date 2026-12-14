@@ -47,9 +47,11 @@ python3 agent.py "List the files here and summarize requirements.txt"
 python3 agent.py --interactive
 ```
 
-At the interactive prompt, use `/chat` for text chat, `/code` for the general agent with tools, or `/research` for cited web research. Type `/status` to see the engine, model, mode, and reasoning effort. Use `/model openai`, `/model mlx`, or `/model llama` to switch engines and stay in the same mode. With tracing enabled, returning to a model restores its conversation for that mode. [Interactive commands](docs/cli.md#interactive-sessions)
+At the interactive prompt, use `/chat` for text chat, `/code` for the general agent with tools, or `/research` for cited web research. Type `/status` to see the engine, model, mode, and reasoning effort. Use `/model openai`, `/model strata`, `/model mlx`, or `/model llama` to switch engines and stay in the same mode. With tracing enabled, returning to a model restores its conversation for that mode. [Interactive commands](docs/cli.md#interactive-sessions)
 
 Use `/models openai gpt-6.2` to see matching models available to your API project, then `/model openai MODEL_ID` to switch. For startup, pass `--model MODEL_ID` or set the automatic default with `AGENT_MODEL` in `.env`. Use `/effort high` to set reasoning effort for the current supported model. [OpenAI configuration](docs/cli.md#openai-models-and-reasoning-effort)
+
+For Strata, set `STRATA_BASE_URL` in `.env` to the endpoint on this machine or another reachable host. In the web Model library, select **Strata** and click **List models**. In the CLI, use `/models strata` and `/model NUMBER`, or start with `python3 agent.py --llm=strata -i`. [Strata configuration](docs/cli.md#strata)
 
 ### Run a local GGUF with llama.cpp
 
@@ -85,8 +87,31 @@ python3 agent.py --research --evidence-check off \
 
 The general agent runs tools with your user permissions. Hosted models may receive tool output; web research can contact Tavily and TypeSafe even with a local model. Use `--no-trace` to skip local SQLite persistence. See [data handling](docs/cli.md#scope-and-data-handling) before using sensitive inputs.
 
+### Run code and tests in Docker
+
+With Docker running, build the image from the repository root, then start either interface:
+
+```bash
+docker build -f docker/development.Dockerfile -t inquiry-loop-dev:local .
+# CLI
+python3 agent.py --interactive --dev-image inquiry-loop-dev:local
+# Or web
+python3 -m inquiry_loop.web --workspace . --dev-image inquiry-loop-dev:local
+```
+
+Select a tool-capable model and enter `/code`. Ask it to run `python3 -m unittest discover` or build a program with GCC, G++, Rust, Cargo, or Make. Commands run in an offline copy. Build outputs last for the request; ask the agent to use `write_file` for edits you want to keep. [Runner setup and limits](docs/cli.md#compile-and-run-workspace-code) · [Run tests from the browser](docs/web.md#run-inquiry-loop-tests-from-the-browser)
+
+### Attach a screenshot
+
+With a vision-capable model in Chat or Code, use `/attach PATH` in the CLI or **+ Attach image** in the browser, then ask your question. For a one-shot request, run `python3 agent.py --image screenshot.png "Explain this dashboard."` On macOS, `/paste` attaches a clipboard image in the CLI. [CLI instructions](docs/cli.md#attach-an-image) · [Browser instructions](docs/web.md#workflows)
+
+### Preview workspace images
+
+In `/code`, ask the agent to read a PNG, JPEG, GIF, or WebP file. In the browser, enable **Show tool calls** and expand `read_file_image` to see the preview. A preview does not mean the model received the image. [Check backend support](docs/limitations.md#image-input-by-backend).
+
 ## Documentation
 
+- [Known limitations and image support](docs/limitations.md)
 - [Local web interface](docs/web.md)
 - [CLI and configuration](docs/cli.md): backends, research modes, interactive sessions, and data handling
 - [Architecture](docs/architecture.md): workflows and repository layout

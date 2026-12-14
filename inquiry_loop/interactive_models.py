@@ -5,7 +5,7 @@ from contextlib import ExitStack
 from inquiry_loop.backends.openai_responses_eng import REASONING_EFFORTS
 
 
-SWITCHABLE = ("openai", "mlx", "llama")
+SWITCHABLE = ("openai", "strata", "mlx", "llama")
 _LOCAL = ("mlx", "llama", "airllm")
 
 

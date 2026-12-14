@@ -12,6 +12,22 @@ python3 -m unittest tests.test_research tests.test_research_enforcement tests.te
 
 Install Node.js to include the browser JavaScript check in the Python suite. The regression suite uses mocks for provider calls and model generation. Run `python3 -m unittest tests.test_llama -v` for llama.cpp server selection, tool calls, session resume, and research coverage. The project has been exercised with live OpenAI, MLX, llama.cpp, Strata, Tavily, and TypeSafe integrations. AirLLM remains experimental.
 
+### Image attachment tests
+
+Run `python3 -m unittest tests.test_attachments tests.test_web -v` to exercise CLI and browser attachment handling. The tests use real image processing and temporary SQLite databases, but simulate clipboard access and model responses. For a live macOS check, copy a screenshot, run `/paste` in CLI Chat with a vision-capable model, check the dimensions with `/attach`, then ask about a visible detail without describing it in the prompt.
+
+### Development runner tests
+
+Run the [development runner unit tests](../tests/test_development.py) on the host **without Docker**:
+
+```bash
+python3 -m unittest tests.test_development -v
+```
+
+The snapshot test builds a real archive in a temporary workspace and checks that it excludes `.env`, symbolic links, and `target/`. The other tests mock Docker commands or the runner itself. They check container isolation flags, reuse and cleanup (including cancellation), CLI registration of `run_workspace` with `--dev-image`, and how Code mode saves files and returns command output to the model. Passing these tests does not verify the Docker image or daemon.
+
+**Live Docker check:** With Docker running, follow [Run Inquiry Loop tests from the browser](web.md#run-inquiry-loop-tests-from-the-browser) to build the image and launch the web app. In Code mode, ask a tool-capable model to use `run_workspace` to run `python3 -m unittest discover`. Omit `-v` to stay within the runner’s output limit. Expand the tool result and check for exit code `0` and `OK` on stderr. If the summary reports skips, rerun the affected module with `-v` to see why. A timeout or output-limit error means the suite did not finish; run smaller groups before interpreting the results.
+
 ## Search and research
 
 ```bash

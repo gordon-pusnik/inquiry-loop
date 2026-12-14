@@ -19,7 +19,8 @@ from inquiry_loop.backends.openai_responses_eng import REASONING_EFFORTS
 from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.interactive_models import InteractiveModels, close_model
 from inquiry_loop.request_metrics import RequestMetrics
-from inquiry_loop.response_types import RunStatus
+from inquiry_loop.attachments import clipboard_image, file_image
+from inquiry_loop.response_types import RunStatus, accepts_images
 from inquiry_loop.session_store import DEFAULT_DB, SessionRunner, SessionStore
 
 
@@ -63,8 +64,8 @@ def _print_reasoning_effort(models):
     print(f"Reasoning effort: {effort if effort in REASONING_EFFORTS else 'unavailable'}")
 
 
-def _list_models(arguments):
-    entries = model_entries(arguments)
+def _list_models(arguments, *, strata_base_url=None):
+    entries = model_entries(arguments, strata_base_url=strata_base_url)
     for index, entry in enumerate(entries, 1):
         print(f'{index}. {entry.label}')
     if entries:
@@ -95,17 +96,28 @@ def _confirm_model_deletion(preview, retry=None):
     return True, None
 
 
+def _require_image_support(model, mode):
+    if mode == 'research':
+        raise ValueError('Images are only available in Chat and Code, not Research.')
+    if not accepts_images(model):
+        raise ValueError('Select a vision-capable model before attaching an image.')
+
+
 def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS,
-                    runner: SessionRunner | None = None, *, backend: str, model_options=None) -> None:
+                    runner: SessionRunner | None = None, *, backend: str, model_options=None, dev_image=None,
+                    attachment=None) -> None:
     """Own the interactive models and keep traced sessions tied to their model."""
-    models = InteractiveModels(create_model, backend, model, model_options)
+    factory = partial(create_model, development_tools=True) if dev_image else create_model
+    models = InteractiveModels(factory, backend, model, model_options)
+    strata_options = {key: value for key, value in (model_options or {}).items()
+                      if backend == 'strata' and key in ('model', 'base_url') and value is not None}
     try:
-        _interactive_loop(models, initial_request, max_steps, runner)
+        _interactive_loop(models, initial_request, max_steps, runner, strata_options, dev_image, attachment)
     finally:
         models.close()
 
 
-def _interactive_loop(models, initial_request, max_steps, runner):
+def _interactive_loop(models, initial_request, max_steps, runner, strata_options, dev_image, attachment=None):
     try:
         import readline  # Importing enables terminal line editing for input().
     except ImportError:
@@ -117,6 +129,16 @@ def _interactive_loop(models, initial_request, max_steps, runner):
         print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /sessions, /session delete ID|all, /resume ID, /stats [ID], /help, /quit.")
         if runner.sid:
             print(f"Resumed session {runner.sid}; enter a new request to continue. No tools were replayed.")
+    print('Images: /attach [PATH], /paste (macOS), /detach.')
+    if attachment is not None:
+        print(f'Attached for the next prompt: {attachment}')
+
+    def discard_attachment():
+        nonlocal attachment
+        if attachment is not None:
+            attachment = None
+            print('Pending image removed.')
+
     pending = initial_request.strip()
     mode = runner.mode if runner is not None else 'code'
     research_settings = _research_settings('shadow')
@@ -124,6 +146,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
     show_tool_calls = True
     evidence_checks = []
     store = runner.store if runner is not None else None
+    code_workflow = _code_workflow(dev_image, store.path if store is not None else None)
     runners = {(runner.backend, runner.model, mode): runner} if runner is not None else {}
     listed_models = []
     catalog_args = []
@@ -155,9 +178,9 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                 command, *arguments = request.split()
                 try:
                     if command == '/help' and not arguments:
-                        print('/models openai|mlx|llama [TERM]: list models available from OpenAI or the local cache')
+                        print('/models openai|strata|mlx|llama [TERM]: list available or cached models')
                         print('/model NUMBER: select from the latest /models list')
-                        print('/model openai [MODEL_ID], /model mlx|llama [PATH]: load a model or use the configured default')
+                        print('/model openai|strata [MODEL_ID], /model mlx|llama [PATH]: load a model or use the configured default')
                         print('/model delete NUMBER: preview and delete a cached MLX or GGUF model')
                         print('/model delete retry: finish the previous partial deletion')
                         print('/model unload: close the resident local model')
@@ -166,7 +189,10 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         print('/search [--mlx|--gguf] TERM: find local models on Hugging Face')
                         print('/download OWNER/REPO [FILENAME]: cache a Hugging Face model or file')
                         print('/status: show the active engine, model, and mode')
-                        print('/chat: text chat')
+                        print('/attach [PATH]: attach an image for the next prompt or show the pending image')
+                        print('/paste: attach an image from the macOS clipboard')
+                        print('/detach: remove the pending image')
+                        print('/chat: chat without tools')
                         print('/code: general agent with tools')
                         print('/research [off|shadow [threshold]|enforce [threshold]]: switch to research')
                         print('/new: start a fresh conversation in Code mode and save it on the first request')
@@ -176,6 +202,28 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         print('/resume ID: restore a completed checkpoint')
                         print('/stats [ID]: run outcomes and timings')
                         print('/quit: exit')
+                        continue
+                    if command in ('/attach', '/paste', '/detach'):
+                        if command == '/attach' and not arguments:
+                            print(f'Pending image: {attachment}' if attachment else 'No pending image.')
+                            continue
+                        if command == '/detach':
+                            if arguments:
+                                raise ValueError('Usage: /detach')
+                            if not attachment:
+                                print('No pending image.')
+                            discard_attachment()
+                            continue
+                        # Never send a previous image after a failed replacement.
+                        discard_attachment()
+                        paths = shlex.split(request)[1:]
+                        if command == '/attach' and len(paths) != 1:
+                            raise ValueError('Usage: /attach "PATH" (quote paths with spaces)')
+                        if command == '/paste' and paths:
+                            raise ValueError('Usage: /paste')
+                        _require_image_support(models.model, mode)
+                        attachment = clipboard_image() if command == '/paste' else file_image(paths[0])
+                        print(f'Attached for the next prompt: {attachment}')
                         continue
                     if command == '/status':
                         if arguments:
@@ -196,7 +244,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         print(f'Tool calls: {arguments[0]}')
                         continue
                     if command == '/models':
-                        listed_models = _list_models(arguments)
+                        listed_models = _list_models(arguments, strata_base_url=strata_options.get('base_url'))
                         catalog_args = arguments
                         continue
                     if command == '/model':
@@ -215,15 +263,16 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                                 partial_deletion = pending_delete
                             if deleted:
                                 listed_models = []
-                                if catalog_args and catalog_args[0] != 'openai':
+                                if catalog_args and catalog_args[0] in ('mlx', 'llama'):
                                     listed_models = _list_models(catalog_args)
                             continue
+                        discard_attachment()
                         try:
                             if args == ['unload']:
                                 unloaded = models.unload_local()
                                 print('Local model unloaded.' if unloaded else 'No local model is loaded.')
                             else:
-                                _switch_model(models, args, listed_models)
+                                _switch_model(models, args, listed_models, strata_options=strata_options)
                         finally:
                             runner = select_runner()
                         _print_model_status(models, mode, research_settings)
@@ -251,6 +300,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         cutoff = _evidence_threshold(threshold[0]) if threshold else None
                         research_workflow = _research_workflow(evidence_checks.append, evidence_mode, cutoff)
                         research_settings = _research_settings(evidence_mode, cutoff)
+                        discard_attachment()
                         mode = 'research'
                         runner = select_runner()
                         print(f'Research mode (evidence check: {_research_evidence_label(research_settings)}). '
@@ -259,6 +309,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                     if command == '/new' and not arguments:
                         if models.model is None:
                             raise ValueError('No active model. Choose an engine with /model.')
+                        discard_attachment()
                         mode = 'code'
                         runners.clear()
                         runner = select_runner()
@@ -300,6 +351,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         identity = _model_identity(models.model, models.backend)
                         runner = SessionRunner(store, models.backend, identity, arguments[0],
                                                legacy_model=_legacy_model_identity(models.model, models.backend))
+                        discard_attachment()
                         mode = runner.mode
                         runners[(models.backend, identity, mode)] = runner
                         print(f'Resumed session {runner.sid}; enter a new request. No tools were replayed.')
@@ -308,7 +360,7 @@ def _interactive_loop(models, initial_request, max_steps, runner):
                         print(stats_runner.stats_text(arguments[0] if arguments else None))
                     else:
                         raise ValueError('Unknown command or arguments. Use /help for session commands.')
-                except (ValueError, RuntimeError, sqlite3.Error, OSError) as exc:
+                except (ImportError, ValueError, RuntimeError, sqlite3.Error, OSError) as exc:
                     print(f'Error: {exc}')
                 continue
             # The stub's script represents a whole task, unlike real backends
@@ -322,13 +374,17 @@ def _interactive_loop(models, initial_request, max_steps, runner):
             evidence_checks.clear()
             started = time.perf_counter()
             try:
-                run_fn = run_agent if show_tool_calls else partial(run_agent, verbose=False)
+                run_fn = code_workflow if show_tool_calls else partial(code_workflow, verbose=False)
                 if mode == 'chat':
                     run_fn = _run_chat
                 elif mode == 'research':
                     if research_workflow is None:
                         research_workflow = _research_workflow(evidence_checks.append, 'shadow')
                     run_fn = research_workflow if show_tool_calls else partial(research_workflow, show_tool_calls=False)
+                if attachment is not None:
+                    _require_image_support(models.model, mode)
+                    run_fn = partial(run_fn, user_image=attachment.url)
+                    attachment = None
                 if runner is None:
                     answer = run_fn(request, models.model, max_steps=max_steps, metrics=metrics)
                 else:
@@ -352,6 +408,14 @@ def _interactive_loop(models, initial_request, max_steps, runner):
     print("Interactive session ended.")
 
 
+def _code_workflow(dev_image, db):
+    if not dev_image:
+        return run_agent
+    from inquiry_loop.web.workspace import run_development_agent
+
+    return partial(run_development_agent, root=Path.cwd(), image=dev_image, db=db)
+
+
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="Run the tool-using agent.")
     parser.add_argument("--llm", choices=("openai", "airllm", "strata", "mlx", "llama"), default="openai",
@@ -366,6 +430,9 @@ def main(argv=None) -> int:
                         help=f"Model-response budget per task, including its final answer (default: {MAX_STEPS})")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite trace database path")
     parser.add_argument("--no-trace", action="store_true", help="Disable persistence and keep tasks independent")
+    parser.add_argument("--image", metavar="PATH", action="append",
+                        help="Attach one local image to the next Chat or Code prompt")
+    parser.add_argument("--dev-image", help="Enable Code development tools with an approved local Docker image")
     parser.add_argument("--resume", help="Resume a saved session ID or unique prefix without replaying tools")
     parser.add_argument("--research", action="store_true", help="Run one public research question using Tavily and Jev")
     parser.add_argument("--evidence-check", choices=("off", "shadow", "enforce"), default=None,
@@ -374,6 +441,13 @@ def main(argv=None) -> int:
                         help="Enforce only. Follow up below this supported probability (default: 0.60)")
     parser.add_argument("request", nargs="*", help="Task for the agent")
     args = parser.parse_args(argv)
+    if args.image:
+        if len(args.image) != 1:
+            parser.error('Use --image only once per prompt')
+        if args.research or args.stub:
+            parser.error('--image requires a vision-capable Chat or Code model, not --research or --stub')
+        if not args.interactive and not ' '.join(args.request).strip():
+            parser.error('--image requires a question or --interactive')
     if args.resume and args.no_trace:
         parser.error("--resume cannot be combined with --no-trace")
     if args.resume and not args.interactive and not args.request:
@@ -406,7 +480,7 @@ def main(argv=None) -> int:
     metrics = RequestMetrics()
     evidence_checks = []
     try:
-        run_fn = run_agent
+        run_fn = _code_workflow(args.dev_image, None if args.no_trace else args.db)
         run_settings = None
         if args.research:
             from inquiry_loop.research import research_question
@@ -420,7 +494,8 @@ def main(argv=None) -> int:
             options.update(base_url=args.base_url, model=args.model)
         elif args.llm == "mlx" or (args.llm == "openai" and args.model is not None):
             options.update(model=args.model)
-        model = create_model(args.llm, **options)
+        factory = partial(create_model, development_tools=True) if args.dev_image else create_model
+        model = factory(args.llm, **options)
         backend = 'stub' if args.stub else args.llm
         runner = None
         if not args.no_trace:
@@ -428,23 +503,29 @@ def main(argv=None) -> int:
             runner = SessionRunner(store, backend, _model_identity(model, backend), args.resume,
                                    mode='research' if args.research else 'code',
                                    legacy_model=_legacy_model_identity(model, backend))
+        attachment = None
+        if args.image:
+            _require_image_support(model, runner.mode if runner else 'code')
+            attachment = file_image(args.image[0])
         if args.interactive:
             print(f"Initialized backend in {time.perf_counter() - started:.2f} seconds.")
             try:
                 run_interactive(model, " ".join(args.request), max_steps=args.max_steps, runner=runner,
-                                backend=backend, model_options=options)
+                                backend=backend, model_options=options, dev_image=args.dev_image, attachment=attachment)
             finally:
                 model = None  # The interactive loop owns backend cleanup.
         else:
             request = " ".join(args.request) or "What is in this directory?"
+            if args.resume and runner.mode == 'chat':
+                run_fn = _run_chat
+            elif args.resume and runner.mode == 'research':
+                run_fn = _research_workflow(evidence_checks.append, 'shadow')
+                run_settings = _research_settings('shadow')
+            if attachment is not None:
+                run_fn = partial(run_fn, user_image=attachment.url)
             if runner is None:
                 answer = run_fn(request, model, max_steps=args.max_steps, metrics=metrics)
             else:
-                if args.resume and runner.mode == 'chat':
-                    run_fn = _run_chat
-                elif args.resume and runner.mode == 'research':
-                    run_fn = _research_workflow(evidence_checks.append, 'shadow')
-                    run_settings = _research_settings('shadow')
                 result = runner.run(request, model, run_fn, metrics, args.max_steps, run_settings=run_settings)
                 print(f'Session {result.session_id}; run {result.run_id} [{result.status.value}]')
                 if result.error:
