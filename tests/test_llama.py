@@ -36,6 +36,7 @@ class LlamaTests(unittest.TestCase):
         self.model_path = Path(directory, "model file.gguf")
         self.model_path.touch()
         self.db_path = Path(directory, "session.sqlite3")
+        self.monitoring = {}
         self.replies = []
         self.completions = []
         self.vision = False
@@ -60,6 +61,8 @@ class LlamaTests(unittest.TestCase):
         self.assertEqual(request.headers["Authorization"], f"Bearer {secret}")
         command = startup.args[0]
         alias = command[command.index("--alias") + 1]
+        if request.url.path in ("/slots", "/metrics"):
+            return self.monitoring.get(request.url.path, httpx.Response(404))
         if request.url.path == "/health":
             return httpx.Response(200)
         if request.url.path == "/props":
@@ -93,6 +96,64 @@ class LlamaTests(unittest.TestCase):
         self.assertEqual(content[0], {"type": "text", "text": "What color?"})
         self.assertTrue(content[1]["image_url"]["url"].startswith("data:image/png;base64,"))
         self.assertIn("Red.", output.getvalue())
+
+    def test_dashboard_keeps_recent_request_metrics_without_prompt_content(self):
+        model = LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.addCleanup(model.close)
+        self.assertEqual(model.dashboard_snapshot()["engine"]["context"], model.max_context_tokens)
+        self.assertEqual(model.dashboard_snapshot()["requests"], [])
+        for tokens in range(1, 14):
+            self.replies.append(completion("answer", prompt_tokens=tokens))
+            model.respond([{"role": "user", "content": "private prompt"}])
+        rows = model.dashboard_snapshot()["requests"]
+        self.assertEqual([r["prompt_tokens"] for r in rows], list(range(13, 1, -1)))
+        self.assertEqual(rows[0]["decode_tok_s"], 20)
+        self.assertNotIn("private prompt", json.dumps(rows))
+
+    def test_dashboard_live_slot_and_metrics_are_numeric_only(self):
+        model = LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.addCleanup(model.close)
+        self.assertIn("--metrics", self.start_server.call_args.args[0])
+        self.monitoring["/slots"] = httpx.Response(200, json=[{
+            "is_processing": True, "next_token": [{"n_decoded": 23}], "n_prompt_tokens": 125,
+            "prompt": "private", "generated": "private", "params": {"secret": "private"}}])
+        self.monitoring["/metrics"] = httpx.Response(200, text="""# TYPE ignored
+llamacpp:requests_deferred 2
+llamacpp:prompt_tokens_total 1.5e2
+llamacpp:prompt_seconds_total 0.5
+llamacpp:tokens_predicted_total 50
+llamacpp:tokens_predicted_seconds_total 2
+llamacpp:n_tokens_max 350
+llamacpp:spec_decode_num_draft_tokens_total 10
+llamacpp:spec_decode_num_accepted_tokens_total 8
+llamacpp:unknown private
+""")
+        snapshot = model.dashboard_snapshot()
+        self.assertEqual(snapshot["live"], {"active": 1, "queued": 2, "state": "busy", "phase": "Generating",
+                                            "generated": 23, "context_used": 125})
+        self.assertEqual(snapshot["totals"], {"prompt_tokens": 150, "output_tokens": 50, "peak_context": 350,
+                                              "prompt_tok_s": 300, "decode_tok_s": 25, "drafted": 10, "accepted": 8})
+        self.assertNotIn("private", json.dumps(snapshot))
+        self.monitoring["/slots"] = httpx.Response(200, json=[{"is_processing": False, "next_token": {"n_decoded": 23}}])
+        self.monitoring["/metrics"] = httpx.Response(200, text="llamacpp:requests_deferred NaN")
+        self.assertEqual(model.dashboard_snapshot()["live"], {"active": 0, "state": "idle"})
+
+    def test_dashboard_partial_monitoring_and_prefill(self):
+        model = LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.addCleanup(model.close)
+        body = completion("ok").json()
+        body["timings"].update(prompt_n=3, cache_n=7, prompt_ms=15)
+        self.replies.append(httpx.Response(200, json=body))
+        model.respond([{"role": "user", "content": "prompt"}])
+        self.monitoring["/slots"] = httpx.Response(200, text="invalid")
+        self.monitoring["/metrics"] = httpx.Response(200, text="llamacpp:requests_processing 1")
+        snapshot = model.dashboard_snapshot()
+        self.assertEqual(snapshot["live"]["state"], "busy")
+        row = snapshot["requests"][0]
+        self.assertEqual(row["cached_tokens"], 7)
+        self.assertEqual(row["prompt_tokens"], 10)
+        self.assertEqual(row["prompt_tok_s"], 200)
+        self.assertEqual(row["prompt_ms"], 15)
 
     def test_detects_image_input_from_model_architecture(self):
         self.input_modalities = ["text", "image"]

@@ -107,6 +107,24 @@ def _advertises_images(row):
     return isinstance(modalities, list) and "image" in modalities
 
 
+def dashboard_metrics(base_url=None):
+    """Read server metrics without loading a chat model or starting a session."""
+    import openai
+
+    url, timeout = _endpoint_settings(base_url)
+    endpoint = url.removesuffix("/v1") + "/metrics?json=1"
+    with closing(_client(url, min(timeout, 5))) as client:
+        try:
+            data = client.get(endpoint, cast_to=object)
+        except openai.APITimeoutError as exc:
+            raise TimeoutError("Strata server timed out.") from exc
+        except openai.APIError as exc:
+            raise RuntimeError("Cannot retrieve Strata metrics.") from exc
+    if not isinstance(data, dict):
+        raise ValueError("Invalid Strata metrics.")
+    return data
+
+
 def available_models(term, *, base_url=None):
     url, timeout = _endpoint_settings(base_url)
     term = term.casefold()

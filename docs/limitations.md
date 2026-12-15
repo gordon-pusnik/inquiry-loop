@@ -1,5 +1,13 @@
 # Known Limitations
 
+## Engine dashboard
+
+The [dashboard](web.md#engine-dashboard) monitors Strata and llama.cpp in the current web workspace. MLX, OpenAI, AirLLM, and the stub have no dashboard integration.
+
+- **Strata** reports server activity, which can include requests from other clients. Hardware tiles depend on the sensors the server exposes. A working chat endpoint does not guarantee access to the server’s JSON metrics endpoint.
+- **llama.cpp** requires a build that accepts `--metrics` at startup. Once running, missing or unavailable `/slots` data can hide live generation progress. Missing `/metrics` data can hide queue counts, totals, and peak context. Cache reuse and timing tiles depend on fields in completion responses. Inquiry Loop does not collect host CPU, GPU, or memory readings for llama.cpp.
+- **History** covers up to 12 recent requests on screen. A single Code or Research prompt can make several model calls. The llama.cpp history includes only successful calls and disappears when the model is unloaded. Use [run statistics and traces](cli.md#interactive-sessions) to investigate individual sessions.
+
 ## Image input by backend
 
 In Code mode, [`read_file_image`](cli.md#general-agent) reads the file and returns metadata and encoded image bytes. The [browser preview](web.md#workflows) uses that result directly. A preview confirms that the tool read the file, not that the model saw it.

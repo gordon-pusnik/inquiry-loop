@@ -10,7 +10,23 @@ python3 -m unittest discover -v
 python3 -m unittest tests.test_research tests.test_research_enforcement tests.test_search tests.test_benchmark_search -v
 ```
 
-Install Node.js to include the browser JavaScript check in the Python suite. The regression suite uses mocks for provider calls and model generation. Run `python3 -m unittest tests.test_llama -v` for llama.cpp server selection, tool calls, session resume, and research coverage. The project has been exercised with live OpenAI, MLX, llama.cpp, Strata, Tavily, and TypeSafe integrations. AirLLM remains experimental.
+Install Node.js to include the browser JavaScript checks in the Python suite. The regression suite uses mocks for provider calls and model generation. Run `python3 -m unittest tests.test_llama -v` for llama.cpp server selection, tool calls, session resume, and research coverage. The project has been exercised with live OpenAI, MLX, llama.cpp, Strata, Tavily, and TypeSafe integrations. AirLLM remains experimental.
+
+### Engine dashboard tests
+
+Run the dashboard regression tests without loading a model. The Python suite runs the [tile rendering test](../tests/web_dashboard.mjs) when Node.js is available. The second command runs that test on its own.
+
+```bash
+python3 -m unittest -v -k dashboard tests.test_llama tests.test_web
+node tests/web_dashboard.mjs
+```
+
+The tests cover API responses, backend switches, live and idle states, partial telemetry, cache reuse, and the bounded llama.cpp request history. The JavaScript test uses a simulated document. To verify the [dashboard](web.md#engine-dashboard) with a running server, follow these steps.
+
+1. Start `python3 -m inquiry_loop.web --llm llama --model-path /path/to/model.gguf` with a local GGUF. Open the chat and **Dashboard** in separate tabs.
+2. In Chat, ask for a response long enough to span several three-second refreshes. Look for **Generating** and **Current Output** during generation, then **Idle** and a row in **Recent Requests**. Check that generated token totals increase.
+3. Send a follow-up in the same conversation. Check for speed trends after two calls and **Last Prompt Reuse** if the server reports cache counts. A zero reuse count is valid.
+4. If Strata is configured, switch with `/model strata` and check that the same dashboard tab displays Strata data. Hardware tiles depend on the server’s sensors.
 
 ### Image attachment tests
 

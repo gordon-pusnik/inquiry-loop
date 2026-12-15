@@ -116,4 +116,4 @@ summary { cursor: pointer; }
   .sidebar { max-height: max(30rem, calc(100dvh - 4.25rem)); }
   .inspector { grid-column: 1 / -1; border-top: 1px solid var(--line); border-left: 0; }
 }
-@media (max-width: 44rem) { .layout { display: flex; flex-direction: column; } .sidebar { max-height: 45dvh; border-right: 0; border-bottom: 1px solid var(--line); } .modes, .sidebar-bottom { display: flex; flex-wrap: wrap; } .top { padding-inline: .85rem; } }
+@media (max-width: 44rem) { .layout { display: flex; flex-direction: column; } .sidebar { max-height: 45dvh; border-right: 0; border-bottom: 1px solid var(--line); } .modes, .sidebar-bottom { display: flex; flex-wrap: wrap; } .top { padding-inline: .85rem; flex-wrap: wrap; } .top-actions { flex-wrap: wrap; } }

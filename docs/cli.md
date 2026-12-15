@@ -15,7 +15,10 @@ Run these commands from the repository root. See the [Getting Started](../README
 | `STRATA_BASE_URL` | [Strata endpoint](#strata), default `http://127.0.0.1:8080/v1`. |
 | `STRATA_API_KEY` | Credential for a Strata server that requires authentication. |
 | `STRATA_MODEL` | Default served model ID. Optional if the endpoint lists exactly one model. |
-| `STRATA_MAX_TOKENS` | Strata output token budget. |
+| `STRATA_MAX_TOKENS` | Output token budget per completion. Defaults to `2048`. |
+| `STRATA_TIMEOUT` | Positive timeout in seconds for Strata requests. Defaults to `300`. Dashboard requests use the smaller of this value and five seconds. |
+| `STRATA_THINKING` | Set to `true` to request thinking from a compatible chat template. Defaults to `false`. |
+| `STRATA_VISION_MODELS` | Comma-separated model IDs for [image attachments](#attach-an-image) when the server omits image capabilities. |
 | `HF_TOKEN`, `HF_HUB_CACHE` | [Hugging Face access and cache location](#find-and-download-models). Export `HF_HUB_CACHE` before startup. |
 | `TAVILY_API_KEY` | Ranked search with Tavily, the general-agent default and the research-mode provider. |
 | `SEARCH_PROVIDER` | General-agent search only. Set `instant-answer` for limited, keyless lookup instead of Tavily. |
@@ -261,6 +264,8 @@ Set `MLX_TIMEOUT=300` for a five-minute limit on each MLX model call. Inquiry Lo
 
 For Strata, set `STRATA_BASE_URL` in `.env`. The default is `http://127.0.0.1:8080/v1`. For a separate machine, use its reachable IP address or hostname, such as `http://192.168.1.50:8080/v1`, and configure Strata to listen on an interface reachable from Inquiry Loop. Set `STRATA_API_KEY` if the server requires it. Use `STRATA_MODEL` to set the default model ID, or let Inquiry Loop select it when the server lists exactly one. `STRATA_MAX_TOKENS` sets the output budget.
 
+Inquiry Loop passes `STRATA_THINKING` to the model’s chat template as `enable_thinking`. Support depends on the served model and template. If a request times out, Inquiry Loop reports the failure without retrying. Check the server or increase `STRATA_TIMEOUT` before trying again.
+
 Start with `python3 agent.py --llm=strata -i` or switch from another backend with `/model strata`. Use `/models strata [TERM]` to list served model IDs, then `/model NUMBER` or `/model strata MODEL_ID` to select one. With `--llm=strata` at startup, `--base-url` and `--model` override the defaults for that process. Restart Inquiry Loop after changing the endpoint in `.env`.
 
 ### OpenAI models and reasoning effort
@@ -284,6 +289,8 @@ python3 agent.py --llm=llama --model-path /path/to/model.gguf "List the files he
 python3 agent.py --llm=llama --model-path /path/to/model.gguf --interactive
 python3 agent.py --llm=llama --model-path /path/to/model.gguf --research --evidence-check enforce "What is the population of Phoenix?"
 ```
+
+Both the CLI and web app pass `--metrics` to the private llama.cpp server automatically. Use a build that accepts this flag. To view live activity and counters, load the GGUF in the web app and open the [engine dashboard](web.md#engine-dashboard). A separate CLI process has its own server and counters.
 
 Set `LLAMA_MODEL_PATH` in `.env` to omit `--model-path`. Saved sessions use the Hugging Face snapshot path for cached GGUFs and the resolved file path for other GGUFs. Older sessions keyed by the resolved file path can still be resumed with the corresponding model. Set `LLAMA_CONTEXT_SIZE` (default `8192`), `LLAMA_MAX_TOKENS` (default `2048`), `LLAMA_GPU_LAYERS` (default `999`, use `0` for CPU), or `LLAMA_TIMEOUT` (default `300` seconds) to suit the model and hardware.
 

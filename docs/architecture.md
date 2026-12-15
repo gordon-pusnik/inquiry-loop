@@ -1,6 +1,6 @@
 # Architecture
 
-The CLI and local FastAPI web app share the chat, general agent, and research workflows. Tool-free chat uses one model call per turn. The **general agent** follows a propose → execute → observe loop for tasks such as reading files, searching source code, and looking up web sources. **Research mode** searches Tavily and asks the selected LLM for a cited answer. TypeSafe Jev assesses evidence coverage in shadow mode by default; opt-in enforcement can use that judgment to run one focused follow-up search. Both workflows share the model adapters and session store.
+The CLI and local FastAPI web app share the chat, general agent, and research workflows. Tool-free chat uses one model call per turn. The **general agent** follows a propose → execute → observe loop for tasks such as reading files, searching source code, and looking up web sources. **Research mode** searches Tavily and asks the selected LLM for a cited answer. TypeSafe Jev assesses evidence coverage in shadow mode by default; opt-in enforcement can use that judgment to run one focused follow-up search. All three workflows share the model adapters and session store.
 
 ```mermaid
 flowchart TD
@@ -38,6 +38,17 @@ The llama.cpp adapter starts a loopback server for the selected GGUF, sends chat
 
 The interactive `/search` and `/download` commands call Hugging Face through its SDK. They operate independently of the loaded model and write downloads to the shared Hugging Face cache. [Model discovery and downloads](cli.md#find-and-download-models)
 
+## Engine dashboard
+
+FastAPI serves the [dashboard](web.md#engine-dashboard) at `GET /dashboard`. While visible, [dashboard.js](../inquiry_loop/web/static/dashboard.js) polls `GET /api/dashboard` every three seconds, skips overlapping polls, and rebuilds the tiles from each response. The deprecated `/api/strata/dashboard` alias follows the active backend too.
+
+The [API handler](../inquiry_loop/web/app.py) runs monitoring calls in a worker thread so the dashboard can update during inference. Opening the dashboard creates no conversation or model request.
+
+- **Strata** uses the configured Strata client to fetch `/metrics?json=1` at the server root above `/v1`. The API passes through the JSON object with a `backend` label. This works before model selection when Strata is the startup backend.
+- **llama.cpp** combines model properties read at startup, live activity from `/slots`, counters from `/metrics`, and timings from successful completions. The adapter retains up to 12 calls in memory. The dashboard receives selected counters and timings without the slot’s prompt or generated text.
+
+The API returns HTTP 404 for an unsupported backend or an unloaded llama.cpp model. Strata timeouts return 504 and other Strata metrics failures return 502. Missing llama.cpp monitoring data leaves the other fields available.
+
 ## Development runner
 
 With [`--dev-image`](cli.md#compile-and-run-workspace-code), the CLI and web app use the same workspace tools. `run_shell` still runs restricted commands on the host. Only `run_workspace` starts a container.
@@ -59,6 +70,7 @@ With [`--dev-image`](cli.md#compile-and-run-workspace-code), the CLI and web app
 | [`inquiry_loop/research.py`](../inquiry_loop/research.py) | Bounded search and cited synthesis, with optional Jev evidence checks. |
 | [`inquiry_loop/request_metrics.py`](../inquiry_loop/request_metrics.py), [`inquiry_loop/response_types.py`](../inquiry_loop/response_types.py) | Token-throughput reporting and shared model response types. |
 | [`inquiry_loop/session_store.py`](../inquiry_loop/session_store.py), [`inquiry_loop/paths.py`](../inquiry_loop/paths.py) | SQLite sessions, execution events, checkpoints and process locks; shared repository paths. `.env` and `.agent/` stay at the root. |
+| [`inquiry_loop/backends/llama_dashboard.py`](../inquiry_loop/backends/llama_dashboard.py) | Extracts llama.cpp slot activity, server counters, cache reuse, and per-call timing data. |
 | [`inquiry_loop/backends/`](../inquiry_loop/backends/) | Model adapters for OpenAI, MLX-LM, llama.cpp, Strata, AirLLM, and the offline stub. |
 | [`inquiry_loop/providers/web_search.py`](../inquiry_loop/providers/web_search.py), [`inquiry_loop/providers/jev_eng.py`](../inquiry_loop/providers/jev_eng.py) | Ranked and keyless search providers, and the TypeSafe Jev client. |
 | [`inquiry_loop/providers/hub_models.py`](../inquiry_loop/providers/hub_models.py) | Hugging Face model search and downloads for the interactive CLI. |

@@ -166,6 +166,68 @@ class WebTests(unittest.TestCase):
         self.run_command('/research')
         self.image_prompt(self.client, status=422)
 
+    @unittest.skipUnless(shutil.which("node"), "Node is needed for the dashboard script test.")
+    def test_dashboard_tiles_follow_the_active_backend(self):
+        script = Path(__file__).with_name("web_dashboard.mjs")
+        result = subprocess.run(["node", str(script)], capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_dashboard_requires_a_supported_engine(self):
+        self.assertEqual(self.client.get("/api/dashboard").status_code, 404)
+
+    def test_dashboard_serves_strata_metrics_with_backend_label(self):
+        metrics = {"engine": {"model": "fixture-model", "context": 131072}, "live": {"state": "idle"}}
+
+        def respond(request):
+            self.assertEqual(request.headers["authorization"], "Bearer test-strata-key")
+            self.assertEqual(request.url.path, "/metrics")
+            self.assertEqual(request.url.params.get("json"), "1")
+            return httpx.Response(200, json=metrics)
+
+        make_client = strata_eng._client
+
+        def mock_transport(url, timeout, api_key=None, http_client=None):
+            return make_client(url, timeout, api_key, httpx.Client(transport=httpx.MockTransport(respond)))
+
+        with patch.dict(os.environ, {"STRATA_BASE_URL": "http://strata.example:8080/v1",
+                                     "STRATA_API_KEY": "test-strata-key"}), \
+                patch("inquiry_loop.backends.strata_eng._client", side_effect=mock_transport):
+            client = self.open_client(db=None, backend="strata", model="fixture-model",
+                                      base_url="http://strata.example:8080/v1")
+            response = client.get("/api/dashboard")
+            self.assertEqual(response.status_code, 200, response.text)
+            payload = response.json()
+        self.assertEqual(payload["backend"], "strata")
+        self.assertEqual(payload["engine"]["model"], "fixture-model")
+
+    def test_dashboard_serves_llama_engine_info_and_requests(self):
+        cache = self.workspace / "cache"
+        snapshot = cache / "models--fixture--gguf" / "snapshots" / "revision"
+        snapshot.mkdir(parents=True)
+        path = snapshot / "Q4.gguf"
+        path.write_text("gguf")
+        local = SimpleNamespace(model_path=path, model_id=str(path.resolve()), close=Mock(),
+                                dashboard_snapshot=Mock(return_value={
+                                    "engine": {"model": str(path), "context": 8192},
+                                    "live": {"state": "busy", "generated": 3},
+                                    "totals": {"output_tokens": 34},
+                                    "requests": [{"time": 1797255820.0, "finish": "stop",
+                                                  "prompt_tokens": 120, "output_tokens": 34, "duration_s": 2.5}]}),
+                                respond=Mock(return_value=ModelResponse([], "Local answer.")))
+        with (patch("inquiry_loop.web.controller.agent.create_model", return_value=local),
+              patch("huggingface_hub.constants.HF_HUB_CACHE", str(cache)),
+              patch("inquiry_loop.backends.llama_eng.resolve_server")):
+            client = self.open_client(db=None)
+            self.run_command(f"/model llama '{path}'", client=client)
+            response = client.get("/api/dashboard")
+            self.assertEqual(response.status_code, 200, response.text)
+            payload = response.json()
+        self.assertEqual(payload["backend"], "llama")
+        self.assertEqual(payload["engine"]["context"], 8192)
+        self.assertEqual(payload["live"]["generated"], 3)
+        self.assertEqual(payload["totals"]["output_tokens"], 34)
+        self.assertEqual(payload["requests"][0]["finish"], "stop")
+
     def test_assets_and_same_origin_protection(self):
         response = self.client.get("/")
         page = response.text

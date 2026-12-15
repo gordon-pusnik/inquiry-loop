@@ -1,5 +1,6 @@
 """Run a local GGUF with a private llama.cpp server for the model's lifetime."""
 
+from collections import deque
 import json
 from contextlib import ExitStack
 import os
@@ -11,6 +12,7 @@ import tempfile
 import time
 from uuid import uuid4
 
+from inquiry_loop.backends.llama_dashboard import completion_metrics, server_snapshot
 from inquiry_loop.paths import ENV_FILE
 from inquiry_loop.providers.cache_locks import model_cache_lease
 from inquiry_loop.providers.hub_models import matching_projector
@@ -88,6 +90,8 @@ class LlamaModel:
                              "nonnegative LLAMA_GPU_LAYERS, and positive LLAMA_TIMEOUT.")
 
         self.last_stats = {}
+        # Bounded log of completed model calls for the dashboard's recent-requests table.
+        self.recent_requests = deque(maxlen=12)
         self._process = self._client = None
         self._launch_args = (server_command, gpu_layers, timeout)
         self._restart_required = False
@@ -113,7 +117,7 @@ class LlamaModel:
         env = {name: value for name, value in os.environ.items() if not name.startswith("LLAMA_ARG_")}
         env["LLAMA_API_KEY"] = key
         command = [
-            *server_command, "--model", str(self.model_path), "--alias", self._alias, "--jinja", "--no-webui",
+            *server_command, "--model", str(self.model_path), "--alias", self._alias, "--jinja", "--no-webui", "--metrics",
             "--host", "127.0.0.1", "--port", str(port), "--parallel", "1",
             "--ctx-size", str(self.max_context_tokens), "--gpu-layers", str(gpu_layers), "--no-context-shift",
             "--log-verbosity", "2",
@@ -169,13 +173,22 @@ class LlamaModel:
         """Query the server to determine if vision/multimodal is supported."""
         import httpx
         self.supports_vision = False
+        self._engine_info = {}
 
         try:
             # Try /props endpoint first (newer llama.cpp versions)
             props_response = self._client.get("/props", timeout=2)
             if props_response.is_success:
                 props = props_response.json()
-                modalities = props.get("modalities", {}) if isinstance(props, dict) else {}
+                props = props if isinstance(props, dict) else {}
+                settings = props.get("default_generation_settings")
+                context = settings.get("n_ctx") if isinstance(settings, dict) else None
+                if type(context) is int and context > 0:
+                    self._engine_info["context"] = context
+                build = props.get("build_info")
+                if isinstance(build, str) and build.strip():
+                    self._engine_info["version"] = build.strip()[:120]
+                modalities = props.get("modalities", {})
                 if isinstance(modalities, dict) and type(modalities.get("vision")) is bool:
                     self.supports_vision = modalities["vision"]
                     return
@@ -346,7 +359,20 @@ class LlamaModel:
         if type(decoded) is int and decoded > 0 and type(milliseconds) in (int, float) and milliseconds > 0:
             self.last_stats.update(generation_tokens=decoded, generation_seconds=milliseconds / 1000,
                                    speed_kind="generation")
+        self.recent_requests.appendleft({
+            "time": time.time(), "finish": finish,
+            **completion_metrics(usage, timings),
+            "duration_s": time.monotonic() - started,
+        })
         return ModelResponse.from_parts(valid_calls, text or "", self.last_stats, finish)
+
+    def dashboard_snapshot(self):
+        client = self._client
+        snapshot = server_snapshot(client) if client is not None else {}
+        engine = {"model": str(self.model_path), "context": self.max_context_tokens,
+                  "images": self.supports_vision, "max_tokens": self.max_tokens,
+                  "reasoning_budget": self.reasoning_budget, **self._engine_info}
+        return {"engine": engine, "requests": list(self.recent_requests), **snapshot}
 
     def _stop_server(self):
         client, self._client = self._client, None

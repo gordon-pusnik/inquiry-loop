@@ -230,9 +230,42 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
 
     @app.get("/assets/{name}")
     async def asset(name: str):
-        if name not in {"app.js", "style.css", "favicon.png"}:
+        if name not in {"app.js", "style.css", "favicon.png", "dashboard.js", "dashboard.css"}:
             raise HTTPException(404)
         return FileResponse(STATIC / name)
+
+    @app.get("/dashboard")
+    async def dashboard_page():
+        response = FileResponse(STATIC / "dashboard.html")
+        response.set_cookie(COOKIE, token, httponly=True, samesite="strict")
+        return response
+
+    @app.get("/api/dashboard")
+    async def dashboard():
+        """Backend-aware dashboard payload; tiles render only for data the engine provides."""
+        backend = controller.models.backend or controller.backend
+        model = controller.models.model
+        if backend == "llama" and hasattr(model, "dashboard_snapshot"):
+            snapshot = await asyncio.to_thread(model.dashboard_snapshot)
+            return {"backend": backend, **snapshot}
+        if backend == "strata":
+            from inquiry_loop.backends.strata_eng import dashboard_metrics
+
+            base_url = getattr(model, "base_url", None) or controller.strata_options.get("base_url")
+            try:
+                data = await asyncio.to_thread(dashboard_metrics, base_url)
+            except TimeoutError as exc:
+                raise HTTPException(504, "Strata server timed out.") from exc
+            except (RuntimeError, ValueError) as exc:
+                raise HTTPException(502, "Cannot retrieve Strata metrics.") from exc
+            return {**data, "backend": backend}
+        raise HTTPException(404, "The dashboard is available for the Strata and llama.cpp engines. "
+                                 "Load a model with /model strata or /model llama.")
+
+    @app.get("/api/strata/dashboard")
+    async def strata_dashboard():
+        """Deprecated alias kept for bookmarks; use /api/dashboard."""
+        return await dashboard()
 
     @app.get("/api/state")
     async def state():

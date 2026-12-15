@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inquiry Loop — Engine Dashboard</title>
+  <link rel="icon" type="image/png" sizes="64x64" href="/assets/favicon.png">
+  <link rel="stylesheet" href="/assets/style.css">
+  <link rel="stylesheet" href="/assets/dashboard.css">
+  <script type="module" src="/assets/dashboard.js"></script>
+</head>
+<body class="dashboard-body">
+  <header class="top">
+    <a class="brand" href="/" aria-label="Inquiry Loop home"><span class="mark" aria-hidden="true">◉</span> Inquiry Loop</a>
+    <div class="top-actions">
+      <span id="conn-status" role="status">Connecting…</span>
+      <a href="/" class="dash-back">← Back to chat</a>
+    </div>
+  </header>
+  <main class="dash-main">
+    <section class="dash-header">
+      <h1>Engine Dashboard</h1>
+      <p id="dash-subtitle" class="muted">Loading model information…</p>
+    </section>
+    <div id="dash-grid" class="dash-grid">
+      <p class="muted dash-loading">Waiting for engine data…</p>
+    </div>
+  </main>
+</body>
+</html>

@@ -7,7 +7,7 @@ python3 -m pip install -r requirements-web.txt
 python3 -m inquiry_loop.web --workspace .
 ```
 
-Open `http://127.0.0.1:8765`. Look for the green “I” in the browser tab. The stub is the default and uses no API credentials. Select a real model in the model library, or start the service with a backend and optional model override.
+Open `http://127.0.0.1:8765`. To use a different port, run `python3 -m inquiry_loop.web --workspace . --port 9000` and open `http://127.0.0.1:9000`. The stub is the default and uses no API credentials. Select a real model in the model library, or start the service with a backend and optional model override.
 
 ```bash
 python3 -m inquiry_loop.web --llm mlx --workspace /path/to/project
@@ -42,7 +42,7 @@ Build the [development image](cli.md#compile-and-run-workspace-code), then launc
 - **Sessions** provides resume, rename, run statistics, and deletion. Choose **Rename** beside a saved session, or enter `/session ID rename "TITLE"` in the composer. Selecting a saved session loads its original model if needed, then restores its conversation and mode in the matching workspace. Sessions created from the cache picker load the saved revision. External model files and endpoints require the corresponding startup configuration. There is a browser confirmation before deletion. Use **End workspace session** to release model resources and reset the active conversation.
 - **New conversation** opens a blank thread with Code selected. You can switch to Chat or Research before sending your first prompt. The session appears in Saved sessions once the first prompt starts a run in the selected mode. Earlier threads are still available in Saved sessions.
 
-The conversation and run activity scroll independently of the composer. New replies follow the latest message while you are at the bottom, so you can scroll back to read earlier replies. After you send a prompt, **Thinking…** stays visible until the run returns an answer or reports an error. Use **Show tool calls** next to **Refresh status** to show or hide tool activity, research follow-up activity, skipped-source notices, and expandable Jev evidence details. The browser remembers the setting. Answers and their Jev verdict summaries stay visible, and tools continue to run and record traces. The command palette shows the available commands. You can enter the [interactive CLI syntax](cli.md#interactive-sessions) directly in the composer. A reload reconnects to the current run when its event buffer is available. It does not resubmit a prompt.
+The conversation and run activity scroll independently of the composer. New replies follow the latest message while you are at the bottom, so you can scroll back to read earlier replies. After you send a prompt, **Thinking…** stays visible until the run returns an answer or reports an error. Use **Show tool calls** next to **Refresh status** to show or hide tool activity, research follow-up activity, skipped-source notices, and expandable Jev evidence details. The browser remembers the setting. Answers and their Jev verdict summaries stay visible, and tools continue to run and record traces. Use **Commands** or enter `/help` to see the commands available in the browser. Shared commands such as `/model` and `/research` use the [CLI syntax](cli.md#interactive-sessions). For images, use **+ Attach image** or paste into the composer instead of typing the CLI commands `/attach` or `/paste`. In the browser, `/quit` ends the workspace session and leaves the web server running. A reload reconnects to the current run when its event buffer is available. It does not resubmit a prompt.
 
 Use the **Copy response** icon at the top of an assistant message to copy its original text, including any source links.
 
@@ -53,6 +53,19 @@ To limit how many generated tokens a compatible GGUF model spends thinking, set 
 MLX models without native tool calling can run in Chat and Research. Choose a tool-capable model for Code. For MLX models, use `MLX_REASONING_BUDGET` to opt in to capped thinking on compatible models and `MLX_TIMEOUT` to set a timeout in seconds. Both apply per model call. Restart the web process after editing `.env`. [MLX settings](cli.md#model-backends)
 
 Click **Stop** next to **Send** while a Chat, Code, or Research prompt is running. The composer becomes available again when the run has stopped. MLX stops at the next generation checkpoint. For active llama.cpp inference, stopping shuts down its private server and the next prompt reloads the selected GGUF automatically. Model loading and calls already in progress to tools or other providers may need to return first. Stopping keeps the last completed conversation checkpoint and any trace events already recorded. Changes already made by a tool stay in the workspace.
+
+## Engine dashboard
+
+Open **Dashboard** in a second tab or visit `/dashboard` on the same host and port. The page refreshes every three seconds while visible and follows model changes in the shared workspace. A short request can finish between refreshes. Check **Recent Requests** for completed calls.
+
+- **Strata** reads the server’s metrics, including live state, hardware readings and request history when available. You can open it before the first prompt if you started the app with Strata.
+- **llama.cpp** shows slot activity, queued requests, generated tokens and context usage while the model runs. Server totals and peak context reset when the private server restarts. The last 12 successful calls provide prompt reuse, prefill and decode timings, and speed trends. This history stays in memory for the model’s lifetime and excludes prompt and response text. Draft acceptance appears when speculative decoding reports drafts.
+
+For llama.cpp, load a GGUF in **Model library** or send the first prompt if you started with `--llm llama`. **Live Context** shows the slot’s current token count. After a successful call, **Last Context** shows the prompt plus output tokens while idle. **Last Prompt Reuse** shows the fraction of prompt tokens served from cache. Prefill measures prompt processing and decode measures output generation.
+
+Restart the web app after upgrading so the private llama.cpp server starts with `--metrics`. Available fields depend on the server build. See [dashboard limitations](limitations.md#engine-dashboard) for missing tiles and differences between backends.
+
+Other backends show a message explaining which engines support the dashboard.
 
 ## Run Inquiry Loop tests from the browser
 

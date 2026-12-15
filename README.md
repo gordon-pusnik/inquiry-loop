@@ -7,7 +7,7 @@
 ![TypeSafe Jev](https://img.shields.io/badge/Evidence%20Checks-Jev-purple)
 ![SQLite](https://img.shields.io/badge/Run%20Tracing-SQLite-blue)
 
-Inquiry Loop is a Python CLI and local FastAPI web app for chat, coding, and cited web research. Use `/chat` for a conversation, `/code` for an agent that can read and edit files, inspect Git history and changes, and use tool results to decide what to do next, or `/research` for answers grounded in Tavily search results. Switch between local MLX models, GGUF models through llama.cpp, and hosted OpenAI models from the same prompt. SQLite checkpoints let you resume each model and mode’s conversation. For research, TypeSafe Jev’s shadow mode reports how well the retrieved evidence covers the question. Enforce mode can trigger one focused follow-up search when coverage falls short.
+Inquiry Loop is a Python CLI and local FastAPI web app for chat, coding, and cited web research. Use `/chat` for a conversation, `/code` for an agent that can read and edit files, inspect Git history and changes, and use tool results to decide what to do next, or `/research` for answers grounded in Tavily search results. Switch between local MLX models, GGUFs running in llama.cpp, models served by Strata, and hosted OpenAI models from the same prompt. SQLite checkpoints let you resume each model and mode’s conversation. For research, TypeSafe Jev’s shadow mode reports how well the retrieved evidence covers the question. Enforce mode can trigger one focused follow-up search when coverage falls short.
 
 ## Getting Started
 
@@ -31,7 +31,9 @@ python3 -m pip install -r requirements-web.txt
 python3 -m inquiry_loop.web --workspace .
 ```
 
-Open `http://127.0.0.1:8765`. Use the controls or enter the same slash commands in the browser composer. [Web guide](docs/web.md)
+Open `http://127.0.0.1:8765`. Use the controls or enter `/help` in the composer to see the [browser commands](docs/web.md#workflows).
+
+With Strata or llama.cpp selected, open the [engine dashboard](docs/web.md#engine-dashboard) in a second tab to follow inference activity, token speeds, and recent requests. The tiles change with the active backend. Strata can also report hardware usage.
 
 For CLI-only use, install the base dependencies. Create `.env` to configure a real model backend:
 
@@ -55,7 +57,7 @@ For Strata, set `STRATA_BASE_URL` in `.env` to the endpoint on this machine or a
 
 ### Run a local GGUF with llama.cpp
 
-Install the unified `llama` CLI or `llama-server` and download an instruct GGUF with a tool-aware chat template. Inquiry Loop starts the local server when the session opens and stops it when the session exits. [Installation, Hugging Face downloads, and configuration](docs/cli.md#local-gguf-models-with-llamacpp)
+Install the unified `llama` CLI or `llama-server` and download an instruct GGUF with a tool-aware chat template. Inquiry Loop starts a private server when it loads the GGUF and stops it when the model is unloaded or the process exits. [Installation, Hugging Face downloads, and configuration](docs/cli.md#local-gguf-models-with-llamacpp)
 
 ```bash
 python3 agent.py --llm=llama --model-path /path/to/model.gguf --interactive
