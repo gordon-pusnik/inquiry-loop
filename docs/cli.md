@@ -211,7 +211,7 @@ docker build -f docker/development.Dockerfile -t inquiry-loop-dev:local .
 python3 /path/to/inquiry-loop/agent.py --interactive --dev-image inquiry-loop-dev:local
 ```
 
-In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS. The runner uses an offline scratch copy and retains build outputs for the current request. Use `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
+In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `go`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS. The runner uses an offline scratch copy and retains build outputs for the current request. Use `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Go and Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
 
 ## Find and download models
 

@@ -12,12 +12,12 @@ import time
 from uuid import uuid4
 
 
-PROGRAMS = frozenset({"python3", "cc", "gcc", "c++", "g++", "rustc", "cargo", "make"})
+PROGRAMS = frozenset({"python3", "cc", "gcc", "c++", "g++", "rustc", "cargo", "go", "make"})
 DEVELOPMENT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "run_workspace",
-        "description": "Run python3, gcc, g++, rustc, cargo, make, or a built executable such as ./hello "
+        "description": "Run python3, gcc, g++, rustc, cargo, go, make, or a built executable such as ./hello "
                        "inside an offline workspace copy. Pass arguments individually. Build outputs remain "
                        "available inside this request. Use write_file to save source edits.",
         "parameters": {
@@ -158,6 +158,8 @@ class DevelopmentRunner:
             "--tmpfs", "/workspace:rw,exec,nosuid,nodev,size=512m,mode=1777",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=128m,mode=1777",
             "--env", "CARGO_HOME=/tmp/cargo", "--env", "CARGO_NET_OFFLINE=true",
+            # Go runs temporary test binaries on the executable workspace mount.
+            "--env", "GOTMPDIR=/workspace", "--env", "GOTOOLCHAIN=local",
             "--workdir", "/workspace", "--entrypoint", "/bin/sleep", "--", self.image, "infinity",
         ])
         self._setup(["start", self.container])

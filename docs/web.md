@@ -31,7 +31,7 @@ Attach one PNG, JPEG, GIF or WebP up to 10 MiB and 25 megapixels. The server sen
 
 Separately, in Code mode, enable **Show tool calls** and expand a successful `read_file_image` result to preview a workspace image and see its dimensions and size. The preview works with text-only models, too.
 
-Build the [development image](cli.md#compile-and-run-workspace-code), then launch the web server with `--workspace /path/to/project --dev-image inquiry-loop-dev:local` to enable Python, C/C++, Rust, Cargo, and Make in Code mode. Commands run in an offline scratch copy. **Stop** cancels the active command and cleans up its container. [Run Inquiry Loop tests from the browser](#run-inquiry-loop-tests-from-the-browser).
+Build the [development image](cli.md#compile-and-run-workspace-code), then launch the web server with `--workspace /path/to/project --dev-image inquiry-loop-dev:local` to enable Python, C/C++, Rust, Cargo, Go, and Make in Code mode. Commands run in an offline scratch copy. **Stop** cancels the active command and cleans up its container. [Run Inquiry Loop tests from the browser](#run-inquiry-loop-tests-from-the-browser).
 
 - **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Browser Git supports inspection through `status`, `log`, `diff`, and `show`, with a limited set of options. To inspect specific files, use `git diff -- FILE` or `git diff HEAD -- FILE` and quote paths containing spaces. Code file access stays in the configured workspace and excludes application configuration, session storage, and Git metadata.
 

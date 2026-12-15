@@ -51,6 +51,17 @@ class DevelopmentTests(unittest.TestCase):
         self.assertEqual(run[3:], [name, "./hello"])
         self.assertEqual(remove, ["rm", "-fv", name])
 
+    def test_runner_accepts_go_tests(self):
+        runner = DevelopmentRunner(self.root, "dev-image", excluded=lambda path: False,
+                                   check_cancelled=lambda: None)
+        runner.container = "fixture-container"
+        runner.dirty = False
+        with patch.object(runner, "_command", return_value={"timed_out": False,
+                                                          "output_limit_exceeded": False}) as command:
+            runner.run("go", ["test", "./..."])
+        command.assert_called_once_with(["exec", "--workdir", "/workspace", "fixture-container",
+                                         "go", "test", "./..."])
+
     def test_code_tool_saves_source_and_returns_runner_output(self):
         def call(name, args):
             return {"id": name, "function": {"name": name, "arguments": json.dumps(args)}}

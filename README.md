@@ -101,7 +101,7 @@ python3 agent.py --interactive --dev-image inquiry-loop-dev:local
 python3 -m inquiry_loop.web --workspace . --dev-image inquiry-loop-dev:local
 ```
 
-Select a tool-capable model and enter `/code`. Ask it to run `python3 -m unittest discover` or build a program with GCC, G++, Rust, Cargo, or Make. Commands run in an offline copy. Build outputs last for the request; ask the agent to use `write_file` for edits you want to keep. [Runner setup and limits](docs/cli.md#compile-and-run-workspace-code) · [Run tests from the browser](docs/web.md#run-inquiry-loop-tests-from-the-browser)
+Select a tool-capable model and enter `/code`. Ask it to run `python3 -m unittest discover` or build a program with GCC, G++, Rust, Cargo, Go, or Make. Commands run in an offline copy. Build outputs last for the request; ask the agent to use `write_file` for edits you want to keep. [Runner setup and limits](docs/cli.md#compile-and-run-workspace-code) · [Run tests from the browser](docs/web.md#run-inquiry-loop-tests-from-the-browser)
 
 ### Attach a screenshot
 
