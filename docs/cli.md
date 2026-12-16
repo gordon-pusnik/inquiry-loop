@@ -76,6 +76,22 @@ For older assistant answers longer than 2,048 characters, the model receives a l
 
 A negative turn count, a preview length below 256 or a non-integer value disables answer excerpts. Restart after changing settings. The token summary reports **history turns compacted** and their estimated savings when answers are shortened. The combined estimate includes these savings once. The separate **older turns omitted** count tracks whole turns dropped from the prompt.
 
+### Model-generated history summaries
+
+To try summaries in saved Chat and Code sessions, set these values in `.env` and restart the CLI or web server.
+
+```dotenv
+INQUIRY_CONTEXT_COMPACTION=true
+INQUIRY_MODEL_SUMMARIES=true
+INQUIRY_SUMMARY_MAX_TOKENS=192
+```
+
+Summaries are off by default. Once an older assistant answer qualifies for an ordinary or manual excerpt, the app can ask the active model to condense it. The latest `INQUIRY_COMPACT_KEEP_TURNS` completed turns remain protected. User messages stay verbatim during this pass. Tool exchanges, image turns and answers with native replay data are excluded. The model sees up to 8,192 characters of one answer, split between its beginning and end for longer answers. It is asked to retain objectives, constraints, decisions and pending work. Summaries can miss details or introduce mistakes.
+
+Each request can spend **one step** from `--max-steps` on a tool-free summary, leaving at least one step for the task. This can add latency and provider charges. A remote backend receives the selected answer text. The default summary cap is 192 output tokens. Set a positive integer to tune it for your hardware. Local backend caps still apply. A failed, truncated, structured or oversized result leaves the ordinary excerpt in place and can be retried on a future request. Automatic compaction can still choose a shorter excerpt. The `/compact` command itself makes no model calls.
+
+**History summaries · 0 cached, 1 generated** means the app added a summary. Later requests reuse matching summaries without inference, even after restart. The token report counts prompt savings separately from the cost of generating the summary. Use `/stats` to review model calls. Setting `INQUIRY_MODEL_SUMMARIES=false` and restarting ignores cached notes. SQLite keeps them alongside the intact conversation until the session is deleted.
+
 ### Automatic context compaction
 
 To tighten older excerpts when a prompt approaches the monitoring limit, add these settings to `.env` and restart. The following example uses a 32,768-token monitoring budget for a smaller machine.

@@ -62,7 +62,7 @@ These milestones cover conversation context separately from the large-file work 
 - [x] **M5.3b** [Compact large completed write and edit arguments](cli.md#completed-file-writes) and rank argument estimates by tool. Preserve full saved arguments, native replay items and repeat-operation checks.
 - [x] **M5.3c** [Preview large local tool observations from completed earlier requests](cli.md#older-tool-observations). Preserve active results, error details and saved history. Report estimated savings.
 - [x] **M5.3d** [Extract long older answers](cli.md#earlier-conversation-history) without additional inference. Preserve user messages, recent dialogue, native replay and stored history. Report separate savings in CLI and web.
-- [ ] **M5.3e** Optionally summarize older turns. Preserve objectives, constraints, decisions and pending work. Keep the original prompt if summarization fails.
+- [x] **M5.3e** Optionally [summarize older assistant answers](cli.md#model-generated-history-summaries) one at a time. Cache successful notes in SQLite, preserve user requests and original history, and fall back to deterministic excerpts on failure.
 - [x] **M5.4** Add [opt-in automatic compaction](cli.md#automatic-context-compaction) with configurable trigger, target and recent-turn retention. Report estimated prompt size before and after and surface unmet targets.
 - [x] **M5.5** Add [manual `/compact` and `/compact off`](cli.md#manual-context-compaction) and matching web actions. Report the change and verify the selection and full saved history survive reload.
 

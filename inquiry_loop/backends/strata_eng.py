@@ -186,16 +186,17 @@ class StrataModel:
             raise ValueError("Strata reports multiple models. Select the Serving screen's model ID with --model or STRATA_MODEL.")
         return ids[0]
 
-    def respond(self, messages, *, allow_tools=True, retry_timeout=None):
+    def respond(self, messages, *, allow_tools=True, retry_timeout=None, output_limit=None):
+        limit = min(self.max_tokens, output_limit) if output_limit is not None else self.max_tokens
         self.last_stats = {}
         tools = ({"tools": self.tool_schemas, "tool_choice": "auto", "parallel_tool_calls": False}
                  if allow_tools else {})
         options = {"timeout": retry_timeout} if retry_timeout is not None else {}
         response = _request(lambda: self.client.chat.completions.create(
             model=self.model, messages=messages, stream=False, **tools, **options,
-            max_tokens=self.max_tokens,
-            extra_body={"chat_template_kwargs": {"enable_thinking": self.enable_thinking}},
-        ), max_tokens=self.max_tokens)
+            max_tokens=limit,
+            extra_body={"chat_template_kwargs": {"enable_thinking": self.enable_thinking and output_limit is None}},
+        ), max_tokens=limit)
         choices = getattr(response, "choices", None)
         if not isinstance(choices, list) or not choices:
             raise ValueError("Strata returned no completion choices.")
@@ -207,11 +208,11 @@ class StrataModel:
             if getattr(message, "refusal", None):
                 raise ValueError("The model refused the request. No tool was executed.")
             raise ModelTokenLimitError(
-                f"Strata stopped at a token limit (configured output cap {self.max_tokens} tokens). "
+                f"Strata stopped at a token limit (configured output cap {limit} tokens). "
                 "The partial response was discarded and no tool calls from it were executed. "
                 "Request a shorter answer or split the task into smaller steps.",
                 prompt_tokens=getattr(usage, "prompt_tokens", None),
-                completion_tokens=getattr(usage, "completion_tokens", None), max_tokens=self.max_tokens,
+                completion_tokens=getattr(usage, "completion_tokens", None), max_tokens=limit,
                 text=getattr(message, "content", None), length_stop=True, **reasoning_usage(usage),
                 has_tools=getattr(message, "tool_calls", None) or getattr(message, "function_call", None))
         if finish not in ("stop", "tool_calls"):

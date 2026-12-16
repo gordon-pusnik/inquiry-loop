@@ -72,6 +72,18 @@ class StrataTests(unittest.TestCase):
         self.addCleanup(model.close)
         return model
 
+    def test_summary_cap_only_applies_to_one_call(self):
+        model = self.make_model(max_tokens=4096, enable_thinking=True)
+        messages = [{"role": "user", "content": "Test"}]
+        model.respond(messages, allow_tools=False, output_limit=192)
+        model.respond(messages)
+        note, answer = self.client.chat.completions.create.call_args_list
+        self.assertEqual(note.kwargs["max_tokens"], 192)
+        self.assertFalse(note.kwargs["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+        self.assertNotIn("tools", note.kwargs)
+        self.assertEqual(answer.kwargs["max_tokens"], 4096)
+        self.assertTrue(answer.kwargs["extra_body"]["chat_template_kwargs"]["enable_thinking"])
+
     def test_defaults_discover_model_and_isolate_cloud_settings(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": "cloud-secret", "OPENAI_BASE_URL": "https://cloud.invalid/v1",
                                      "OPENAI_ORG_ID": "cloud-org", "OPENAI_PROJECT_ID": "cloud-project"}):

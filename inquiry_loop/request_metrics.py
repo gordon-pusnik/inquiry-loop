@@ -51,6 +51,7 @@ class RequestMetrics:
         self._pressure_level = 0
         self._short_on_space = False
         self._preflight_notified = None
+        self.summary_status = None
 
     def notify_preflight(self, report):
         if self.warn and self._preflight_notified is None:
@@ -96,7 +97,7 @@ class RequestMetrics:
         last = self.attempts[-1]
         has_counts = any(last.get(key) is not None for key in
                          ("prompt_tokens", "completion_tokens", "max_tokens", "context_size", "reasoning_tokens"))
-        if not (self.recoveries or has_counts or last.get("auto_compaction") or last.get("cause") or last.get("history_turns_compacted")
+        if not (self.summary_status or self.recoveries or has_counts or last.get("auto_compaction") or last.get("cause") or last.get("history_turns_compacted")
                 or last.get("estimated_tokens", {}).get("observations")):
             return ""
 
@@ -110,6 +111,8 @@ class RequestMetrics:
                  f"generated {show(last['completion_tokens'])}", f"output cap {cap}",
                  f"context {show(last['context_size'])}", f"remaining {show(last['remaining'])}",
                  f"recoveries {self.recoveries}", f"older turns omitted {self.history_turns_omitted}"]
+        if self.summary_status:
+            parts.append(f"History summaries · {self.summary_status}")
         if "context_usage" in last:
             parts.append(last["context_usage"])
         preflight = last.get("auto_compaction")
@@ -203,7 +206,8 @@ class RequestMetrics:
         self.seconds += seconds
 
     def as_dict(self):
-        return {"calls": self.calls, "attempts": list(self.attempts), "recoveries": self.recoveries,
+        return {**({"summary_status": self.summary_status} if self.summary_status else {}),
+                "calls": self.calls, "attempts": list(self.attempts), "recoveries": self.recoveries,
                 "history_turns_omitted": self.history_turns_omitted, "complete": self.complete, "speed_kind": self.kind,
                 "measured_tokens": self.tokens, "measurement_seconds": self.seconds,
                 "tokens_per_second": self.tokens / self.seconds if self.complete and self.calls and self.seconds else None}

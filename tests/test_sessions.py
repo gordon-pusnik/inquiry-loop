@@ -342,7 +342,23 @@ class SessionTests(unittest.TestCase):
             self.assertEqual([m["content"] for m in saved], ["first", "one", "second", "two"])
 
     @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_COMPACT_KEEP_TURNS="0",
+                INQUIRY_MODEL_SUMMARIES="true", INQUIRY_HISTORY_PREVIEW_CHARS="1024")
+    def test_summary_indicator_and_original_history(self):
+        older = "Old answer. " * 300
+        model = SimpleNamespace(model="fixture", model_id="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelResponse([], older), ModelResponse([], "A short note."), ModelResponse([], "Done.")]))
+        with (patch("inquiry_loop.cli.create_model", return_value=model),
+              patch("builtins.input", side_effect=["First", "Next", "/quit"]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["--llm=strata", "--interactive", "--db", str(self.path)]), 0)
+        self.assertIn("1 generated", output.getvalue())
+        self.assertIn("A short note.", model.respond.call_args.args[0][2]["content"])
+        session, = self.store.list_sessions()
+        self.assertEqual(json.loads(self.store.get_session(session["id"])["history_json"])[1]["content"], older)
+
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_COMPACT_KEEP_TURNS="0",
                 INQUIRY_HISTORY_PREVIEW_CHARS="512")
+    @patch.dict(os.environ, INQUIRY_MODEL_SUMMARIES="false")
     def test_cli_compacts_answer_only_in_prompt_and_can_resume_full_text(self):
         answer = "start " + "a" * 2000 + " end"
         model = Model([ModelResponse([], answer), ModelResponse([], "Done.")])

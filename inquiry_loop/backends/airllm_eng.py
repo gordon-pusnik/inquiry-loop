@@ -185,7 +185,7 @@ class AirLLMModel:
     supports_token_budget = True
     supports_cancellation = True
 
-    def respond(self, messages, *, allow_tools=True, token_budget=None, cancellation=None):
+    def respond(self, messages, *, allow_tools=True, token_budget=None, cancellation=None, output_limit=None):
         self.last_stats = {}
         started = time.perf_counter()
 
@@ -199,14 +199,15 @@ class AirLLMModel:
             ids = self.tokenizer(prompt, return_tensors="np", truncation=False)["input_ids"]
             return ids[0], ids
 
+        cap = min(self.max_new_tokens, output_limit) if output_limit is not None else self.max_new_tokens
         inputs, input_ids, limit, budget_stats = fit_prompt(
-            messages, encode, self.max_context_tokens, self.max_new_tokens, token_budget)
+            messages, encode, self.max_context_tokens, cap, token_budget)
         if cancellation is not None:
             cancellation.check()
         if not limit:
             raise ModelTokenLimitError(
                 "AirLLM context budget exceeded. Shorten the prompt or read a smaller file range.", cause="context",
-                prompt_tokens=len(inputs), completion_tokens=0, max_tokens=self.max_new_tokens,
+                prompt_tokens=len(inputs), completion_tokens=0, max_tokens=cap,
                 context_size=self.max_context_tokens, budget_stats=budget_stats)
         # AirLLM.generate() in the installed MLX backend does not stop at EOS.
         # Consume its token generator directly, with explicit EOS and token limits.

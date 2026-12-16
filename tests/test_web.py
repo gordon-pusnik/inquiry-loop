@@ -935,8 +935,24 @@ class WebTests(unittest.TestCase):
             self.assertEqual([m["content"] for m in self.state(client)["history"]],
                              ["First", "The answer is four."])
 
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_COMPACT_KEEP_TURNS="0",
+                INQUIRY_MODEL_SUMMARIES="true", INQUIRY_HISTORY_PREVIEW_CHARS="1024")
+    def test_summary_indicator_and_original_history(self):
+        older = "Old answer. " * 300
+        model = SimpleNamespace(model="fixture", model_id="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelResponse([], older), ModelResponse([], "A short note."), ModelResponse([], "Done.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=self.db, backend="strata", model="fixture")
+            self.run_command("/chat", client=client)
+            self.run_command("First", client=client)
+            events = self.run_command("Next", client=client)
+            self.assertIn("1 generated", events[-1]["payload"]["token_summary"])
+            self.assertEqual(self.state(client)["history"][1]["content"], older)
+            self.assertIn("A short note.", model.respond.call_args.args[0][1]["content"])
+
     @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_COMPACT_KEEP_TURNS="1",
                 INQUIRY_HISTORY_PREVIEW_CHARS="512")
+    @patch.dict(os.environ, INQUIRY_MODEL_SUMMARIES="false")
     def test_chat_excerpts_preserve_visible_history_without_extra_calls(self):
         older = "Old " * 600
         recent = "Recent " * 400

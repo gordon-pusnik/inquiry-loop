@@ -268,7 +268,7 @@ class MLXModel:
 
     supports_token_budget = True
 
-    def respond(self, messages, *, allow_tools=True, cancellation=None, token_budget=None, retry_timeout=None):
+    def respond(self, messages, *, allow_tools=True, cancellation=None, token_budget=None, retry_timeout=None, output_limit=None):
         if cancellation is not None:
             cancellation.check()
         started = perf_counter()
@@ -301,25 +301,27 @@ class MLXModel:
             else:
                 prompt = self.tokenizer.apply_chat_template(
                     history, tools=self.tool_schemas if allow_tools else None, tokenize=False,
-                    add_generation_prompt=True, enable_thinking=self.enable_thinking,
+                    add_generation_prompt=True, enable_thinking=self.enable_thinking and output_limit is None,
                 )
             return self.tokenizer.encode(prompt, add_special_tokens=plain_prompt), prompt
 
-        minimum = max(1, (self.reasoning_budget or 0) + 1)
+        reasoning_budget = self.reasoning_budget if output_limit is None else 0
+        minimum = max(1, (reasoning_budget or 0) + 1)
+        cap = min(self.max_tokens, output_limit) if output_limit is not None else self.max_tokens
         tokens, prompt, limit, budget_stats = fit_prompt(
-            messages, encode, self.max_context_tokens, self.max_tokens, token_budget, minimum)
+            messages, encode, self.max_context_tokens, cap, token_budget, minimum)
         check_progress()
         if not limit:
             raise ModelTokenLimitError(
                 "MLX context budget exceeded. Shorten the task or read a smaller file range.", cause="context",
-                prompt_tokens=len(tokens), completion_tokens=0, max_tokens=self.max_tokens,
+                prompt_tokens=len(tokens), completion_tokens=0, max_tokens=cap,
                 context_size=self.max_context_tokens, budget_stats=budget_stats)
         visible = _VisibleText(self.tokenizer, self._tool_markers)
         think_start = getattr(self.tokenizer, "think_start", None)
         inside = bool(isinstance(think_start, str) and think_start and prompt.rstrip().endswith(think_start))
         sampler = self._sampler
-        if self._thinking_markers and self.reasoning_budget is not None and self.reasoning_budget >= 0:
-            sampler = _ThinkingSampler(self.mx, sampler, *self._thinking_markers, self.reasoning_budget, inside)
+        if self._thinking_markers and reasoning_budget is not None and reasoning_budget >= 0:
+            sampler = _ThinkingSampler(self.mx, sampler, *self._thinking_markers, reasoning_budget, inside)
         options = {}
         if deadline is not None or cancellation is not None:
             options["prompt_progress_callback"] = check_progress

@@ -283,7 +283,7 @@ class LlamaModel:
 
     supports_token_budget = True
 
-    def respond(self, messages, *, allow_tools=True, cancellation=None, token_budget=None, retry_timeout=None):
+    def respond(self, messages, *, allow_tools=True, cancellation=None, token_budget=None, retry_timeout=None, output_limit=None):
         self.context_retries = []
         if cancellation is not None:
             cancellation.check()
@@ -291,10 +291,10 @@ class LlamaModel:
             self._launch(*self._launch_args)
             self._restart_required = False
         if cancellation is None:
-            return self._respond(messages, allow_tools, token_budget, retry_timeout)
+            return self._respond(messages, allow_tools, token_budget, retry_timeout, output_limit)
         try:
             with cancellation.interrupt_with(self._abort_completion):
-                return self._respond(messages, allow_tools, token_budget, retry_timeout)
+                return self._respond(messages, allow_tools, token_budget, retry_timeout, output_limit)
         finally:
             if self._restart_required:
                 self._stop_server()
@@ -306,11 +306,12 @@ class LlamaModel:
             self._restart_required = True
             self._process.kill()
 
-    def _respond(self, messages, allow_tools, token_budget, retry_timeout):
+    def _respond(self, messages, allow_tools, token_budget, retry_timeout, output_limit):
         self.last_stats = {}
         if self._process is None or self._process.poll() is not None:
             raise RuntimeError("llama-server is not running.")
-        payload = {"model": self._alias, "messages": messages, "max_tokens": self.max_tokens,
+        limit = min(self.max_tokens, output_limit) if output_limit is not None else self.max_tokens
+        payload = {"model": self._alias, "messages": messages, "max_tokens": limit,
                    "temperature": 0, "stream": False}
         if allow_tools and self.tool_schemas:
             payload.update(tools=self.tool_schemas, tool_choice="auto", parallel_tool_calls=False)

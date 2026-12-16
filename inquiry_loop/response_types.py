@@ -157,6 +157,8 @@ class RunContext:
     budget: TokenBudget | None = field(default_factory=configured_budget)
     recovery_calls: int = field(default=0, init=False)
     manual_keep: int | None = None
+    summaries: dict[int, str] = field(default_factory=dict, repr=False)
+    _prompt_summaries: dict[int, str] = field(default_factory=dict, init=False, repr=False)
 
     def check_cancelled(self):
         if self.cancellation is not None:
@@ -232,7 +234,7 @@ class RunContext:
             self.check_cancelled()
             prompt, preflight = prepare_prompt(messages, model, allow_tools=options.get("allow_tools", True),
                                                 continuation=continuation, selection=selection,
-                                                manual_keep=self.manual_keep)
+                                                manual_keep=self.manual_keep, summaries=self._prompt_summaries)
             if preflight and metrics is not None:
                 metrics.notify_preflight(preflight)
             self.check_cancelled()
@@ -309,15 +311,20 @@ class RunContext:
     def model_messages(self, model, messages):
         if any(message.get('image') for message in messages):
             messages = [_with_image(model, message) for message in messages]
-        if not self.replay_items or getattr(model, "preserves_replay_items", False) is not True:
+        replay = self.replay_items if getattr(model, "preserves_replay_items", False) is True else {}
+        if not replay and not self.summaries:
             return messages
+        # Match by object identity after retries remove complete turns.
+        self._prompt_summaries.clear()
         prompt = []
         index = 0
         for message in messages:
             if message["role"] != "system":
-                items = self.replay_items.get(str(index))
+                items = replay.get(str(index))
                 if items:
                     message = {**message, REPLAY_ITEMS_KEY: items}
+                elif index in self.summaries and message["role"] == "assistant" and not message.get("tool_calls"):
+                    self._prompt_summaries[id(message)] = self.summaries[index]
                 index += 1
             prompt.append(message)
         return prompt

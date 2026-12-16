@@ -10,6 +10,7 @@ from uuid import uuid4
 
 from inquiry_loop.auto_compaction import manual_plan
 from inquiry_loop.cancellation import RequestCancelled
+from inquiry_loop.history_summaries import prepare_summaries
 from inquiry_loop.response_types import RunContext, RunResult, RunStatus
 
 from inquiry_loop.paths import STATE_DIR
@@ -174,6 +175,20 @@ class SessionStore:
             self.db.execute('DELETE FROM runs')
             return self.db.execute('DELETE FROM sessions').rowcount
 
+    def history_summaries(self, sid):
+        # Optional cache, independent of the authoritative session checkpoint.
+        with self.db:
+            self.db.execute("""CREATE TABLE IF NOT EXISTS history_summaries (
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                message_index INTEGER NOT NULL, source_hash TEXT NOT NULL, summary TEXT NOT NULL,
+                PRIMARY KEY(session_id, message_index))""")
+        return {(row["message_index"], row["source_hash"]): row["summary"] for row in self.db.execute(
+            "SELECT message_index, source_hash, summary FROM history_summaries WHERE session_id=?", (sid,))}
+
+    def save_history_summary(self, sid, index, key, note):
+        with self.db:
+            self.db.execute("INSERT OR REPLACE INTO history_summaries VALUES(?,?,?,?)", (sid, index, key, note))
+
     def start_run(self, sid, request):
         rid = uuid4().hex
         stamp = now()
@@ -309,6 +324,9 @@ class SessionRunner:
         answer, error = '', None
         try:
             context.check_cancelled()
+            if self.mode in ("chat", "code") and self.backend != "stub":
+                max_steps -= prepare_summaries(self.store, self.sid, model, context, metrics, max_steps)
+                context.check_cancelled()
             answer = run_fn(request, model, max_steps=max_steps, metrics=metrics, context=context)
         except RequestCancelled:
             context.status = RunStatus.INTERRUPTED
@@ -342,13 +360,16 @@ class SessionRunner:
             rate = f'{rate:.2f}' if rate is not None else 'N/A'
             lines.append(f"{run['id']} [{run['status']}] {elapsed}, tokens/s={rate}, "
                          f"kind={stats.get('speed_kind') or 'unknown'}, model calls={stats.get('calls', 0)}")
+            if stats.get("summary_status"):
+                lines.append(f"  History summaries · {stats['summary_status']}")
             for index, attempt in enumerate(stats.get("attempts", []), 1):
                 prompt = attempt.get("prompt_tokens")
                 generated = attempt.get("completion_tokens")
                 reason = attempt.get("cause")
-                if prompt is not None or generated is not None or reason:
+                if prompt is not None or generated is not None or reason or attempt.get("history_summary"):
                     lines.append(f"  Attempt {index} · prompt {prompt if prompt is not None else 'unknown'}"
                                  f" · generated {generated if generated is not None else 'unknown'}"
                                  + (f" · reasoning {attempt['reasoning_tokens']}" if "reasoning_tokens" in attempt else "")
+                                 + (" · history summary" if attempt.get("history_summary") else "")
                                  + (f" · limit {reason}" if reason else ""))
         return '\n'.join(lines)

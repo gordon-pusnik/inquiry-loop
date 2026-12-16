@@ -79,6 +79,18 @@ class LlamaTests(unittest.TestCase):
         self.completions.append(payload)
         return self.replies.pop(0)
 
+    def test_summary_cap_only_applies_to_one_call(self):
+        model = LlamaModel(model_path=self.model_path, tool_schemas=agent.TOOL_SCHEMAS)
+        self.addCleanup(model.close)
+        self.replies = [completion("Note."), completion("Answer.")]
+        messages = [{"role": "user", "content": "Test"}]
+        model.respond(messages, allow_tools=False, output_limit=192)
+        model.respond(messages)
+        self.assertEqual(self.completions[0]["max_tokens"], 192)
+        self.assertNotIn("tools", self.completions[0])
+        self.assertEqual(self.completions[1]["max_tokens"], model.max_tokens)
+        self.assertIn("tools", self.completions[1])
+
     def test_cli_image_with_configured_projector(self):
         from PIL import Image
 

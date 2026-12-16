@@ -64,7 +64,9 @@ class OpenAIModel:
             for model_prefix in ("gpt-4", "o1", "o3")
         )
 
-    def respond(self, messages, *, allow_tools=True, retry_timeout=None, **completion_options):
+    def respond(self, messages, *, allow_tools=True, retry_timeout=None, output_limit=None, **completion_options):
+        if output_limit is not None:
+            completion_options["max_completion_tokens"] = output_limit
         if retry_timeout is not None:
             completion_options["timeout"] = retry_timeout
         self.last_stats = {}

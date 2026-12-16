@@ -93,9 +93,15 @@ def manual_plan(history, through):
                           "Full history retained. Use /compact off to undo manual compaction.")
 
 
-def prepare_prompt(messages, model, *, allow_tools, continuation, selection, manual_keep=None):
+def prepare_prompt(messages, model, *, allow_tools, continuation, selection, manual_keep=None, summaries=None):
     """Tighten older excerpts in stages. Reuse the same selection for an answer continuation."""
     prompt = manual_prompt(messages, manual_keep, continuation=continuation)
+    if summaries:
+        # Start from the full transcript so savings include summaries and tighter excerpts can still win.
+        for index, message in enumerate(messages):
+            note = summaries.get(id(message))
+            if note and prompt[index] is not message and len(note) < _text_length(prompt[index]):
+                prompt[index] = {**message, "content": note}
     if os.environ.get("INQUIRY_AUTO_COMPACT", "false").lower() != "true":
         return prompt, None
     if not compaction_enabled():

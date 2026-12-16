@@ -64,11 +64,13 @@ class OpenAIResponsesModel:
         self.client = OpenAI()
         self.recovery_timeout = getattr(getattr(self.client, "timeout", None), "read", None)
 
-    def respond(self, messages, *, allow_tools=True, retry_timeout=None):
+    def respond(self, messages, *, allow_tools=True, retry_timeout=None, output_limit=None):
         self.last_stats = {}
         started = time.perf_counter()
         tool_options = {"tools": self.tools, "parallel_tool_calls": False} if allow_tools and self.tools else {}
         options = {"timeout": retry_timeout} if retry_timeout is not None else {}
+        if output_limit is not None:
+            options["max_output_tokens"] = output_limit
         response = create_completion(self.client.responses.create,
             model=self.model, input=_input_items(messages), store=False,
             reasoning={"effort": self.reasoning_effort}, include=["reasoning.encrypted_content"],
