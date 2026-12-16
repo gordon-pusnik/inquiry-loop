@@ -30,9 +30,9 @@ class InteractiveTests(unittest.TestCase):
               contextlib.redirect_stdout(io.StringIO()) as output):
             cli.run_interactive(ReusableModel(), backend="stub")
         entries = [line.split(":", 1)[0] for line in output.getvalue().splitlines() if line.startswith("/")]
-        self.assertEqual(entries[-10:], [
+        self.assertEqual(entries[-11:], [
             "/chat", "/code", "/research [off|shadow [threshold]|enforce [threshold]]",
-            "/new", "/sessions", '/session ID rename "TITLE"', "/session delete ID|all", "/resume ID", "/stats [ID]", "/quit",
+            "/new", "/compact [off]", "/sessions", '/session ID rename "TITLE"', "/session delete ID|all", "/resume ID", "/stats [ID]", "/quit",
         ])
 
     def test_load_once_fresh_tasks_and_separate_timing(self):

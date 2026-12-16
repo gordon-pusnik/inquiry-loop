@@ -237,7 +237,7 @@ class SessionTests(unittest.TestCase):
             db.execute('INSERT INTO events VALUES(?,?,?,?,?)',
                        (1, 'legacy-run', 'date', 'run_finished', '{}'))
         with contextlib.closing(SessionStore(path)) as migrated:
-            self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 4)
+            self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 5)
             runner = SessionRunner(migrated, 'mlx', 'test-model', 'legacy-session')
             self.assertEqual(runner.mode, 'code')
             self.assertEqual(json.loads(migrated.get_session(runner.sid)['history_json']), checkpoint)
@@ -375,6 +375,67 @@ class SessionTests(unittest.TestCase):
         self.assertLessEqual(len(model.histories[1][2]["content"]), 256)
         self.assertEqual(output.getvalue().count("Auto-compaction · estimated prompt"), 1)
         self.assertIn("above target (800)", output.getvalue())
+
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="false", INQUIRY_AUTO_COMPACT="false",
+                INQUIRY_COMPACT_KEEP_TURNS="2", INQUIRY_HISTORY_PREVIEW_CHARS="1024")
+    def test_manual_compaction_is_reversible_and_survives_resume_without_replaying_tools(self):
+        answer = "earlier answer " * 100
+        model = Model([ModelResponse([], answer)] * 3)
+        commands = ["First", "Second", "Third", "/compact", "/compact", "/status", "/quit"]
+        with (patch("inquiry_loop.cli.create_model", return_value=model),
+              patch("builtins.input", side_effect=commands), contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["--llm=mlx", "--interactive", "--db", str(self.path)]), 0)
+        self.assertEqual(len(model.histories), 3)
+        self.assertIn("Compacted context · estimated history", output.getvalue())
+        self.assertIn("Already compacted", output.getvalue())
+        self.assertIn("Manual compaction through turn 1", output.getvalue())
+        session, = self.store.list_sessions()
+        sid = session["id"]
+        self.assertEqual(len(self.store.runs(sid)), 3)
+        self.assertEqual(self.store.get_session(sid)["compact_through"], 1)
+        resumed = Model()
+        with (patch("inquiry_loop.cli.create_model", return_value=resumed),
+              patch("builtins.input", side_effect=["Fourth", "Fifth", "/compact off", "Sixth", "/quit"]),
+              contextlib.redirect_stdout(io.StringIO())):
+            cli.main(["--llm=mlx", "--interactive", "--db", str(self.path), "--resume", sid])
+        self.assertEqual(len(resumed.histories), 3)
+        for prompt in resumed.histories[:2]:
+            self.assertEqual(prompt[1]["content"], "First")
+            self.assertLessEqual(len(prompt[2]["content"]), 256)
+            self.assertEqual(prompt[4]["content"], answer)
+            self.assertEqual(prompt[6]["content"], answer)
+        self.assertEqual(resumed.histories[2][2]["content"], answer)
+        self.assertEqual(self.store.get_session(sid)["compact_through"], 0)
+
+    @patch.dict(os.environ, INQUIRY_COMPACT_KEEP_TURNS="2")
+    def test_compact_ineligible_and_busy_sessions(self):
+        with self.assertRaisesRegex(ValueError, "Usage"):
+            self.runner.compact(Model(), ["invalid"])
+        with self.assertRaisesRegex(ValueError, "Start or resume"):
+            self.runner.compact(Model(), [])
+        self.run_task()
+        with self.store.session_lock(self.runner.sid), self.assertRaisesRegex(ValueError, "running"):
+            self.runner.compact(Model(), [])
+        self.assertIn("Nothing to compact", self.runner.compact(Model(), []))
+        self.assertEqual(self.store.get_session(self.runner.sid)["compact_through"], 0)
+        self.runner.mode = "research"
+        with self.assertRaisesRegex(ValueError, "standalone"):
+            self.runner.compact(Model(), [])
+
+    def test_v4_upgrade_keeps_session_and_replay_data(self):
+        path = Path(self.directory.name) / "v4.sqlite3"
+        with contextlib.closing(sqlite3.connect(path)) as db, db:
+            db.executescript("""
+                CREATE TABLE sessions (id TEXT PRIMARY KEY, history_json TEXT, replay_items_json TEXT,
+                                       mode TEXT, title_customized INTEGER);
+                INSERT INTO sessions VALUES('abc', '[]', '{"1":[]}', 'code', 0);
+                PRAGMA user_version=4;
+            """)
+        with contextlib.closing(SessionStore(path)) as store:
+            session = store.get_session("abc")
+            self.assertEqual(session["compact_through"], 0)
+            self.assertEqual(session["history_json"], "[]")
+            self.assertEqual(session["replay_items_json"], '{"1":[]}')
 
     def test_cli_commands_and_continuing_history(self):
         model = Model()

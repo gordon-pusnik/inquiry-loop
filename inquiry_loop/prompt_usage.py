@@ -106,9 +106,9 @@ def _completed_turns(messages, continuation):
     return list(zip(starts[:count], starts[1:count + 1]))
 
 
-def compact_observations(messages, *, continuation=False, tighter=None):
+def compact_observations(messages, *, continuation=False, tighter=None, manual=False):
     """Shorten completed answers and tool exchanges in a prompt-only copy."""
-    if not compaction_enabled():
+    if not manual and not compaction_enabled():
         return messages
     # One Responses replay item list can cover several assistant/tool pairs.
     replay_ids = {item.get("call_id") for message in messages for item in message.get("_replay_items") or []
@@ -239,7 +239,7 @@ def prompt_estimates(original, prompt, omitted=0, *, continuation=False):
             else:
                 previews += 1
                 preview_saved += reduction
-    return {"compaction_enabled": compaction_enabled(),
+    return {"compaction_enabled": compaction_enabled() or bool(saved or history_saved),
             "estimated_tokens": {key: (value + 3) // 4 for key, value in lengths.items()},
             "estimated_arguments_by_tool": {key: (value + 3) // 4 for key, value in by_tool.items()},
             "writes_compacted": writes, "older_observations_compacted": previews,

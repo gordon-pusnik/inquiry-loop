@@ -8,6 +8,7 @@ import sqlite3
 import time
 from uuid import uuid4
 
+from inquiry_loop.auto_compaction import manual_plan
 from inquiry_loop.cancellation import RequestCancelled
 from inquiry_loop.response_types import RunContext, RunResult, RunStatus
 
@@ -50,7 +51,7 @@ class SessionStore:
                 title TEXT NOT NULL, backend TEXT NOT NULL, model TEXT NOT NULL,
                 cwd TEXT NOT NULL, history_json TEXT NOT NULL DEFAULT '[]',
                 mode TEXT NOT NULL DEFAULT 'code', replay_items_json TEXT NOT NULL DEFAULT '{}',
-                title_customized INTEGER NOT NULL DEFAULT 0);
+                title_customized INTEGER NOT NULL DEFAULT 0, compact_through INTEGER NOT NULL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS runs (
                 id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
                 status TEXT NOT NULL, request TEXT NOT NULL, started_at TEXT NOT NULL,
@@ -61,12 +62,12 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS runs_session ON runs(session_id, started_at);
             CREATE INDEX IF NOT EXISTS events_run ON events(run_id, id);
         '''
-        if self.db.execute('PRAGMA user_version').fetchone()[0] == 4:
+        if self.db.execute('PRAGMA user_version').fetchone()[0] == 5:
             return
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             version = self.db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2, 3, 4):
+            if version not in (0, 1, 2, 3, 4, 5):
                 raise ValueError(f'Unsupported session database schema: {version}')
             if version == 0:
                 for statement in schema.strip().rstrip(';').split(';'):
@@ -78,7 +79,9 @@ class SessionStore:
                 self.db.execute("ALTER TABLE sessions ADD COLUMN replay_items_json TEXT NOT NULL DEFAULT '{}'")
             if 'title_customized' not in columns:
                 self.db.execute('ALTER TABLE sessions ADD COLUMN title_customized INTEGER NOT NULL DEFAULT 0')
-            self.db.execute('PRAGMA user_version=4')
+            if 'compact_through' not in columns:
+                self.db.execute('ALTER TABLE sessions ADD COLUMN compact_through INTEGER NOT NULL DEFAULT 0')
+            self.db.execute('PRAGMA user_version=5')
 
     @contextmanager
     def session_lock(self, sid):
@@ -248,6 +251,26 @@ class SessionRunner:
         self.mode = session['mode']
         return self.sid
 
+    def compact(self, model, args):
+        if args not in ([], ["off"]):
+            raise ValueError("Usage: /compact [off]")
+        if self.mode == "research":
+            raise ValueError("Research questions are standalone. Use /compact in Chat or Code.")
+        if not self.sid:
+            raise ValueError("Start or resume a saved conversation before using /compact.")
+        with self.store.session_lock(self.sid), self.store.db:
+            session = self.store.get_session(self.sid)
+            through = session["compact_through"]
+            if args:
+                boundary, notice = 0, "Manual compaction cleared. Configured automatic settings still apply."
+            else:
+                context = RunContext(replay_items=json.loads(session["replay_items_json"]), budget=None)
+                history = context.model_messages(model, json.loads(session["history_json"]))
+                boundary, notice = manual_plan(history, through)
+            if boundary != through:
+                self.store.db.execute("UPDATE sessions SET compact_through=? WHERE id=?", (boundary, self.sid))
+            return notice
+
     def run(self, request, model, run_fn, metrics, max_steps, *, run_settings=None, on_event=None, cancellation=None):
         if self.sid is None:
             self.new()
@@ -265,6 +288,10 @@ class SessionRunner:
         context = RunContext(previous_messages=json.loads(session['history_json']),
                              replay_items=json.loads(session['replay_items_json']),
                              emit=emit, cancellation=cancellation)
+        if session["compact_through"]:
+            # Count from the end so retries dropping older turns cannot compact a newer one.
+            total = sum(m["role"] == "user" for m in context.previous_messages)
+            context.manual_keep = max(0, total - session["compact_through"])
         rid = self.store.start_run(self.sid, request)
         settings = {name: getattr(model, name) for name in (
             'max_tokens', 'max_context_tokens', 'prefill_step_size', 'enable_thinking', 'reasoning_budget',

@@ -97,6 +97,18 @@ The CLI and web Activity show estimated prompt size before and after this pass. 
 
 **Above target** means the pass ran out of eligible reductions. The request proceeds with the existing backend limits and recovery policy. If the window is unknown or settings are invalid, the app reports why the extra pass was skipped. Use `0 < INQUIRY_COMPACT_TARGET < INQUIRY_COMPACT_THRESHOLD <= 1` and a nonnegative integer for recent turns. Set `INQUIRY_AUTO_COMPACT=false` to keep ordinary compaction alone.
 
+### Manual context compaction
+
+Enter `/compact` in a saved Chat or Code session to shorten older context immediately. It works without enabling either automatic setting and does not require a known context window. The command makes no model calls, runs no tools and creates no conversation turn. Research questions and requests with `--no-trace` have no reusable context to compact.
+
+The command protects all user messages and the latest `INQUIRY_COMPACT_KEEP_TURNS` completed turns (four by default). It applies the strongest available excerpt settings to eligible older turns, including answer previews of up to 256 characters and text observation previews of up to 128 characters. It respects disabled preview types and preserves native replay items. The same checks for successful writes and duplicate observations still apply.
+
+The result shows estimated history tokens before and after the manual change. These estimates exclude the next request, system prompt and tool definitions. They include ordinary compaction when configured and precede any threshold-based pass. If no eligible reduction remains, the command leaves the session unchanged.
+
+- `/status` shows the last turn covered by manual compaction. The setting follows the session through restarts and `/resume`. Newer turns stay outside the manual selection until you run `/compact` again.
+- `/compact off` clears the manual selection. Configured ordinary and automatic compaction continue to apply. `/new` starts a separate conversation.
+- The session database stores only the last selected turn number alongside the full checkpoint. Opening a session database upgrades it to schema version 5. Earlier builds that only support version 4 cannot open the upgraded database.
+
 ### Prompt breakdown
 
 The CLI and web token summaries split estimated text tokens by source, even with compaction off. Each estimate covers the latest attempt after history omissions and prompt compaction.
@@ -272,6 +284,7 @@ Use the Left and Right arrow keys to move within a question before submitting it
 | `/session delete ID` | Delete one saved session by full ID or unique prefix, including its runs and trace events. |
 | `/session delete all` | Delete every saved session and its traces from the current database. |
 | `/resume ID` | Restore a completed conversation checkpoint using a full session ID or unique prefix. |
+| `/compact [off]` | [Shorten older context](#manual-context-compaction) for the active saved Chat or Code session, or clear the manual selection. |
 | `/stats [ID]` | Inspect run statuses, durations, model calls, and token throughput. |
 | `/help` | List interactive commands, one entry per line. |
 | `/quit` | Exit the interactive session. |

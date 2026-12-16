@@ -56,7 +56,7 @@ def _print_recovery_status():
     print(f"Token recovery: {status['label']} · {status['detail']}")
 
 
-def _print_model_status(models, mode, research_settings):
+def _print_model_status(models, mode, research_settings, runner=None):
     _print_recovery_status()
     if models.model is None:
         print('No active model. Choose an engine with /model.')
@@ -70,6 +70,8 @@ def _print_model_status(models, mode, research_settings):
     mode_label = f"research ({_research_evidence_label(research_settings)})" if mode == 'research' else mode
     print(f'Mode: {mode_label}')
     _print_reasoning_effort(models)
+    if runner and runner.sid and (through := runner.store.get_session(runner.sid)["compact_through"]):
+        print(f"Manual compaction through turn {through}. Use /compact off to undo.")
 
 
 def _print_reasoning_effort(models):
@@ -139,7 +141,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
     if runner is None:
         print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /help, /quit. Each task starts fresh (tracing disabled).")
     else:
-        print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /sessions, /session delete ID|all, /resume ID, /stats [ID], /help, /quit.")
+        print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /compact, /sessions, /session delete ID|all, /resume ID, /stats [ID], /help, /quit.")
         if runner.sid:
             print(f"Resumed session {runner.sid}; enter a new request to continue. No tools were replayed.")
     if models.backend == "stub":  # Inference backends already loaded .env at initialization.
@@ -212,6 +214,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                         print('/code: general agent with tools')
                         print('/research [off|shadow [threshold]|enforce [threshold]]: switch to research')
                         print('/new: start a fresh conversation in Code mode and save it on the first request')
+                        print('/compact [off]: shorten older context for this session or undo manual compaction')
                         print('/sessions: list saved sessions')
                         print('/session ID rename "TITLE": rename a saved session')
                         print('/session delete ID|all: delete a saved session or all saved sessions')
@@ -244,7 +247,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                     if command == '/status':
                         if arguments:
                             raise ValueError('Usage: /status')
-                        _print_model_status(models, mode, research_settings)
+                        _print_model_status(models, mode, research_settings, runner)
                         continue
                     if command == '/effort':
                         if arguments:
@@ -291,7 +294,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                                 _switch_model(models, args, listed_models, strata_options=strata_options)
                         finally:
                             runner = select_runner()
-                        _print_model_status(models, mode, research_settings)
+                        _print_model_status(models, mode, research_settings, runner)
                         continue
                     if command in ('/chat', '/code'):
                         if arguments:
@@ -333,7 +336,11 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                         continue
                     if store is None:
                         raise ValueError('Session commands require tracing; restart without --no-trace.')
-                    if command == '/sessions':
+                    if command == '/compact':
+                        if runner is None:
+                            raise ValueError("Start or resume a saved conversation before using /compact.")
+                        print(runner.compact(models.model, arguments))
+                    elif command == '/sessions':
                         if arguments:
                             raise ValueError('Use /sessions to list or /session delete ID|all to delete.')
                         sessions = store.list_sessions()

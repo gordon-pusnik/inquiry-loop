@@ -36,6 +36,8 @@
           <p id="mode-description">Conversation with the selected model.</p></div>
         <div class="workhead-actions">
           <label class="tool-call-setting"><input id="show-tool-calls" type="checkbox" aria-controls="results" checked> Show tool calls</label>
+          <button id="compact-context" data-command="/compact" title="Shorten older context for future prompts. Saved messages stay intact." hidden>Compact context</button>
+          <button id="undo-compact" data-command="/compact off" hidden>Undo manual compaction</button>
           <button data-command="/status">Refresh status</button>
         </div>
       </div>

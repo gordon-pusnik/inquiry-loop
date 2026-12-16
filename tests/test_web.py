@@ -460,6 +460,40 @@ class WebTests(unittest.TestCase):
         self.assertIsNone(self.state(untraced)["session"])
         self.assertFalse(self.state(untraced)["tracing"])
 
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_AUTO_COMPACT="true",
+                INQUIRY_CONTEXT_LIMIT="32768", INQUIRY_COMPACT_KEEP_TURNS="0",
+                INQUIRY_HISTORY_PREVIEW_CHARS="1024", INQUIRY_OBSERVATION_PREVIEW_CHARS="1024")
+    def test_manual_compaction_below_threshold_preserves_code_history(self):
+        contents = "sample " * 200
+        (self.workspace / "agent.py").write_text(contents)
+        call = {"id": "read", "function": {"name": "read_file", "arguments": '{"path":"agent.py"}'}}
+        model = SimpleNamespace(model="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelResponse([call], ""), ModelResponse([], "Read."), ModelResponse([], "Done.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=self.db, backend="openai")
+            self.assertIn('data-command="/compact"', client.get("/").text)
+            self.run_command("/code", client=client)
+            self.run_command("Inspect", client=client)
+            sid = self.state(client)["session"]
+            with closing(SessionStore(self.db)) as store:
+                original = store.get_session(sid)
+                notice, = self.run_command("/compact", client=client)
+                self.assertEqual(notice["kind"], "notice")
+                self.assertIn("estimated history", notice["payload"]["message"])
+                self.assertEqual(self.state(client)["compact_through"], 1)
+                self.assertEqual(model.respond.call_count, 2)
+                self.assertEqual(len(store.runs(sid)), 1)
+                saved = store.get_session(sid)
+                for key in ("history_json", "replay_items_json"):
+                    self.assertEqual(original[key], saved[key])
+            self.run_command("Continue", client=client)
+            result, = [m for m in model.respond.call_args.args[0] if m["role"] == "tool"]
+            self.assertEqual(result["tool_call_id"], "read")
+            self.assertIn("partial_preview", json.loads(result["content"]))
+            self.run_command("/compact off", client=client)
+            self.assertEqual(self.state(client)["compact_through"], 0)
+            self.assertEqual(model.respond.call_count, 3)
+
     def test_web_session_rename_updates_the_sidebar_and_persists_the_title(self):
         self.assertIn('id="rename-session"', self.client.get("/").text)
         self.run_command("Original question")

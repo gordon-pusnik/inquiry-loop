@@ -39,6 +39,7 @@ HELP = [
     ("/search [--mlx|--gguf] TERM", "Find Hugging Face models"),
     ("/download OWNER/REPO [FILENAME]", "Download to the local cache"),
     ("/status", "View model and mode"),
+    ("/compact [off]", "Shorten older context for this session or undo manual compaction"),
     ("/new", "Start a fresh conversation"),
     ("/sessions", "List saved sessions"),
     ('/session ID rename "TITLE"', "Rename a saved session"),
@@ -118,9 +119,12 @@ class Controller:
             label = str(model.model_path)
         revision = _snapshot_root(Path(label)) if label and backend in {"mlx", "llama"} else None
         history = self.volatile
+        through = 0
         if runner is not None and runner.sid:
             try:
-                history = json.loads(self.store.get_session(runner.sid)["history_json"])
+                session = self.store.get_session(runner.sid)
+                history = json.loads(session["history_json"])
+                through = session["compact_through"]
             except ValueError:
                 runner.sid = None
             else:
@@ -132,7 +136,7 @@ class Controller:
                         if checks:
                             answer["evidence_checks"] = [format_evidence_check(check) for check in checks]
         return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
-                "recovery": recovery_status(),
+                "recovery": recovery_status(), "compact_through": through,
                 "revision": revision.name if revision else None, "host": self.host,
                 "accepts_images": accepts_images(model) if model is not None else None,
                 "workspace": str(self.workspace) if self.workspace else None,
@@ -286,7 +290,11 @@ class Controller:
         if self.store is None:
             raise ValueError("Session commands require tracing.")
         runner = self._runner()
-        if command == "/sessions" and not args:
+        if command == "/compact":
+            if runner is None:
+                raise ValueError("Start or resume a saved conversation before using /compact.")
+            emit("notice", {"message": runner.compact(self.models.model, args)})
+        elif command == "/sessions" and not args:
             emit("sessions", {"items": self.store.list_sessions()})
         elif command == "/session" and len(args) == 3 and args[1] == "rename":
             sid, title = self.store.rename_session(args[0], args[2])
@@ -430,7 +438,7 @@ class Controller:
             if downloaded:
                 backend, path = downloaded
                 emit("download", {"backend": backend, "path": str(path)})
-        elif command in {"/sessions", "/session", "/resume", "/stats"}:
+        elif command in {"/sessions", "/session", "/resume", "/stats", "/compact"}:
             self._sessions(command, args, emit)
         else:
             raise ValueError("Unknown command or arguments. Use /help for available commands.")

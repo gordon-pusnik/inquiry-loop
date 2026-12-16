@@ -1,4 +1,4 @@
-"""Optional preflight for already compacted prompts. Never call a model or change a backend limit."""
+"""Manual and threshold-based prompt compaction without inference or backend limit changes."""
 import json
 import os
 
@@ -48,9 +48,54 @@ def _tighten(messages, prompt, keep, excess, selection):
                     return
 
 
-def prepare_prompt(messages, model, *, allow_tools, continuation, selection):
+def manual_prompt(messages, protected, *, continuation=False):
+    """Apply a saved manual boundary only to the older completed prefix."""
+    baseline = compact_observations(messages, continuation=continuation)
+    if protected is None:
+        return baseline
+    turns = _completed_turns(messages, continuation)
+    if len(turns) <= protected:
+        return baseline
+    prompt = list(baseline)
+    trial = compact_observations(messages, continuation=continuation, tighter=256, manual=True)
+    stop = turns[len(turns) - protected - 1][1]
+    for index in range(turns[0][0], stop):
+        if trial[index] is not prompt[index] and _message_cost(trial[index]) < _message_cost(prompt[index]):
+            prompt[index] = trial[index]
+    return prompt
+
+
+def manual_plan(history, through):
+    """Compare history alone, without inventing a future request or including tool schemas."""
+    try:
+        keep = int(os.environ.get("INQUIRY_COMPACT_KEEP_TURNS", "4"))
+        if keep < 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError("INQUIRY_COMPACT_KEEP_TURNS must be a nonnegative integer.") from None
+    # The empty delimiter lets the shared validator check the final saved turn.
+    messages = [*history, {"role": "user", "content": ""}]
+    total = len(_completed_turns(messages, False))
+    if total != sum(m["role"] == "user" for m in history):
+        raise ValueError("Cannot compact an incomplete conversation.")
+    if total <= keep:
+        return through, f"Nothing to compact. Keeping the latest {keep} completed turns."
+    if through >= total - keep:
+        return through, "Already compacted through the eligible turns. No changes."
+    before = manual_prompt(messages, total - through if through else None)
+    after = manual_prompt(messages, keep)
+    old = estimate_prompt(before[:-1], None, False)
+    new = estimate_prompt(after[:-1], None, False)
+    if new >= old:
+        return through, f"No further reduction available. Estimated history {old:,} tokens."
+    return total - keep, (f"Compacted context · estimated history {old:,} → {new:,} tokens "
+                          f"(~{old - new:,} saved) · latest {keep} turns protected. "
+                          "Full history retained. Use /compact off to undo manual compaction.")
+
+
+def prepare_prompt(messages, model, *, allow_tools, continuation, selection, manual_keep=None):
     """Tighten older excerpts in stages. Reuse the same selection for an answer continuation."""
-    prompt = compact_observations(messages, continuation=continuation)
+    prompt = manual_prompt(messages, manual_keep, continuation=continuation)
     if os.environ.get("INQUIRY_AUTO_COMPACT", "false").lower() != "true":
         return prompt, None
     if not compaction_enabled():

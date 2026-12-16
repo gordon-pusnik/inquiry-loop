@@ -267,6 +267,7 @@ function render(state, preserveThread = false) {
     Workspace: state.workspace || "Unconfigured",
     Effort: state.effort || "Unavailable",
     "Token recovery": state.recovery?.detail,
+    "Manual compaction": state.compact_through ? "Through turn " + state.compact_through : null,
     Tracing: state.tracing ? "On" : "Off",
   };
   const status = get("status");
@@ -274,6 +275,9 @@ function render(state, preserveThread = false) {
   for (const [label, value] of Object.entries(fields)) {
     if (value) status.append(node("dt", label), node("dd", value));
   }
+  const canCompact = state.tracing && state.session && state.mode !== "research";
+  get("compact-context").hidden = !canCompact;
+  get("undo-compact").hidden = !canCompact || !state.compact_through;
   const recovery = get("token-recovery");
   recovery.hidden = !state.recovery;
   if (state.recovery) {

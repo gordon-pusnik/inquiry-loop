@@ -249,6 +249,15 @@ const view = {mode: 'chat', backend: 'openai', accepts_images: true, sessions: [
 const getState = async () => ({ok: true, json: async () => ({state: view})});
 globalThis.fetch = getState;
 await eventSource.listeners.done();
+render({...view, tracing: true, session: "saved", compact_through: 2});
+assert.equal(get("compact-context").hidden, false);
+assert.equal(get("undo-compact").hidden, false);
+render({...view, tracing: true, session: "saved", compact_through: 0});
+assert.equal(get("undo-compact").hidden, true);
+render({...view, tracing: true, session: "saved", mode: "research"});
+assert.equal(get("compact-context").hidden, true);
+render(view);
+assert.equal(get("compact-context").hidden, true);
 for (const label of ["On", "Budget only", "Off", "Invalid settings"]) {
   render({...view, recovery: {label, detail: "Policy details"}});
   assert.equal(get("token-recovery").hidden, false);

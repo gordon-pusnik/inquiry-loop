@@ -156,6 +156,7 @@ class RunContext:
 
     budget: TokenBudget | None = field(default_factory=configured_budget)
     recovery_calls: int = field(default=0, init=False)
+    manual_keep: int | None = None
 
     def check_cancelled(self):
         if self.cancellation is not None:
@@ -230,7 +231,8 @@ class RunContext:
         while True:
             self.check_cancelled()
             prompt, preflight = prepare_prompt(messages, model, allow_tools=options.get("allow_tools", True),
-                                                continuation=continuation, selection=selection)
+                                                continuation=continuation, selection=selection,
+                                                manual_keep=self.manual_keep)
             if preflight and metrics is not None:
                 metrics.notify_preflight(preflight)
             self.check_cancelled()
