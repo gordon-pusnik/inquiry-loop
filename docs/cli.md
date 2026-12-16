@@ -6,6 +6,7 @@ Run these commands from the repository root. See the [Getting Started](../README
 
 | Setting | Used by |
 | --- | --- |
+| `INQUIRY_TOKEN_RECOVERY`, `INQUIRY_RECOVERY_CALLS`, `INQUIRY_TOKEN_MARGIN` | [Optional context budgeting](#context-budgeting) for CLI and web. Off by default. |
 | `OPENAI_API_KEY` | OpenAI model requests. `AGENT_MODEL` overrides the default `gpt-4o-mini`. |
 | `OPENAI_REASONING_EFFORT` | Initial reasoning effort for the supported OpenAI Responses models. Values are `low`, `medium`, `high`, and `max`. Defaults to `medium`. |
 | `LLAMA_MODEL_PATH` | Default local GGUF file for `--llm=llama`. `--model-path` overrides it for one run. |
@@ -25,6 +26,41 @@ Run these commands from the repository root. See the [Getting Started](../README
 | `TYPESAFE_API_KEY` | Jev evidence checks. `JEV_MODEL` selects a model version and defaults to `jev-latest`. |
 
 Set credentials in `.env` or in the environment. Existing environment variables take precedence. `.env` and the default `.agent/` trace directory are ignored by Git. Keep [`.env.example`](../.env.example) limited to placeholders.
+
+## Context budgeting
+
+To enable context budgeting, add these settings to the project’s `.env` and restart Inquiry Loop.
+
+```dotenv
+INQUIRY_TOKEN_RECOVERY=true
+INQUIRY_RECOVERY_CALLS=1
+INQUIRY_TOKEN_MARGIN=8
+```
+
+- **MLX and AirLLM** count the formatted prompt with the loaded tokenizer. They reserve the margin in tokens and lower the output cap only for that call. When even the minimum generation cannot fit, they remove the oldest complete turns until the prompt fits. MLX reserves space for an explicit reasoning budget and at least one answer token. If the current task still cannot fit, generation stops before inference. The summary shows both caps when they differ.
+- **Strata, llama.cpp and OpenAI** keep their normal output settings. After a confirmed context overflow, Inquiry Loop can retry once without complete prior turns. It keeps system instructions, the current request, attachments, tool calls and results. The retry uses the remaining step budget. Saved history stays intact, but the model cannot use omitted details on that request.
+- **Limits** apply across the whole request. Set `INQUIRY_RECOVERY_CALLS=0` to keep local budgeting and disable retries, including llama.cpp’s internal retries. Set `INQUIRY_TOKEN_RECOVERY=false` to restore the previous behavior, including llama.cpp’s own context retries. The margin accepts nonnegative integers and applies only to locally counted prompts.
+
+An output cap or an ambiguous length stop does not trigger a context retry. If there are no complete prior turns to remove, shorten the current input or request a smaller file range. Partial tool calls are never executed.
+
+### Interrupted answers
+
+The same opt-in setting enables answer recovery for Chat, Research synthesis and Code answers. Context, answer and tool recovery share **one extra model call per request**. Normal responses use no extra calls. Existing time and step limits still apply.
+
+- When a length stop leaves visible prose, Inquiry Loop keeps the original prompt and asks for just the ending with tools disabled. It sends up to the last 2,048 characters for continuity. MLX can shorten that excerpt further to fit. The output cap stays within the configured limit.
+- When the response has no usable text, a tool-free retry can request a concise answer from the original prompt. This can help if the model used its entire output budget for reasoning. The token report includes reasoning counts only when the backend supplies them.
+- Mixed tool responses, unfinished tool calls, AirLLM’s structured decisions and research planning do not use prose continuation. Research answers must still pass citation checks.
+- A successful continuation becomes one saved answer. An **Incomplete answer** is displayed temporarily if recovery cannot finish. Incomplete text and temporary instructions stay out of saved conversation history and traces. The one-shot CLI returns exit code 2 for an incomplete answer. Copy any useful partial text before leaving the session.
+
+Continuation can repeat or omit wording at the join. Inquiry Loop removes only clear overlaps. A smaller question can help when the server has too little room for the continuation prompt.
+
+### Interrupted tool calls
+
+In Code mode, `INQUIRY_TOKEN_RECOVERY=true` allows a retry when a backend identifies a tool call cut off by a token limit. Inquiry Loop discards the whole response, including any accompanying text and complete-looking calls. It requests one smaller operation using the original instructions and completed tool observations. For example, the model can request a narrower read or an exact replacement. It can also give a final answer.
+
+The retry needs an unused recovery call and room for a final answer within `--max-steps`. The replacement goes through validation and the same workspace restrictions. After recovery, Code accepts one tool call at a time. It rejects reused call IDs and matching writes or commands already completed in this request. The check compares normalized arguments and cannot detect every equivalent command. If a previous operation may have partially succeeded, inspect its effects before retrying manually.
+
+A second truncation cannot trigger another retry. Earlier successful edits remain on disk. A timeout, cancellation, refusal or unrelated malformed response does not trigger tool recovery. Strata, llama.cpp, MLX and both OpenAI APIs can identify interrupted calls. AirLLM discards incomplete JSON decisions because it cannot reliably distinguish tool fragments from partial answers.
 
 ## General agent
 
@@ -177,6 +213,10 @@ With `/tool_calls off`, tools continue to run and their events are saved when tr
 
 Each run’s timing summary starts with the selected backend (for example, `mlx processed request in …`) and reports elapsed time and tokens per second when available. Interactive mode reports model initialization separately. Local decode speed and API request throughput use different timing bases.
 
+The token summary shows the latest attempt’s prompt and generated tokens, output cap, context size and remaining space when available. Recovery attempts and omitted turns are counted across the request. A warning appears when the remaining space is smaller than the output cap. Future messages and tool results can use more space. Use `/stats` to inspect individual attempts in saved runs.
+
+A token stop can mean the output cap was reached or the context budget was exceeded. If the backend reports only a length stop, the cause can be unknown. Missing counts appear as `unknown`. The configured cap alone cannot tell you how many tokens were generated. Traces record counts and classifications in `model_token_limit` events and omit partial responses and tool arguments from those events.
+
 ### Compare a local model with OpenAI
 
 Start with `python3 agent.py --stub --interactive` to pick models from the prompt. Use the numbers shown by your cache listing. The OpenAI listing uses your project's configured endpoint and credentials. It shows the IDs available to that project. Individual models may support different modes or tools.
@@ -294,11 +334,9 @@ Both the CLI and web app pass `--metrics` to the private llama.cpp server automa
 
 Set `LLAMA_MODEL_PATH` in `.env` to omit `--model-path`. Saved sessions use the Hugging Face snapshot path for cached GGUFs and the resolved file path for other GGUFs. Older sessions keyed by the resolved file path can still be resumed with the corresponding model. Set `LLAMA_CONTEXT_SIZE` (default `8192`), `LLAMA_MAX_TOKENS` (default `2048`), `LLAMA_GPU_LAYERS` (default `999`, use `0` for CPU), or `LLAMA_TIMEOUT` (default `300` seconds) to suit the model and hardware.
 
-When a llama.cpp request runs out of context, Inquiry Loop retries with fewer complete prior conversation turns. It keeps the current request and its tool results together and reports how many turns it omitted. The full history stays in the saved session. If the current task alone exceeds the window, narrow the task or increase `LLAMA_CONTEXT_SIZE`.
+With the default policy, when a llama.cpp request runs out of context, Inquiry Loop retries with fewer complete prior conversation turns. It keeps the current request and its tool results together and reports how many turns it omitted. The full history stays in the saved session. If the current task alone exceeds the window, narrow the task or increase `LLAMA_CONTEXT_SIZE`.
 
 Set `LLAMA_REASONING_BUDGET=1024` in `.env` to cap thinking per completion on compatible models such as Gemma 4. Thinking uses part of `LLAMA_MAX_TOKENS`, so leave room for the answer. Set `0` to end thinking immediately or `-1` for unrestricted thinking within the overall output limit. Leaving the setting unset uses the server default. This requires a llama.cpp build with `--reasoning-budget`. Restart Inquiry Loop after changing `.env`. The run trace records the configured budget.
-
-When a llama.cpp model call ends at a token limit, the `model_token_limit` trace event records the final attempt's reported prompt and completion token counts and the configured output limit and context size. Counts the server did not report are stored as `null`.
 
 The llama.cpp equivalents of `MLX_MODEL`, `MLX_MAX_TOKENS`, and `MLX_MAX_CONTEXT_TOKENS` are `LLAMA_MODEL_PATH`, `LLAMA_MAX_TOKENS`, and `LLAMA_CONTEXT_SIZE`. For the Qwen3 30B Instruct-2507 model above, download the [Q4_K_M GGUF](https://huggingface.co/bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF/blob/main/Qwen_Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf) to the same Hugging Face cache as the MLX weights.
 

@@ -52,6 +52,23 @@ class OpenAIStreamTests(unittest.TestCase):
         self.create.side_effect = create
         return stream
 
+    def test_two_buffered_streams_produce_one_answer(self):
+        from inquiry_loop.actions import _run_chat
+        from inquiry_loop.response_types import RunContext
+        from inquiry_loop.token_budget import TokenBudget
+
+        first = self.set_stream(chunk("The total is ", finish="length"), chunk(usage=usage()))
+        second = self.set_stream(chunk("seven.", finish="stop"), chunk(usage=usage()))
+        self.create.side_effect = [first, second]
+        self.model.respond = self.model.respond_stream
+        events = []
+        context = RunContext(budget=TokenBudget(), emit=lambda name, data: events.append((name, data)))
+        answer = _run_chat("Sum", self.model, max_steps=2, metrics=None, context=context)
+        self.assertEqual(answer, "The total is seven.")
+        self.assertEqual([data["text"] for name, data in events if name == "model_response"], [answer])
+        first.close.assert_called_once()
+        second.close.assert_called_once()
+
     def test_stream_collects_text_usage_and_request_timings(self):
         stream = self.set_stream(
             chunk(model="resolved-version"),  # role-only
@@ -108,6 +125,25 @@ class OpenAIStreamTests(unittest.TestCase):
                 self.assertEqual(self.model.last_stats["ttft_seconds"], 1.5)
                 self.assertEqual(self.model.last_stats["generation_tokens"], 8)
                 stream.close.assert_called_once_with()
+
+    def test_explicit_context_rejection_hides_server_payload(self):
+        error = RuntimeError("private server details")
+        error.code = "context_length_exceeded"
+        self.model.client.chat.completions.create.side_effect = error
+        with self.assertRaises(ValueError) as caught:
+            self.model.respond([], max_completion_tokens=32)
+        self.assertEqual(caught.exception.cause, "context")
+        self.assertEqual(caught.exception.token_usage["max_tokens"], 32)
+        self.assertNotIn("private", str(caught.exception))
+
+    def test_length_with_tool_delta_includes_trailing_usage(self):
+        self.set_stream(chunk("private", tool_calls=[SimpleNamespace(index=0)], finish="length"),
+                        chunk(usage=usage()))
+        with self.assertRaises(ValueError) as caught:
+            self.model.respond_stream([], max_completion_tokens=8)
+        self.assertEqual(caught.exception.response_kind, "mixed")
+        self.assertEqual(caught.exception.token_usage["completion_tokens"], 8)
+        self.assertIsNone(caught.exception.partial_text)
 
     def test_rejects_unsuccessful_finishes_but_keeps_final_usage(self):
         for finish, message in (("length", "output-token limit"),

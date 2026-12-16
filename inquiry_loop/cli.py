@@ -20,8 +20,13 @@ from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.interactive_models import InteractiveModels, close_model
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.attachments import clipboard_image, file_image
-from inquiry_loop.response_types import RunStatus, accepts_images
+from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
 from inquiry_loop.session_store import DEFAULT_DB, SessionRunner, SessionStore
+
+
+def _print_token_usage(metrics):
+    if summary := metrics.token_summary():
+        print(summary)
 
 
 def _print_run_output(answer, evidence_checks, metrics, elapsed, backend):
@@ -36,6 +41,7 @@ def _print_run_output(answer, evidence_checks, metrics, elapsed, backend):
 
         for judgment in evidence_checks:
             print(f"\n{format_evidence_check(judgment)}")
+    _print_token_usage(metrics)
     print(metrics.summary(elapsed, backend))
 
 
@@ -370,7 +376,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                 continue
             if isinstance(models.model, StubModel):
                 models.model.i = 0
-            metrics = RequestMetrics()
+            metrics = RequestMetrics(warn=print)
             evidence_checks.clear()
             started = time.perf_counter()
             try:
@@ -395,11 +401,13 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                         print(f'Session {runner.sid}')
                     print(f'Run {result.run_id} [{result.status.value}]')
                     if result.error:
+                        _print_token_usage(metrics)
                         print(f'Error: {result.error}')
                         continue
                     answer = result.answer
                 elapsed = time.perf_counter() - started
             except Exception as exc:
+                _print_token_usage(metrics)
                 print(f"Error: {exc}")
                 continue
             _print_run_output(answer, evidence_checks, metrics, elapsed, models.backend)
@@ -477,7 +485,7 @@ def main(argv=None) -> int:
     model = None
     store = None
     started = time.perf_counter()
-    metrics = RequestMetrics()
+    metrics = RequestMetrics(warn=print)
     evidence_checks = []
     try:
         run_fn = _code_workflow(args.dev_image, None if args.no_trace else args.db)
@@ -524,22 +532,27 @@ def main(argv=None) -> int:
             if attachment is not None:
                 run_fn = partial(run_fn, user_image=attachment.url)
             if runner is None:
-                answer = run_fn(request, model, max_steps=args.max_steps, metrics=metrics)
+                context = RunContext()
+                answer = run_fn(request, model, max_steps=args.max_steps, metrics=metrics, context=context)
             else:
                 result = runner.run(request, model, run_fn, metrics, args.max_steps, run_settings=run_settings)
                 print(f'Session {result.session_id}; run {result.run_id} [{result.status.value}]')
                 if result.error:
+                    _print_token_usage(metrics)
                     print(f'Error: {result.error}')
                     return 1
                 answer = result.answer
             elapsed = time.perf_counter() - started
             _print_run_output(answer, evidence_checks, metrics, elapsed, backend)
+            if runner is None and context.status == RunStatus.INCOMPLETE:
+                return 2
             if runner is not None and result.status != RunStatus.COMPLETED:
                 return 2
     except KeyboardInterrupt:
         print("\nInterrupted.")
         return 130
     except (ImportError, RuntimeError, ValueError, OSError, sqlite3.Error) as exc:
+        _print_token_usage(metrics)
         parser.exit(1, f"Error: {exc}\n")
     finally:
         try:

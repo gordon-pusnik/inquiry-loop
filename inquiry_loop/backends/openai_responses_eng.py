@@ -4,7 +4,8 @@ import json
 import os
 import time
 
-from inquiry_loop.response_types import ModelResponse, REPLAY_ITEMS_KEY
+from inquiry_loop.backends.openai_eng import create_completion
+from inquiry_loop.response_types import EmptyModelResponse, ModelResponse, ModelTokenLimitError, reasoning_usage, REPLAY_ITEMS_KEY
 
 
 REASONING_EFFORTS = ("low", "medium", "high", "max")
@@ -61,18 +62,33 @@ class OpenAIResponsesModel:
                       for schema in tool_schemas]
         self.last_stats = {}
         self.client = OpenAI()
+        self.recovery_timeout = getattr(getattr(self.client, "timeout", None), "read", None)
 
-    def respond(self, messages, *, allow_tools=True):
+    def respond(self, messages, *, allow_tools=True, retry_timeout=None):
         self.last_stats = {}
         started = time.perf_counter()
         tool_options = {"tools": self.tools, "parallel_tool_calls": False} if allow_tools and self.tools else {}
-        response = self.client.responses.create(
+        options = {"timeout": retry_timeout} if retry_timeout is not None else {}
+        response = create_completion(self.client.responses.create,
             model=self.model, input=_input_items(messages), store=False,
             reasoning={"effort": self.reasoning_effort}, include=["reasoning.encrypted_content"],
-            **tool_options,
+            **tool_options, **options,
         )
         if response.status == "incomplete":
             reason = getattr(response.incomplete_details, "reason", None) or "unknown"
+            if any(part.type == "refusal" for item in (response.output or []) if item.type == "message"
+                   for part in (item.content or [])):
+                raise ValueError("The model refused the request. No tool was executed.")
+            if reason == "max_output_tokens":
+                usage = getattr(response, "usage", None)
+                raise ModelTokenLimitError(
+                    "OpenAI Responses returned an incomplete result (max_output_tokens). "
+                    "Partial text and tool calls were discarded.",
+                    cause="output", **reasoning_usage(usage), prompt_tokens=getattr(usage, "input_tokens", None),
+                    completion_tokens=getattr(usage, "output_tokens", None),
+                    max_tokens=getattr(response, "max_output_tokens", None),
+                    text=getattr(response, "output_text", None),
+                    has_tools=any(item.type == "function_call" for item in (response.output or [])))
             raise ValueError(f"OpenAI Responses returned an incomplete result ({reason}). "
                              "Partial text and tool calls were discarded.")
         if response.status != "completed":
@@ -104,8 +120,9 @@ class OpenAIResponsesModel:
 
         text = response.output_text or "\n".join(refusals)
         if not calls and not text.strip():
-            raise ValueError("OpenAI Responses returned neither a usable answer nor a tool call.")
+            raise EmptyModelResponse("OpenAI Responses returned neither a usable answer nor a tool call.")
         self.last_stats = {
+            **reasoning_usage(response.usage),
             "prompt_tokens": getattr(response.usage, "input_tokens", None),
             "generation_tokens": getattr(response.usage, "output_tokens", None),
             "generation_seconds": time.perf_counter() - started,

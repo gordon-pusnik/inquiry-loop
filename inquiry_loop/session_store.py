@@ -192,7 +192,7 @@ class SessionStore:
         with self.db:
             self.db.execute('UPDATE runs SET status=?,finished_at=?,elapsed=?,stats_json=?,answer=?,error=? WHERE id=?',
                             (result.status.value, now(), result.elapsed, encode(result.stats),
-                             result.answer, result.error, result.run_id))
+                             "" if result.status == RunStatus.INCOMPLETE else result.answer, result.error, result.run_id))
             # Only normal answers advance conversation checkpoints. Failed,
             # interrupted, and budget-stopped actions are never replayed.
             if result.status == RunStatus.COMPLETED:
@@ -257,7 +257,6 @@ class SessionRunner:
 
     def _run_locked(self, request, model, run_fn, metrics, max_steps, run_settings, on_event, cancellation):
         session = self.store.get_session(self.sid)
-        rid = self.store.start_run(self.sid, request)
         def emit(kind, payload):
             self.store.event(rid, kind, payload)
             if on_event is not None:
@@ -266,12 +265,15 @@ class SessionRunner:
         context = RunContext(previous_messages=json.loads(session['history_json']),
                              replay_items=json.loads(session['replay_items_json']),
                              emit=emit, cancellation=cancellation)
+        rid = self.store.start_run(self.sid, request)
         settings = {name: getattr(model, name) for name in (
             'max_tokens', 'max_context_tokens', 'prefill_step_size', 'enable_thinking', 'reasoning_budget',
             'timeout_seconds'
         ) if type(getattr(model, name, None)) in (int, float, bool)}
         if self.backend == 'openai' and isinstance(getattr(model, 'reasoning_effort', None), str):
             settings['reasoning_effort'] = model.reasoning_effort
+        if context.budget:
+            settings.update(recovery_calls=context.budget.retries, token_margin=context.budget.margin)
         settings.update(run_settings or {})
         context.emit('run_started', {'request': request, 'backend': self.backend,
                                     'model': self.model, 'mode': self.mode, 'max_steps': max_steps,
@@ -313,4 +315,13 @@ class SessionRunner:
             rate = f'{rate:.2f}' if rate is not None else 'N/A'
             lines.append(f"{run['id']} [{run['status']}] {elapsed}, tokens/s={rate}, "
                          f"kind={stats.get('speed_kind') or 'unknown'}, model calls={stats.get('calls', 0)}")
+            for index, attempt in enumerate(stats.get("attempts", []), 1):
+                prompt = attempt.get("prompt_tokens")
+                generated = attempt.get("completion_tokens")
+                reason = attempt.get("cause")
+                if prompt is not None or generated is not None or reason:
+                    lines.append(f"  Attempt {index} · prompt {prompt if prompt is not None else 'unknown'}"
+                                 f" · generated {generated if generated is not None else 'unknown'}"
+                                 + (f" · reasoning {attempt['reasoning_tokens']}" if "reasoning_tokens" in attempt else "")
+                                 + (f" · limit {reason}" if reason else ""))
         return '\n'.join(lines)

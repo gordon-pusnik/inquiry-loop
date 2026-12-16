@@ -12,6 +12,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from inquiry_loop.response_types import RunContext
+from inquiry_loop.token_budget import TokenBudget
 from inquiry_loop import agent, cli
 from inquiry_loop.backends.mlx_eng import DEFAULT_MODEL, MLXModel
 from inquiry_loop.cancellation import Cancellation, RequestCancelled
@@ -41,7 +43,7 @@ class MLXTests(unittest.TestCase):
             "mlx_lm": SimpleNamespace(load=self.load, stream_generate=self.generate),
             "mlx_lm.sample_utils": SimpleNamespace(make_sampler=self.sampler),
             "mlx_lm.utils": SimpleNamespace(_download=Path),
-            "dotenv": SimpleNamespace(load_dotenv=Mock()),
+            "dotenv": SimpleNamespace(load_dotenv=Mock(), dotenv_values=Mock(return_value={})),
         }
         for patcher in (patch.dict(sys.modules, modules), patch.dict(os.environ, {}, clear=True),
                         patch("inquiry_loop.backends.mlx_eng.sys.platform", "darwin")):
@@ -390,8 +392,10 @@ class MLXTests(unittest.TestCase):
         model = self.make_model()
         self.mx.get_peak_memory.return_value = 2048
         self.generate.side_effect = lambda *args, **kwargs: self.stream("partial", finish="length")
-        with self.assertRaisesRegex(ValueError, "output budget"):
+        with self.assertRaisesRegex(ValueError, "output budget") as caught:
             model.respond([])
+        self.assertEqual(caught.exception.cause, "output")
+        self.assertEqual(caught.exception.token_usage["completion_tokens"], 12)
         self.assertTrue(self.closed)
         self.mx.clear_cache.assert_called()
         self.assertIsNotNone(model.last_stats["ttft_seconds"])
@@ -419,11 +423,86 @@ class MLXTests(unittest.TestCase):
         self.assertEqual(model.last_stats["peak_memory_bytes"], 1024)
         self.assertEqual(model.last_stats["generation_tokens"], 12)
 
+    def test_incomplete_native_tool_tag_retries_without_partial_json(self):
+        model = self.make_model()
+        self.generate.side_effect = [self.stream('<tool_call>{"name":"private', finish="length"),
+                                     self.stream('<tool_call>{"name":"list_dir","arguments":{}}</tool_call>'),
+                                     self.stream("Finished.")]
+        directory = Mock(return_value={"entries": []})
+        answer = agent.run_agent("List", model, context=RunContext(budget=TokenBudget()),
+                                 tools={"list_dir": directory}, verbose=False)
+        self.assertEqual(answer, "Finished.")
+        directory.assert_called_once()
+        self.tokenizer.tool_parser.assert_called_once()
+        retry = self.tokenizer.apply_chat_template.call_args_list[1]
+        self.assertNotIn("private", str(retry.args))
+        self.assertEqual(retry.kwargs["tools"], agent.TOOL_SCHEMAS)
+        self.load.assert_called_once()
+
+    def test_continuation_shortens_only_the_prefix_and_reuses_loaded_model(self):
+        from inquiry_loop.engine import chat
+        model = self.make_model(max_tokens=16, max_context_tokens=64)
+        prefix = "Visible text " * 100
+        self.generate.side_effect = [self.stream(prefix, finish="length"), self.stream("finished.")]
+        self.tokenizer.encode.side_effect = [list(range(40)), list(range(70)), list(range(45))]
+        messages = [{"role": "user", "content": "Original question"}]
+        response = chat(messages, model, context=RunContext(budget=TokenBudget()))
+        self.assertEqual(response.text, prefix + "finished.")
+        prompt = self.tokenizer.apply_chat_template.call_args.args[0]
+        self.assertEqual(prompt[0], messages[0])
+        self.assertEqual(prompt[1]["content"], prefix[len(prefix)//2:])
+        self.assertEqual(self.generate.call_args.kwargs["max_tokens"], 11)
+        self.assertEqual(self.generate.call_count, 2)
+        self.load.assert_called_once()
+
+    def test_continuation_never_drops_original_question_to_fit(self):
+        from inquiry_loop.engine import chat
+        model = self.make_model(max_tokens=16, max_context_tokens=64)
+        self.generate.side_effect = [self.stream("Visible part", finish="length")]
+        self.tokenizer.encode.side_effect = [list(range(40)), list(range(70))]
+        messages = [{"role": "user", "content": "Original question"}]
+        response = chat(messages, model, context=RunContext(budget=TokenBudget()))
+        self.assertEqual(response.finish_reason, "incomplete")
+        self.assertIn("Visible part", response.text)
+        self.generate.assert_called_once()
+
+    def test_enabled_budget_counts_formatted_tools_and_reuses_winning_encoding(self):
+        model = self.make_model(max_tokens=16, max_context_tokens=32)
+        context = RunContext(budget=TokenBudget(margin=2))
+        old = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "reply"}]
+        current = [{"role": "user", "content": "current"}]
+        self.tokenizer.encode.side_effect = [list(range(35)), list(range(15))]
+        self.generate.side_effect = lambda *a, **k: self.stream("done")
+        result = context.respond(model, old + current)
+        self.assertEqual(self.tokenizer.apply_chat_template.call_args.args[0], current)
+        self.assertEqual(self.tokenizer.apply_chat_template.call_args.kwargs["tools"], agent.TOOL_SCHEMAS)
+        self.assertEqual(result.stats["history_turns_omitted"], 1)
+        self.assertEqual(result.stats["prompt_tokens"], 15)
+        self.assertEqual(result.stats["max_tokens"], 15)
+        self.assertEqual(model.max_tokens, 16)
+        self.assertEqual(self.generate.call_args.kwargs["max_tokens"], 15)
+        self.assertEqual(self.generate.call_args.kwargs["prompt"], list(range(15)))
+        self.generate.assert_called_once()
+        self.load.assert_called_once()
+        self.assertEqual(context.recovery_calls, 0)
+
+    def test_current_turn_must_leave_room_for_configured_reasoning(self):
+        with patch.dict(os.environ, {"MLX_REASONING_BUDGET": "8"}):
+            model = self.make_model(max_tokens=16, max_context_tokens=32)
+        self.tokenizer.encode.return_value = list(range(22))
+        context = RunContext(budget=TokenBudget(margin=2))
+        with self.assertRaisesRegex(ValueError, "smaller file range"):
+            context.respond(model, [{"role": "user", "content": "current"}])
+        self.generate.assert_not_called()
+
     def test_context_overflow_does_not_generate_or_truncate(self):
         model = self.make_model(max_tokens=16, max_context_tokens=32)
         self.tokenizer.encode.return_value = list(range(17))
-        with self.assertRaisesRegex(ValueError, "context budget"):
+        with self.assertRaisesRegex(ValueError, "context budget") as caught:
             model.respond([])
+        self.assertEqual(caught.exception.cause, "context")
+        self.assertEqual(caught.exception.token_usage["prompt_tokens"], 17)
+        self.assertEqual(caught.exception.token_usage["completion_tokens"], 0)
         self.generate.assert_not_called()
         self.tokenizer.encode.assert_called_once_with("formatted prompt", add_special_tokens=False)
 

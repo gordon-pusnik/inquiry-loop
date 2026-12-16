@@ -46,7 +46,13 @@ The conversation and run activity scroll independently of the composer. New repl
 
 Use the **Copy response** icon at the top of an assistant message to copy its original text, including any source links.
 
-When a llama.cpp model call hits a token limit, the activity area shows the prompt and generated token counts reported for the final attempt, along with the configured output limit and context size. Missing counts show as **unavailable**. The notice is visible with **Show tool calls** unchecked, and tracing saves the counts in a `model_token_limit` event.
+[Context budgeting](cli.md#context-budgeting) is optional. Enable it in `.env` and restart the web server. When a context retry begins, the activity area reports that older turns were omitted from the model prompt. They remain in the saved conversation.
+
+With [answer recovery](cli.md#interrupted-answers) enabled, the activity area tells you when Inquiry Loop is continuing an answer or asking for a shorter one. Both actions disable tools and share the context retry allowance. A completed answer appears once in the conversation. Copy any useful text from an **Incomplete answer** before reloading, since it is excluded from saved history.
+
+In Code mode, a [tool recovery notice](cli.md#interrupted-tool-calls) appears when a truncated batch is discarded and the model is asked for one smaller operation. It stays visible with **Show tool calls** unchecked. Previously completed writes and commands can still have effects even if the request ends early.
+
+The activity area shows the latest attempt’s token counts, output cap, context size and remaining space when available. It also reports retries and omitted turns. A warning appears when a full response would exceed the remaining space. Token-limit notices identify an output or context limit when the backend provides enough evidence. Missing values appear as **unknown**. Notices remain visible with **Show tool calls** unchecked. Tracing saves the counts and classifications in a `model_token_limit` event without partial content.
 
 To limit how many generated tokens a compatible GGUF model spends thinking, set `LLAMA_REASONING_BUDGET` in `.env` and restart the web process. The budget applies to each model call, including follow-up planning and final synthesis in Research. [llama.cpp settings](cli.md#local-gguf-models-with-llamacpp)
 

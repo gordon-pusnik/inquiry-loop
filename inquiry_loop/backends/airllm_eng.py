@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from inquiry_loop.response_types import ModelResponse
+from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError
+from inquiry_loop.token_budget import fit_prompt
 
 import gc
 import json
@@ -96,6 +97,10 @@ class AirLLMModel:
 
     def __init__(self, *, tool_schemas, model_path=None, max_new_tokens=512,
                  max_context_tokens=8192):
+        from dotenv import load_dotenv
+        from inquiry_loop.paths import ENV_FILE
+
+        load_dotenv(ENV_FILE, override=False)
         if sys.platform != "darwin":
             raise RuntimeError("The AirLLM backend requires macOS with Apple Silicon and MLX.")
         path = Path(model_path or os.environ.get("AIRLLM_MODEL_PATH") or DEFAULT_MODEL_PATH).expanduser()
@@ -177,17 +182,32 @@ class AirLLMModel:
                 }], ""
         raise ValueError("AirLLM must return either an answer string or one tool_call with object arguments.")
 
-    def respond(self, messages, *, allow_tools=True):
+    supports_token_budget = True
+    supports_cancellation = True
+
+    def respond(self, messages, *, allow_tools=True, token_budget=None, cancellation=None):
         self.last_stats = {}
         started = time.perf_counter()
-        prompt = self.tokenizer.apply_chat_template(
-            self._chat(messages, allow_tools=allow_tools), tokenize=False, add_generation_prompt=True,
-            enable_thinking=False,
-        )
-        encoded = self.tokenizer(prompt, return_tensors="np", truncation=False)
-        input_ids = encoded["input_ids"]
-        if len(input_ids[0]) + self.max_new_tokens > self.max_context_tokens:
-            raise ValueError("AirLLM context budget exceeded; shorten the task or increase max_context_tokens.")
+
+        def encode(candidate):
+            if cancellation is not None:
+                cancellation.check()
+            prompt = self.tokenizer.apply_chat_template(
+                self._chat(candidate, allow_tools=allow_tools), tokenize=False, add_generation_prompt=True,
+                enable_thinking=False,
+            )
+            ids = self.tokenizer(prompt, return_tensors="np", truncation=False)["input_ids"]
+            return ids[0], ids
+
+        inputs, input_ids, limit, budget_stats = fit_prompt(
+            messages, encode, self.max_context_tokens, self.max_new_tokens, token_budget)
+        if cancellation is not None:
+            cancellation.check()
+        if not limit:
+            raise ModelTokenLimitError(
+                "AirLLM context budget exceeded. Shorten the prompt or read a smaller file range.", cause="context",
+                prompt_tokens=len(inputs), completion_tokens=0, max_tokens=self.max_new_tokens,
+                context_size=self.max_context_tokens, budget_stats=budget_stats)
         # AirLLM.generate() in the installed MLX backend does not stop at EOS.
         # Consume its token generator directly, with explicit EOS and token limits.
         eos = self.tokenizer.eos_token_id
@@ -195,7 +215,9 @@ class AirLLMModel:
         tokens = []
         stream = self.model.model_generate(self.mx.array(input_ids), temperature=0)
         try:
-            for _ in range(self.max_new_tokens):
+            for _ in range(limit):
+                if cancellation is not None:
+                    cancellation.check()
                 try:
                     token = int(next(stream).item())
                 except StopIteration:
@@ -206,11 +228,18 @@ class AirLLMModel:
         finally:
             stream.close()
         self.last_stats = {
-            "prompt_tokens": len(input_ids[0]),
+            **budget_stats,
+            "prompt_tokens": len(inputs),
             "generation_tokens": len(tokens),
             "generation_seconds": time.perf_counter() - started,
             "speed_kind": "request",
         }
+        if len(tokens) == limit:
+            # No EOS or iterator stop. Never dispatch a potentially truncated JSON decision.
+            raise ModelTokenLimitError(
+                "AirLLM reached its output-token limit. The partial decision was discarded.",
+                cause="output", structured=True, prompt_tokens=len(inputs), completion_tokens=len(tokens),
+                max_tokens=limit, context_size=self.max_context_tokens, budget_stats=budget_stats)
         calls, text = self._parse_response(self.tokenizer.decode(tokens, skip_special_tokens=True))
         return ModelResponse.from_parts(calls, text, self.last_stats)
 

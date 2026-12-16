@@ -109,16 +109,17 @@ def _search(query, attempt, search_fn, context, verbose):
     return observation
 
 
-def _respond(model, prompt, step, context, metrics):
+def _respond(model, prompt, step, context, metrics, *, synthesis=False, retry_allowed=False):
     context.emit("model_started", {"step": step, "message_count": len(prompt)})
     started = time.monotonic()
-    raw_response = context.respond(model, prompt, allow_tools=False)
+    raw_response = context.respond(model, prompt, metrics=metrics, allow_tools=False,
+                                   answer_mode="research" if synthesis else None, retry_allowed=retry_allowed)
     response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
+    if context.status == RunStatus.INCOMPLETE:
+        return response
     context.emit("model_response", {"step": step, "elapsed": time.monotonic() - started,
                                     "tool_calls": response.tool_calls, "text": response.text,
                                     "stats": response.stats, "finish_reason": response.finish_reason})
-    if metrics is not None:
-        metrics.record(response.stats)
     return response
 
 
@@ -313,9 +314,14 @@ def run_research(request, model, *, max_steps=2, metrics=None, context=None, jud
     data["answer_format"] = (f"Answer with inline source citations using {citation_ids}. "
                              "If the excerpts support no material finding, reply INSUFFICIENT_EVIDENCE.")
     prompt.append({"role": "user", "content": json.dumps(data)})
-    response = _respond(model, prompt, step, context, metrics)
+    response = _respond(model, prompt, step, context, metrics, synthesis=True, retry_allowed=step < max_steps)
     if response.tool_calls or response.finish_reason in ("tool_calls", "function_call"):
         raise ValueError("Research synthesis returned a tool call. No tool was executed.")
+    if context.status == RunStatus.INCOMPLETE:
+        try:
+            return _cited_answer(response.text, sources)
+        except ValueError:
+            return "Incomplete answer (token limit reached). The partial citations could not be verified."
     answer = _cited_answer(response.text, sources)
     if enforce and judgment["status"] == "error":
         answer += "\n\nEvidence coverage is unassessed because Jev was unavailable."

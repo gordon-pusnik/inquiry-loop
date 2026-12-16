@@ -1,10 +1,13 @@
 """Backend-independent model and run results; no inference dependencies."""
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 import copy
+import time
 from typing import Callable
 
+from inquiry_loop.answer_recovery import AnswerRecovery
 from inquiry_loop.cancellation import Cancellation
+from inquiry_loop.token_budget import TokenBudget, configured_budget, prior_turns, omit_turns
 
 
 REPLAY_ITEMS_KEY = "_replay_items"
@@ -17,13 +20,62 @@ class RunStatus(str, Enum):
     TOOL_ERROR_LIMIT = 'tool_error_limit'
     FAILED = 'failed'
     INTERRUPTED = 'interrupted'
+    INCOMPLETE = 'incomplete'
+
+
+def reasoning_usage(usage):
+    """Read only the numeric counter, never the model's reasoning."""
+    def field(obj, name):
+        return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
+
+    for source in (field(usage, "completion_tokens_details"), field(usage, "output_tokens_details"), usage):
+        count = field(source, "reasoning_tokens")
+        if type(count) is int and count >= 0:
+            return {"reasoning_tokens": count}
+    return {}
+
+
+class EmptyModelResponse(ValueError):
+    """The backend completed without returning usable answer text."""
 
 
 class ModelTokenLimitError(ValueError):
-    def __init__(self, message, *, prompt_tokens, completion_tokens, max_tokens, context_size):
+    """Only counts and classifications cross the trace boundary."""
+
+    def __init__(self, message, *, prompt_tokens=None, completion_tokens=None, max_tokens=None,
+                 context_size=None, cause="unknown", text=None, has_tools=False, budget_stats=None,
+                 length_stop=False, structured=False, reasoning_tokens=None):
         super().__init__(message)
-        self.token_usage = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
-                            "max_tokens": max_tokens, "context_size": context_size}
+        self.token_usage = token_counts(prompt_tokens, completion_tokens, max_tokens, context_size)
+        count = self.token_usage["completion_tokens"]
+        if cause == "unknown" and count and count == self.token_usage["max_tokens"]:
+            cause = "output"
+        self.budget_stats = {key: value for key, value in (budget_stats or {}).items()
+                             if key in ("history_turns_omitted", "configured_max_tokens", "max_tokens")
+                             and type(value) is int}
+        self.cause = cause
+        self.length_stop = length_stop or cause == "output"
+        if type(reasoning_tokens) is int and reasoning_tokens >= 0:
+            self.token_usage["reasoning_tokens"] = reasoning_tokens
+        empty = text is None or isinstance(text, str) and not text.strip()
+        thinking = (isinstance(text, str) and text.lstrip().startswith("<think>")
+                    and "<tool" not in text and "<function" not in text)
+        self.regenerable = not structured and not has_tools and (empty or thinking)
+        visible = isinstance(text, str) and bool(text.strip())
+        if visible and any(marker in text for marker in ("<think>", "</think>", "<tool_call>", "</tool_call>")):
+            visible = False
+        self.response_kind = ("mixed" if visible else "tool_call") if has_tools else (
+            "text" if visible else "unknown")
+        self.partial_text = text if self.response_kind == "text" else None
+
+    def diagnostic(self):
+        return dict(self.token_usage, **self.budget_stats, cause=self.cause, response_kind=self.response_kind)
+
+
+def token_counts(prompt_tokens, completion_tokens, max_tokens, context_size):
+    values = {"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+              "max_tokens": max_tokens, "context_size": context_size}
+    return {key: value if type(value) is int and value >= 0 else None for key, value in values.items()}
 
 
 @dataclass
@@ -101,20 +153,143 @@ class RunContext:
     replay_items: dict[str, list[dict]] = field(default_factory=dict, repr=False)
     cancellation: Cancellation | None = field(default=None, repr=False)
 
+    budget: TokenBudget | None = field(default_factory=configured_budget)
+    recovery_calls: int = field(default=0, init=False)
+
     def check_cancelled(self):
         if self.cancellation is not None:
             self.cancellation.check()
 
-    def respond(self, model, messages, **options):
+    def respond(self, model, messages, *, metrics=None, retry_allowed=True, final_instruction=None,
+                answer_mode=None, tool_recovery=None, **options):
+        timeout = getattr(model, "recovery_timeout", None)
+        deadline = time.monotonic() + timeout if self.budget and type(timeout) in (int, float) else None
+        try:
+            return self._respond(model, messages, metrics, retry_allowed, final_instruction, deadline,
+                                 tool_recovery=tool_recovery, **options)
+        except ModelTokenLimitError as exc:
+            if tool_recovery and exc.response_kind in ("tool_call", "mixed"):
+                return self._incomplete("The interrupted tool batch was discarded. No calls from it were executed. "
+                                        "Try a smaller operation.")
+            recovery = AnswerRecovery.plan(exc, answer_mode) if self.budget else None
+            if recovery is None:
+                raise
+            if (not retry_allowed or self.recovery_calls >= self.budget.retries
+                    or deadline is not None and time.monotonic() >= deadline):
+                return self._incomplete(recovery.prefix)
+            prompt = recovery.prompt(messages, exc)
+            self.check_cancelled()
+            self.emit("answer_recovery", {"action": "continue" if recovery.prefix else "regenerate"})
+            self.check_cancelled()
+            retry = {"allow_tools": False}
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return self._incomplete(recovery.prefix)
+                retry["retry_timeout"] = remaining
+            self.recovery_calls += 1
+            if metrics is not None:
+                metrics.recoveries += 1
+            try:
+                raw = self._respond(model, prompt, metrics, False, None, deadline, recovering=recovery, **retry)
+            except ModelTokenLimitError as second:
+                ending = second.partial_text if second.length_stop else None
+                return self._incomplete(recovery.assemble(ending) or recovery.prefix)
+            except EmptyModelResponse:
+                return self._incomplete(recovery.prefix)
+            result = ModelResponse.coerce(raw, getattr(model, "last_stats", None))
+            if result.tool_calls or result.finish_reason not in (None, "stop"):
+                raise ValueError("Unexpected response to a tool-free continuation. No tool was executed.")
+            answer = recovery.assemble(result.text)
+            if not answer:
+                return self._incomplete(recovery.prefix)
+            # An ending-only replay item would replace the assembled answer on the next turn.
+            return replace(result, text=answer, replay_items=[] if recovery.prefix else result.replay_items)
+
+    def _incomplete(self, text):
+        self.check_cancelled()
+        self.status = RunStatus.INCOMPLETE
+        if not text:
+            text = "No usable answer was returned. Try asking for a shorter answer or a smaller part of the task."
+        return ModelResponse([], "Incomplete answer (token limit reached)\n\n" + text, finish_reason="incomplete")
+
+    def _respond(self, model, messages, metrics, retry_allowed, final_instruction, deadline,
+                 recovering=None, tool_recovery=None, **options):
         self.check_cancelled()
         if self.cancellation is not None and getattr(model, "supports_cancellation", False) is True:
             options["cancellation"] = self.cancellation
-        try:
-            response = model.respond(messages, **options)
-        except ModelTokenLimitError as exc:
+        if self.budget and getattr(model, "supports_token_budget", False) is True:
+            options["token_budget"] = (replace(self.budget, preserve_history=True, continuation=bool(recovering.prefix))
+                                       if recovering else self.budget)
+        omitted = {}
+        previously_trimmed = 0
+        while True:
             self.check_cancelled()
-            self.emit("model_token_limit", exc.token_usage)
-            raise
+            try:
+                response = model.respond(messages, **options)
+            except ModelTokenLimitError as exc:
+                diagnostic = {**exc.diagnostic(), **omitted}
+                if metrics is not None:
+                    metrics.record_attempt(model, diagnostic)
+                    diagnostic["summary"] = metrics.token_summary()
+                self.check_cancelled()
+                interrupted = tool_recovery and exc.response_kind in ("tool_call", "mixed")
+                can_retry = (self.budget and retry_allowed and self.recovery_calls < self.budget.retries
+                             and (interrupted or exc.cause == "context")
+                             and (deadline is None or time.monotonic() < deadline))
+                # Local tokenizers have already tried the shortest safe prompt.
+                turns = prior_turns(messages) if can_retry and exc.cause == "context" and not exc.budget_stats else 0
+                # A replacement operation needs one more step afterwards for the final answer.
+                if interrupted and can_retry and final_instruction is None and (exc.length_stop or turns):
+                    # Retry from the last valid transcript. Never copy any part of the failed batch.
+                    previously_trimmed = exc.budget_stats.get("history_turns_omitted", 0)
+                    compact = tool_recovery.prompt(omit_turns(messages, turns or previously_trimmed))
+                    if "token_budget" in options:
+                        options["token_budget"] = replace(self.budget, preserve_history=True)
+                    event = "tool_recovery"
+                elif turns and not interrupted:
+                    if tool_recovery:
+                        tool_recovery.guard_context_retry()
+                    compact = omit_turns(messages, turns)
+                    event = "context_retry"
+                else:
+                    self.emit("model_token_limit", diagnostic)
+                    raise
+                if turns:
+                    omitted = dict(history_turns_omitted=turns, history_messages_omitted=len(messages) - len(compact))
+                if final_instruction:
+                    compact.append(final_instruction)
+                self.emit(event, {**diagnostic, **omitted})
+                self.check_cancelled()
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self.emit("model_token_limit", diagnostic)
+                        raise
+                    options["retry_timeout"] = remaining
+                self.recovery_calls += 1
+                if metrics is not None:
+                    metrics.recoveries += 1
+                messages = compact
+                continue
+            except Exception:
+                if metrics is not None:
+                    metrics.record_attempt(model, omitted)
+                raise
+            break
+        if omitted:
+            response = ModelResponse.coerce(response, getattr(model, "last_stats", None))
+            response = replace(response, stats={**response.stats, **omitted})
+        if metrics is not None:
+            stats = response.stats if isinstance(response, ModelResponse) else getattr(model, "last_stats", None)
+            metrics.record_attempt(model, stats)
+            if isinstance(response, ModelResponse) and response.tool_calls and metrics.warn:
+                if warning := metrics.context_warning():
+                    metrics.warn(warning)
+        if previously_trimmed:
+            # Carry local preflight omissions into the next Code step without counting them twice.
+            response = ModelResponse.coerce(response, getattr(model, "last_stats", None))
+            response = replace(response, stats=dict(response.stats, history_turns_omitted=previously_trimmed))
         self.check_cancelled()
         return response
 

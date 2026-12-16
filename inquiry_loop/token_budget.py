@@ -1,0 +1,115 @@
+"""Request-local context budgeting. Only a backend's own tokenizer measures input."""
+from dataclasses import dataclass
+import os
+
+
+@dataclass(frozen=True)
+class TokenBudget:
+    retries: int = 1
+    margin: int = 8
+    preserve_history: bool = False
+    continuation: bool = False
+
+    def __post_init__(self):
+        if self.retries not in (0, 1) or self.margin < 0:
+            raise ValueError("INQUIRY_RECOVERY_CALLS must be 0 or 1 and INQUIRY_TOKEN_MARGIN must be nonnegative.")
+
+
+def configured_budget():
+    enabled = os.environ.get("INQUIRY_TOKEN_RECOVERY", "false").lower()
+    if enabled == "false":
+        return None
+    if enabled != "true":
+        raise ValueError("INQUIRY_TOKEN_RECOVERY must be true or false.")
+    try:
+        retries = int(os.environ.get("INQUIRY_RECOVERY_CALLS", "1"))
+        margin = int(os.environ.get("INQUIRY_TOKEN_MARGIN", "8"))
+    except ValueError:
+        raise ValueError("INQUIRY_RECOVERY_CALLS and INQUIRY_TOKEN_MARGIN must be integers.") from None
+    return TokenBudget(retries, margin)
+
+
+def output_budget(context_size, prompt_tokens, cap, margin, minimum=1):
+    """Zero means even the minimum usable generation cannot fit."""
+    available = min(cap, context_size - prompt_tokens - margin)
+    return available if available >= minimum else 0
+
+
+def prior_turns(messages):
+    """Find removable turns, stopping at an unfinished or malformed exchange."""
+    starts = [i for i, message in enumerate(messages) if message["role"] == "user"]
+    count = 0
+    for start, stop in zip(starts, starts[1:]):
+        turn = [m for m in messages[start + 1:stop] if m["role"] != "system"]
+        if not turn or turn[-1]["role"] != "assistant" or turn[-1].get("tool_calls"):
+            break
+        pending = set()
+        for message in turn:
+            if message["role"] == "assistant" and not pending:
+                for call in message.get("tool_calls") or []:
+                    identifier = call.get("id") if isinstance(call, dict) else None
+                    if not isinstance(identifier, str) or not identifier or identifier in pending:
+                        return count
+                    pending.add(identifier)
+            elif message["role"] == "tool" and message.get("tool_call_id") in pending:
+                pending.remove(message["tool_call_id"])
+            else:
+                return count
+        count += 1
+    return count
+
+
+def omit_turns(messages, count):
+    """Keep system instructions wherever they occur and retain attached replay items."""
+    if not count:
+        return messages
+    kept = []
+    turn = 0
+    for message in messages:
+        if message["role"] == "user":
+            turn += 1
+        if message["role"] == "system" or not 1 <= turn <= count:
+            kept.append(message)
+    return kept
+
+
+def fit_prompt(messages, encode, context_size, cap, policy, minimum=1):
+    """Encode once on the fast path. Search for a fitting suffix only if necessary.
+
+    encode returns the exact token sequence plus any backend-specific prompt data.
+    Reuse the winning encoding directly for generation.
+    """
+    tokens, data = encode(messages)
+    if policy is None:
+        return tokens, data, cap if len(tokens) + cap <= context_size else 0, {}
+
+    def budget(tokens):
+        return output_budget(context_size, len(tokens), cap, policy.margin, minimum)
+
+    limit = budget(tokens)
+    stats = {}
+    if policy.preserve_history:
+        # Never let the synthetic continuation turn displace the original request.
+        if (policy.continuation and not limit and len(messages) >= 2 and messages[-2]["role"] == "assistant"
+                and messages[-1]["role"] == "user"):
+            tail = messages[-2].get("content")
+            while not limit and isinstance(tail, str) and len(tail) > 128:
+                tail = tail[-max(128, len(tail) // 2):]
+                tokens, data = encode([*messages[:-2], {**messages[-2], "content": tail}, messages[-1]])
+                limit = budget(tokens)
+    elif not limit:
+        low, high = 1, prior_turns(messages)
+        while low <= high:
+            count = (low + high) // 2
+            candidate = omit_turns(messages, count)
+            trial, extra = encode(candidate)
+            allowed = budget(trial)
+            if allowed or not limit:
+                tokens, data, limit = trial, extra, allowed
+                stats.update(history_turns_omitted=count, history_messages_omitted=len(messages) - len(candidate))
+            if allowed:
+                high = count - 1
+            else:
+                low = count + 1
+    stats.update(max_tokens=limit, configured_max_tokens=cap, prompt_tokens=len(tokens))
+    return tokens, data, limit, stats

@@ -1,0 +1,189 @@
+"""Code-mode recovery with scripted completions and real, temporary workspace edits."""
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from inquiry_loop import agent
+from inquiry_loop.cancellation import Cancellation, RequestCancelled
+from inquiry_loop.request_metrics import RequestMetrics
+from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError, RunContext, RunStatus
+from inquiry_loop.token_budget import TokenBudget
+from inquiry_loop.web.workspace import workspace_tools
+
+
+def interrupted(text=None):
+    return ModelTokenLimitError("Truncated", cause="output", has_tools=True, text=text)
+
+
+def call(identifier, name, **args):
+    return {"id": identifier, "type": "function", "function": {"name": name, "arguments": json.dumps(args)}}
+
+
+def operation(*calls):
+    return ModelResponse(list(calls), "", finish_reason="tool_calls")
+
+
+class ToolRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        self.events = []
+        self.context = RunContext(budget=TokenBudget(), emit=lambda name, data: self.events.append((name, data)))
+        self.metrics = RequestMetrics()
+        self.model = Mock()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "draft.txt"
+        self.path.write_bytes(b"Header\r\nOld\r\nFooter\r\n")
+        self.tools = workspace_tools(self.root)
+        self.write = self.tools["write_file"] = Mock(wraps=self.tools["write_file"])
+        self.edit = call("edit", "write_file", path="draft.txt", old_text="Old", content="New")
+        self.done = ModelResponse([], "Done.")
+
+    def execute(self, *answers, steps=8):
+        self.model.respond.side_effect = answers
+        return agent.run_agent("Edit draft", self.model, tools=self.tools, context=self.context,
+                               max_steps=steps, metrics=self.metrics, verbose=False)
+
+    def test_mixed_response_discards_text_then_saves_one_targeted_edit(self):
+        answer = self.execute(interrupted("secret fragment"), operation(self.edit), self.done, steps=3)
+        self.assertEqual(answer, "Done.")
+        self.write.assert_called_once_with(path="draft.txt", old_text="Old", content="New")
+        self.assertEqual(self.path.read_bytes(), b"Header\r\nNew\r\nFooter\r\n")
+        first, retry, final = self.model.respond.call_args_list
+        self.assertIn("one smaller operation", retry.args[0][0]["content"])
+        self.assertNotIn("one smaller operation", first.args[0][0]["content"])
+        self.assertNotIn("one smaller operation", final.args[0][0]["content"])
+        self.assertNotIn("secret fragment", str([self.events, self.context.messages, self.model.respond.call_args_list]))
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+        self.assertEqual((self.metrics.calls, self.metrics.recoveries), (3, 1))
+        self.assertEqual([k for k, _ in self.events].count("tool_recovery"), 1)
+        self.assertEqual([k for k, _ in self.events].count("tool_started"), 1)
+
+    def test_second_truncation_stops_without_changes(self):
+        answer = self.execute(interrupted(), interrupted(), operation(self.edit))
+        self.assertEqual(self.context.status, RunStatus.INCOMPLETE)
+        self.assertIn("discarded", answer)
+        self.assertEqual(self.model.respond.call_count, 2)
+        self.write.assert_not_called()
+        self.assertEqual(self.path.read_bytes(), b"Header\r\nOld\r\nFooter\r\n")
+        self.assertFalse(self.context.messages)
+
+    def test_completed_command_not_reexecuted_and_result_retained(self):
+        shell = self.tools["run_shell"] = Mock(return_value={"stdout": "ready", "exit_code": 0})
+        self.execute(operation(call("cmd", "run_shell", command="echo ready")), interrupted(),
+                     operation(self.edit), self.done)
+        shell.assert_called_once()
+        self.write.assert_called_once()
+        retry = self.model.respond.call_args_list[2].args[0]
+        self.assertEqual(retry[-1]["tool_call_id"], "cmd")
+        self.assertEqual(json.loads(retry[-1]["content"])["stdout"], "ready")
+
+    def test_renamed_command_replay_is_blocked_even_after_an_intermediate_read(self):
+        shell = self.tools["run_shell"] = Mock(return_value={"exit_code": 0})
+        with self.assertRaisesRegex(ValueError, "repeating a completed run_shell"):
+            self.execute(operation(call("one", "run_shell", command="mkdir folder")), interrupted(),
+                         operation(call("read", "list_dir")), operation(call("two", "run_shell",
+                                                                              command='mkdir   "folder"')))
+        shell.assert_called_once()
+
+    def test_workspace_defaults_cannot_bypass_replay_guard(self):
+        workspace = self.tools["run_workspace"] = Mock(return_value={"exit_code": 0})
+        with self.assertRaisesRegex(ValueError, "repeating a completed run_workspace"):
+            self.execute(operation(call("one", "run_workspace", program="make", args=[])), interrupted(),
+                         operation(call("two", "run_workspace", cwd="./", args=[], program="make")))
+        workspace.assert_called_once()
+
+    def test_repeated_write_with_new_id_is_blocked(self):
+        with self.assertRaisesRegex(ValueError, "repeating a completed write_file"):
+            self.execute(operation(self.edit), interrupted(),
+                         operation(call("again", "write_file", content="New", old_text="Old", path="./draft.txt")))
+        self.write.assert_called_once()
+
+    def test_uncertain_command_stops_before_recovery(self):
+        shell = self.tools["run_shell"] = Mock(return_value={"timed_out": True})
+        with self.assertRaisesRegex(ValueError, "outcome of an earlier run_shell is uncertain"):
+            self.execute(operation(call("cmd", "run_shell", command="mkdir demo")), interrupted(),
+                         operation(self.edit))
+        self.assertEqual(self.model.respond.call_count, 2)
+        shell.assert_called_once()
+        self.write.assert_not_called()
+
+    def test_uncertain_write_stops_before_recovery(self):
+        self.write.side_effect = OSError("disk full")
+        with self.assertRaisesRegex(ValueError, "earlier write_file is uncertain"):
+            self.execute(operation(self.edit), interrupted(), operation(self.edit))
+        self.write.assert_called_once()
+        self.assertEqual(self.metrics.recoveries, 0)
+
+    def test_malformed_or_multiple_replacements_are_rejected_before_dispatch(self):
+        for arguments in ('{', '[]', '{"path":"a","content":"X","content":"Y"}',
+                          '{"path":"draft.txt","content":42}', '{"path":"draft.txt"}'):
+            with self.subTest(arguments=arguments):
+                self.set_context()
+                invalid = call("invalid", "write_file")
+                invalid["function"]["arguments"] = arguments
+                with self.assertRaisesRegex(ValueError, "Invalid"):
+                    self.execute(interrupted(), operation(invalid))
+        self.set_context()
+        with self.assertRaisesRegex(ValueError, "one complete tool call"):
+            self.execute(interrupted(), operation(self.edit, call("two", "list_dir")))
+        self.write.assert_not_called()
+        self.assertNotIn("tool_started", [name for name, _ in self.events])
+
+    def set_context(self):
+        self.context = RunContext(budget=TokenBudget(), emit=lambda name, data: self.events.append((name, data)))
+
+    def test_cancellation_between_attempts(self):
+        cancel = self.context.cancellation = Cancellation()
+        self.context.emit = lambda name, data: cancel.cancel() if name == "tool_recovery" else None
+        with self.assertRaises(RequestCancelled):
+            self.execute(interrupted(), operation(self.edit))
+        self.model.respond.assert_called_once()
+        self.assertEqual(self.metrics.recoveries, 0)
+        self.write.assert_not_called()
+
+    def test_no_retry_without_room_for_final_answer(self):
+        result = self.execute(interrupted(), operation(self.edit), steps=2)
+        self.assertIn("discarded", result)
+        self.model.respond.assert_called_once()
+        self.write.assert_not_called()
+
+    def test_no_retry_for_unrelated_failure_or_disabled_policy(self):
+        for error, policy in ((TimeoutError(), TokenBudget()), (ValueError("malformed"), TokenBudget()),
+                              (interrupted(), None), (interrupted(), TokenBudget(retries=0))):
+            with self.subTest(error=error, policy=policy):
+                self.model.reset_mock()
+                self.context = RunContext(budget=policy)
+                with self.assertRaises(type(error)):
+                    self.execute(error, operation(self.edit))
+                self.model.respond.assert_called_once()
+        self.write.assert_not_called()
+
+    def test_context_retry_cannot_replay_completed_command(self):
+        self.context.previous_messages = [{"role": "user", "content": "previous"},
+                                          {"role": "assistant", "content": "previous answer"}]
+        shell = self.tools["run_shell"] = Mock(return_value={"exit_code": 0})
+        with self.assertRaisesRegex(ValueError, "repeating a completed run_shell"):
+            self.execute(operation(call("first", "run_shell", command="mkdir folder")),
+                         ModelTokenLimitError("overflow", cause="context"),
+                         operation(call("second", "run_shell", command="mkdir folder")))
+        shell.assert_called_once()
+        self.assertEqual(self.metrics.recoveries, 1)
+
+    def test_local_omissions_persist_and_are_counted_once(self):
+        self.context.previous_messages = [{"role": "user", "content": "old question"},
+                                          {"role": "assistant", "content": "old answer"}]
+        limit = ModelTokenLimitError("cut off", cause="output", has_tools=True,
+                                     budget_stats={"history_turns_omitted": 1})
+        self.execute(limit, operation(self.edit), self.done)
+        for item in self.model.respond.call_args_list[1:]:
+            self.assertNotIn("old question", str(item.args[0]))
+        self.assertEqual(self.metrics.history_turns_omitted, 1)
+        self.assertEqual(self.context.messages[0]["content"], "old question")
+
+    def test_retry_consumes_only_remaining_timeout(self):
+        self.model.recovery_timeout = 10
+        with patch("inquiry_loop.response_types.time") as clock:
+            clock.monotonic.side_effect = [1, 5, 6]
+            self.execute(interrupted(), self.done)
+        self.assertEqual(self.model.respond.call_args.kwargs["retry_timeout"], 5)

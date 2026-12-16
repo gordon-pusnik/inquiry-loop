@@ -16,6 +16,8 @@ from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.engine import create_model as create_engine_model
 from inquiry_loop.providers.web_search import search_web
 from inquiry_loop.request_metrics import RequestMetrics
+from inquiry_loop.token_budget import omit_turns
+from inquiry_loop.tool_recovery import ToolRecovery
 from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus, user_message
 
 MAX_STEPS = 16  # model-response budget, including the final assessment
@@ -447,31 +449,44 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         user_message(request, user_image),
     ]
 
+    recovery = None
+    if context.budget and context.budget.retries:
+        from inquiry_loop.development import DEVELOPMENT_SCHEMA
+
+        recovery = ToolRecovery([*TOOL_SCHEMAS, DEVELOPMENT_SCHEMA])
     reads = {}
     consecutive_errors = 0
-    history_offset = 1
-    for step in range(max_steps):
+    omitted_turns = 0
+    final_instruction = {"role": "system", "content": (
+        "This is the final response turn. Do not request more tools. Give a concise assessment "
+        "using the observations already available, explicitly noting unread content, errors, "
+        "and any work you could not complete.")}
+    for turn in range(max_steps):
+        step = turn + context.recovery_calls
         final_turn = step == max_steps - 1 or consecutive_errors >= 3
         if final_turn:
-            messages.append({"role": "system", "content": (
-                "This is the final response turn. Do not request more tools. Give a concise assessment "
-                "using the observations already available, explicitly noting unread content, errors, "
-                "and any work you could not complete.")})
-        prompt = messages if history_offset == 1 else [messages[0], *messages[history_offset:]]
+            messages.append(final_instruction)
+        # Attach replay items at their original transcript indexes before trimming.
+        prompt = omit_turns(context.model_messages(model, messages), omitted_turns)
         context.emit('model_started', {'step': step + 1, 'message_count': len(prompt)})
         model_started = time.monotonic()
-        raw_response = context.respond(model, context.model_messages(model, prompt))
+        raw_response = context.respond(
+            model, prompt, metrics=metrics, retry_allowed=not final_turn, answer_mode="code", tool_recovery=recovery,
+            final_instruction=final_instruction if step == max_steps - 2 else None)
+        step = turn + context.recovery_calls
+        final_turn = final_turn or step == max_steps - 1
         response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
-        omitted = response.stats.get("history_messages_omitted") if isinstance(response.stats, dict) else None
-        if type(omitted) is int and 0 < omitted <= len(context.previous_messages) + 1 - history_offset:
-            history_offset += omitted
-        # Legacy adapters populate last_stats during respond(), not before it.
+        if context.status == RunStatus.INCOMPLETE:
+            return response.text + _read_scope_note(reads)
+        omitted = response.stats.get("history_turns_omitted") if isinstance(response.stats, dict) else None
+        if type(omitted) is int and omitted > 0:
+            omitted_turns += omitted
+        if recovery and recovery.active:
+            recovery.validate(response, tools)
         tool_calls, text = response
         context.emit('model_response', {'step': step + 1, 'elapsed': time.monotonic() - model_started,
                                       'tool_calls': tool_calls, 'text': text, 'stats': response.stats,
                                       'finish_reason': response.finish_reason})
-        if metrics is not None:
-            metrics.record(response.stats)
 
         context.record_replay_items(messages, response)
         if not tool_calls:
@@ -509,10 +524,14 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 except Exception as exc:  # a failed tool is an observation, not a crash
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
                 context.check_cancelled()
+                if recovery:
+                    recovery.observe(call, args, observation)
 
             context.emit('tool_result', {'step': step + 1, 'call_id': call['id'],
                                          'name': call['name'], 'observation': observation,
                                          'elapsed': time.monotonic() - tool_started})
+            if recovery and recovery.active:
+                recovery.check_outcome()
             failed = isinstance(observation, dict) and "error" in observation
             consecutive_errors = consecutive_errors + 1 if failed else 0
             if failed and verbose:

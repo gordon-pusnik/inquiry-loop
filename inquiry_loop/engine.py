@@ -1,6 +1,6 @@
 """Shared model construction and text chat for non-agent callers."""
 
-from inquiry_loop.response_types import ModelResponse
+from inquiry_loop.response_types import ModelResponse, RunContext
 
 
 def create_model(llm: str = "openai", *, stub: bool = False, model_path=None,
@@ -39,7 +39,7 @@ def create_model(llm: str = "openai", *, stub: bool = False, model_path=None,
     raise ValueError(f"Unknown LLM backend: {llm}")
 
 
-def chat(messages: list[dict[str, str]], model, *, context=None) -> ModelResponse:
+def chat(messages: list[dict[str, str]], model, *, context=None, metrics=None, retry_allowed=True) -> ModelResponse:
     """Run one text completion. The caller owns history, limits, and model lifetime."""
     if not messages:
         raise ValueError("Chat requires at least one message.")
@@ -57,14 +57,14 @@ def chat(messages: list[dict[str, str]], model, *, context=None) -> ModelRespons
     if prompt[-1]["role"] != "user" or not prompt[-1]["content"].strip():
         raise ValueError("Chat must end with a nonempty user message.")
 
-    request = context.model_messages(model, prompt) if context is not None else prompt
-    raw_response = (context.respond(model, request, allow_tools=False) if context is not None
-                    else model.respond(request, allow_tools=False))
+    context = context if context is not None else RunContext()
+    request = context.model_messages(model, prompt)
+    raw_response = context.respond(model, request, metrics=metrics, retry_allowed=retry_allowed, allow_tools=False,
+                                   answer_mode="chat")
     response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
     if response.tool_calls or response.finish_reason in ("tool_calls", "function_call"):
         raise ValueError("Chat received an unexpected tool call.")
     if not response.text.strip():
         raise ValueError("Chat received an empty response.")
-    if context is not None:
-        context.record_replay_items(messages, response)
+    context.record_replay_items(messages, response)
     return response

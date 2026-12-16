@@ -70,12 +70,12 @@ def _run_chat(request, model, *, max_steps, metrics, context=None, user_image=No
     messages = [*context.previous_messages, user_message(request, user_image)]
     context.emit('model_started', {'step': 1, 'message_count': len(messages)})
     started = time.monotonic()
-    response = chat(messages, model, context=context)
+    response = chat(messages, model, context=context, metrics=metrics, retry_allowed=max_steps > 1)
+    if context.status == RunStatus.INCOMPLETE:
+        return response.text
     context.emit('model_response', {'step': 1, 'elapsed': time.monotonic() - started,
                                     'tool_calls': response.tool_calls, 'text': response.text,
                                     'stats': response.stats, 'finish_reason': response.finish_reason})
-    if metrics is not None:
-        metrics.record(response.stats)
     return context.finish(RunStatus.COMPLETED, response.text, messages)
 
 

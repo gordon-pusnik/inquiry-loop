@@ -251,7 +251,7 @@ class Controller:
             if not accepts_images(model):
                 raise ValueError('This model cannot receive images. Select a vision-capable model and retry.')
             workflow = partial(workflow, user_image=image)
-        metrics = RequestMetrics()
+        metrics = RequestMetrics(warn=lambda message: emit("notice", {"message": message}))
         started = time.perf_counter()
         runner = self._runner()
         settings = self.evidence if self.mode == "research" else None
@@ -270,10 +270,11 @@ class Controller:
             error, status, run_id = None, context.status.value, uuid4().hex
         interrupted = status == RunStatus.INTERRUPTED.value
         summaries = [] if interrupted else [format_evidence_check(check) for check in evidence_checks]
-        if runner is None and not interrupted:
+        if runner is None and not interrupted and status != RunStatus.INCOMPLETE.value:
             self.volatile = [{"role": "user", "content": text, **attachment},
                              {"role": "assistant", "content": answer, "evidence_checks": summaries}]
         emit("outcome", {"answer": answer, "error": error, "status": status, "run_id": run_id,
+                         "token_summary": metrics.token_summary(),
                          "timing": metrics.summary(time.perf_counter() - started, self.models.backend),
                          "evidence_checks": summaries,
                          "omitted_turns": metrics.history_turns_omitted})

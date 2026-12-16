@@ -774,6 +774,78 @@ class WebTests(unittest.TestCase):
         self.assertIn("[S2](<https://example.test/second>)", outcome["answer"])
         self.assertEqual(outcome["evidence_checks"], enforce_summaries)
 
+    @patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "true", "INQUIRY_RECOVERY_CALLS": "1"})
+    def test_code_tool_recovery_streams_once_and_persists_only_the_fresh_edit(self):
+        call = {"id": "edit", "function": {"name": "write_file", "arguments": json.dumps({
+            "path": "agent.py", "old_text": "True", "content": "False"})}}
+        model = SimpleNamespace(model="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelTokenLimitError("limit", cause="output", has_tools=True, text="private fragment"),
+            ModelResponse([call], ""), ModelResponse([], "Edited.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=self.db, backend="openai")
+            self.run_command("/code", client=client)
+            events = self.run_command("Make it false", client=client)
+            self.assertEqual(events[-1]["payload"]["status"], "completed")
+            self.assertEqual([e["kind"] for e in events].count("tool_recovery"), 1)
+            self.assertEqual([e["kind"] for e in events].count("tool_started"), 1)
+            self.assertEqual((self.workspace / "agent.py").read_text(), "fixture = False\n")
+            with closing(SessionStore(self.db)) as store:
+                session, = [s for s in store.list_sessions() if s["mode"] == "code"]
+                saved = store.get_session(session["id"])["history_json"]
+                self.assertIn("edit", saved)
+                self.assertNotIn("one smaller operation", saved)
+                self.assertNotIn("private fragment", str([events, saved]))
+
+    def test_web_continuation_displays_once_and_keeps_incomplete_answer_out_of_history(self):
+        model = SimpleNamespace(model="fixture", model_id="fixture", reasoning_effort=None, close=Mock(),
+            respond=Mock(side_effect=[ModelTokenLimitError("stop", text="The answer is ", cause="output"),
+                                      ModelResponse([], "four."),
+                                      ModelTokenLimitError("stop", text="Private prefix", cause="output"),
+                                      ModelTokenLimitError("stop", text=" more", cause="output")]))
+        with (patch("inquiry_loop.web.controller.agent.create_model", return_value=model),
+              patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "true", "INQUIRY_RECOVERY_CALLS": "1"})):
+            client = self.open_client(db=self.db, backend="strata", model="fixture")
+            self.run_command("/chat", client=client)
+            first = self.run_command("First", client=client)
+            self.assertEqual([e["kind"] for e in first].count("answer_recovery"), 1)
+            self.assertEqual(first[-1]["payload"]["answer"], "The answer is four.")
+            second = self.run_command("Second", client=client)
+            self.assertEqual(second[-1]["payload"]["status"], "incomplete")
+            self.assertIn("Private prefix more", second[-1]["payload"]["answer"])
+            self.assertEqual([m["content"] for m in self.state(client)["history"]],
+                             ["First", "The answer is four."])
+
+    def test_chat_context_retry_preserves_history(self):
+        model = SimpleNamespace(model="fixture", model_id="fixture", reasoning_effort=None, respond=Mock(side_effect=[
+            ModelResponse([], "First answer"), ModelTokenLimitError("Overflow", cause="context"),
+            ModelResponse([], "Second answer", {"prompt_tokens": 20, "generation_tokens": 5})]))
+        with (patch("inquiry_loop.web.controller.agent.create_model", return_value=model),
+              patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "true", "INQUIRY_RECOVERY_CALLS": "1"})):
+            client = self.open_client(db=self.db, backend="strata", model="fixture")
+            self.run_command("/chat", client=client)
+            self.run_command("First", client=client)
+            events = self.run_command("Second", client=client)
+            self.assertEqual([e["kind"] for e in events].count("context_retry"), 1)
+            outcome, = [e["payload"] for e in events if e["kind"] == "outcome"]
+            self.assertIn("recoveries 1", outcome["token_summary"])
+            self.assertEqual(outcome["omitted_turns"], 1)
+            self.assertEqual([m["content"] for m in self.state(client)["history"]],
+                             ["First", "First answer", "Second", "Second answer"])
+            self.assertEqual(model.respond.call_args.args[0], [{"role": "user", "content": "Second"}])
+
+    def test_successful_chat_reports_last_attempt_usage(self):
+        model = Mock(model_id="fixture", max_tokens=128, max_context_tokens=512,
+                     respond=Mock(return_value=ModelResponse([], "Ready", {"prompt_tokens": 100,
+                                                                          "generation_tokens": 5})))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=None, backend="strata")
+            self.run_command("/chat", client=client)
+            events = self.run_command("Question", client=client)
+            outcome, = [e["payload"] for e in events if e["kind"] == "outcome"]
+            self.assertIn("prompt 100 · generated 5 · output cap 128", outcome["token_summary"])
+            self.assertIn("remaining 407", outcome["token_summary"])
+
+    @patch.dict("os.environ", {"INQUIRY_TOKEN_RECOVERY": "false"})
     def test_model_token_limit_is_streamed_and_traced(self):
         counts = {"prompt_tokens": 1200, "completion_tokens": 4096, "max_tokens": 4096, "context_size": 8192}
         model = Mock(model_id="fixture.gguf", model_path=Path("fixture.gguf"),
@@ -785,14 +857,18 @@ class WebTests(unittest.TestCase):
                     client = self.open_client(db=db, backend="llama")
                     self.run_command("/chat", client=client)
                     events = self.run_command("Question", client=client)
-                    self.assertIn({"kind": "model_token_limit", "payload": counts}, events)
+                    diagnostic, = [e["payload"] for e in events if e["kind"] == "model_token_limit"]
+                    self.assertEqual({k: diagnostic[k] for k in counts}, counts)
+                    self.assertEqual(diagnostic["cause"], "output")
+                    self.assertIn("remaining 2896", diagnostic["summary"])
+                    self.assertIn("Warning", diagnostic["summary"])
                     if db is not None:
                         outcome, = [event["payload"] for event in events if event["kind"] == "outcome"]
                         self.assertEqual(outcome["status"], "failed")
                         with closing(SessionStore(db)) as store:
                             diagnostics, = [event for event in store.events(outcome["run_id"])
                                             if event["kind"] == "model_token_limit"]
-                        self.assertEqual(json.loads(diagnostics["payload_json"]), counts)
+                        self.assertEqual(json.loads(diagnostics["payload_json"]), diagnostic)
 
     def test_untraced_research_keeps_unavailable_verdict_in_the_answer_view(self):
         model = Mock(model_id="fixture", reasoning_effort=None,

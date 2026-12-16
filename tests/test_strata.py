@@ -12,9 +12,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
+from inquiry_loop.token_budget import TokenBudget
 from inquiry_loop import agent, cli
 from inquiry_loop.backends.strata_eng import StrataModel, _base_url
-from inquiry_loop.response_types import accepts_images
+from inquiry_loop.request_metrics import RequestMetrics
+from inquiry_loop.response_types import ModelTokenLimitError, RunContext, accepts_images
 
 
 def completion(text="done", calls=None, finish=None):
@@ -147,7 +149,7 @@ class StrataTests(unittest.TestCase):
         model = self.make_model(model="gyro-s")
         model.respond([])
         self.assertEqual(model.last_stats, {
-            "generation_tokens": 23, "generation_seconds": 2, "generation_tps": 12})
+            "completion_tokens": None, "generation_tokens": 23, "generation_seconds": 2, "generation_tps": 12})
         self.client.chat.completions.create.return_value = completion()
         model.respond([])
         self.assertEqual(model.last_stats, {})
@@ -194,7 +196,7 @@ class StrataTests(unittest.TestCase):
                                 (400, "context overflow"), (500, "HTTP 500")):
             self.client.chat.completions.create.reset_mock()
             self.client.chat.completions.create.side_effect = APIStatusError(status)
-            with self.subTest(status=status), self.assertRaisesRegex(RuntimeError, message):
+            with self.subTest(status=status), self.assertRaisesRegex(ValueError if status == 400 else RuntimeError, message):
                 model.respond([])
             self.client.chat.completions.create.assert_called_once()
 
@@ -205,10 +207,166 @@ class StrataTests(unittest.TestCase):
             with self.subTest(error=error), self.assertRaisesRegex(RuntimeError, message):
                 self.make_model()
 
+    def test_confirmed_overflow_compacts_once_and_keeps_active_image_and_tool_result(self):
+        model = self.make_model(max_tokens=4096, timeout=15)
+        create = self.client.chat.completions.create
+        create.side_effect = [APIStatusError(400), completion("done")]
+        system = {"role": "system", "content": "stay"}
+        old = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "reply"}]
+        active = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": "image"}}]},
+                  {"role": "assistant", "tool_calls": [{"id": "t"}]},
+                  {"role": "tool", "tool_call_id": "t", "content": "result"}]
+        metrics = RequestMetrics()
+        context = RunContext(budget=TokenBudget())
+        messages = [system, *old, *active]
+        result = context.respond(model, messages, metrics=metrics)
+        first, retry = [call.kwargs for call in create.call_args_list]
+        self.assertEqual(first["messages"], [system, *old, *active])
+        self.assertEqual(retry["messages"], [system, *active])
+        self.assertEqual(retry["max_tokens"], 4096)
+        self.assertEqual(retry["tools"], first["tools"])
+        self.assertTrue(0 < retry["timeout"] <= 15)
+        self.assertEqual(result.text, "done")
+        self.assertEqual(metrics.calls, 2)
+        self.assertEqual(metrics.recoveries, 1)
+        self.assertEqual(metrics.history_turns_omitted, 1)
+        self.assertIsNone(metrics.attempts[-1]["context_size"])
+
+    def test_cli_opt_in_merges_one_answer_and_reports_incomplete_exit_code(self):
+        for finish, expected_code in (("stop", 0), ("length", 2)):
+            self.client.chat.completions.create.side_effect = [
+                completion("Visible prefix ", finish="length"), completion("ending.", finish=finish)]
+            with (patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "true"}),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(cli.main(["--no-trace", "--llm=strata", "assess"]), expected_code)
+            self.assertEqual(output.getvalue().count("Visible prefix ending."), 1)
+            self.assertIn("recoveries 1", output.getvalue())
+            self.assertEqual("Incomplete answer" in output.getvalue(), expected_code == 2)
+
+    def test_length_with_explicit_refusal_never_retries(self):
+        reply = completion(None, [tool_call("list_dir", {})], "length")
+        reply.choices[0].message.refusal = "Declined"
+        create = self.client.chat.completions.create
+        create.return_value = reply
+        with self.assertRaisesRegex(ValueError, "refused"):
+            agent.run_agent("Inspect", self.make_model(), context=RunContext(budget=TokenBudget()), verbose=False)
+        create.assert_called_once()
+
+    def test_discard_complete_sibling_and_malformed_fragment_before_retry(self):
+        model = self.make_model(max_tokens=4096)
+        complete = tool_call("write_file", {"path": "discarded", "content": "private"}, "sibling")
+        broken = tool_call("write_file", {}, "broken")
+        broken.function.arguments = '{"path":"unfinished'
+        small = tool_call("read_file", {"path": "draft", "limit": 120}, "small")
+        create = self.client.chat.completions.create
+        create.side_effect = [completion("Private fragment", [complete, broken], "length"),
+                              completion(None, [small]), completion("Read the excerpt.")]
+        events = []
+        context = RunContext(budget=TokenBudget(), emit=lambda kind, data: events.append((kind, data)))
+        write, read = Mock(), Mock(return_value={"content": "excerpt"})
+        answer = agent.run_agent("Inspect", model, context=context, verbose=False,
+                                 tools={"write_file": write, "read_file": read})
+        self.assertEqual(answer, "Read the excerpt.")
+        write.assert_not_called()
+        read.assert_called_once_with(path="draft", limit=120)
+        first, retry, final = [item.kwargs for item in create.call_args_list]
+        self.assertEqual(first["tools"], retry["tools"])
+        self.assertEqual(retry["max_tokens"], 4096)
+        self.assertFalse(retry["parallel_tool_calls"])
+        self.assertIn("one smaller operation", retry["messages"][0]["content"])
+        for secret in ("private", "unfinished", "sibling", "Private fragment"):
+            self.assertNotIn(secret, str([events, retry, final, context.messages]))
+
+    def test_unknown_4096_stop_requests_brief_answer_and_hides_reasoning(self):
+        model = self.make_model(max_tokens=4096)
+        reply = completion(None, finish="length")
+        reply.choices[0].message.reasoning_content = "private thought"
+        reply.usage = SimpleNamespace(prompt_tokens=13951, completion_tokens=4096,
+                                      completion_tokens_details=SimpleNamespace(reasoning_tokens=4096))
+        create = self.client.chat.completions.create
+        create.side_effect = [reply, completion("Brief result")]
+        events = []
+        context = RunContext(budget=TokenBudget(), emit=lambda name, data: events.append((name, data)))
+        metrics = RequestMetrics()
+        result = agent.run_agent("Assess", model, context=context, metrics=metrics, verbose=False)
+        self.assertEqual(result, "Brief result")
+        first, second = [call.kwargs for call in create.call_args_list]
+        self.assertIn("tools", first)
+        self.assertNotIn("tools", second)
+        self.assertIn("brief final answer", second["messages"][0]["content"])
+        self.assertEqual(second["max_tokens"], 4096)
+        self.assertLessEqual(second["timeout"], model.timeout)
+        self.assertNotIn("private thought", str([events, second, context.messages]))
+        self.assertEqual(metrics.attempts[0]["reasoning_tokens"], 4096)
+        self.assertEqual(metrics.attempts[0]["response_kind"], "unknown")
+        self.assertEqual(metrics.recoveries, 1)
+
+    def test_empty_continuation_preserves_labelled_prefix(self):
+        model = self.make_model()
+        self.client.chat.completions.create.side_effect = [completion("Visible prefix", finish="length"),
+                                                          completion("")]
+        context = RunContext(budget=TokenBudget())
+        result = agent.run_agent("Assess", model, context=context, verbose=False)
+        self.assertIn("Incomplete answer", result)
+        self.assertIn("Visible prefix", result)
+        self.assertEqual(context.messages, [])
+
+    def test_reported_output_stop_does_not_trigger_context_retry(self):
+        model = self.make_model(max_tokens=4096)
+        reply = completion("fragment", finish="length")
+        reply.usage = SimpleNamespace(prompt_tokens=14105, completion_tokens=4096)
+        create = self.client.chat.completions.create
+        create.return_value = reply
+        context = RunContext(budget=TokenBudget())
+        messages = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "reply"},
+                    {"role": "user", "content": "latest"}]
+        with self.assertRaises(ModelTokenLimitError) as failure:
+            context.respond(model, messages)
+        self.assertEqual(failure.exception.cause, "output")
+        create.assert_called_once()
+
+    def test_token_limits_report_counts_without_partial_content(self):
+        model = self.make_model(max_tokens=4096)
+        action = Mock()
+        call = tool_call("write_file", {"path": "unused", "content": "secret argument"})
+        for text, calls, kind in (("secret text", None, "text"), (None, [call], "tool_call"),
+                                  ("secret text", [call], "mixed"), ("<think>secret", None, "unknown")):
+            reply = completion(text, calls, "length")
+            reply.usage = SimpleNamespace(prompt_tokens=350, completion_tokens=4096)
+            self.client.chat.completions.create.return_value = reply
+            metrics = RequestMetrics()
+            events = []
+            context = RunContext(emit=lambda name, data: events.append((name, data)))
+            with (self.subTest(kind=kind), patch.dict(agent.TOOLS, {"write_file": action}),
+                  self.assertRaises(ModelTokenLimitError) as caught):
+                agent.run_agent("test", model, metrics=metrics, context=context, verbose=False)
+            self.assertEqual(caught.exception.partial_text, text if kind == "text" else None)
+            self.assertEqual(metrics.calls, 1)
+            self.assertEqual(metrics.recoveries, 0)
+            name, data = events[-1]
+            self.assertEqual(name, "model_token_limit")
+            self.assertEqual(data["response_kind"], kind)
+            self.assertEqual(data["cause"], "output")
+            self.assertIn("prompt 350 · generated 4096 · output cap 4096", data["summary"])
+            self.assertNotIn("secret", json.dumps([events, metrics.as_dict(), str(caught.exception)]))
+            action.assert_not_called()
+
+    def test_missing_usage_cli_does_not_assume_cap_was_generated(self):
+        self.client.chat.completions.create.return_value = completion("private fragment", finish="length")
+        with (patch.dict(os.environ, {"STRATA_MAX_TOKENS": "4096"}),
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              contextlib.redirect_stderr(io.StringIO()) as errors,
+              self.assertRaises(SystemExit)):
+            cli.main(["--no-trace", "--llm=strata", "test"])
+        self.assertIn("generated unknown · output cap 4096", output.getvalue())
+        self.assertIn("limit type unknown", output.getvalue())
+        self.assertNotIn("private fragment", output.getvalue() + errors.getvalue())
+        self.client.chat.completions.create.assert_called_once()
+
     def test_reject_partial_empty_or_malformed_completions(self):
         model = self.make_model(model="gyro-s")
         self.client.chat.completions.create.return_value = completion("unfinished assessment", [tool_call("write_file", {"path": "unused", "content": "partial"})], finish="length")
-        with self.assertRaisesRegex(ValueError, r"2048 tokens.*no tool calls.*restart"):
+        with self.assertRaisesRegex(ValueError, r"2048 tokens.*no tool calls.*shorter"):
             model.respond([])
         invalid_call = tool_call("read_file", {})
         invalid_call.function.arguments = "{"

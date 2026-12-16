@@ -9,6 +9,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 
+from inquiry_loop.token_budget import TokenBudget
 from inquiry_loop import agent, cli, research
 from inquiry_loop.backends.llama_eng import LlamaModel
 from inquiry_loop.cancellation import Cancellation, RequestCancelled
@@ -240,6 +241,7 @@ llamacpp:unknown private
         with self.assertRaisesRegex(ValueError, "output or context limit"):
             RunContext(emit=emit).respond(model, [])
         emit.assert_called_once_with("model_token_limit", {
+            "cause": "unknown", "response_kind": "text",
             "prompt_tokens": 10, "completion_tokens": 4, "max_tokens": 2048, "context_size": 8192,
         })
         with self.assertRaisesRegex(ValueError, "No tool was executed"):
@@ -274,6 +276,54 @@ llamacpp:unknown private
         self.assertEqual(context.status, RunStatus.COMPLETED)
         self.assertEqual(answer, "Finished.")
         self.assertEqual(metrics.history_turns_omitted, 1)
+        self.assertEqual(metrics.calls, 4)
+        self.assertEqual(metrics.recoveries, 1)
+        self.assertEqual(metrics.attempts[1]["cause"], "context")
+
+    def test_truncated_tool_retries_once_with_tools_and_no_fragments(self):
+        model = LlamaModel(model_path=self.model_path, tool_schemas=agent.TOOL_SCHEMAS)
+        self.addCleanup(model.close)
+        call = {"type": "function", "id": "dir", "function": {"name": "list_dir", "arguments": "{}"}}
+        self.replies = [completion(calls=[{"id": "discarded-id"}], finish="length"),
+                        completion(calls=[call], finish="tool_calls"), completion("Done.")]
+        directory = Mock(return_value={"entries": []})
+        result = agent.run_agent("List", model, tools={"list_dir": directory}, verbose=False,
+                                 context=RunContext(budget=TokenBudget()))
+        self.assertEqual(result, "Done.")
+        directory.assert_called_once()
+        self.assertIn("tools", self.completions[1])
+        self.assertNotIn("discarded-id", str(self.completions))
+        self.assertEqual(len(self.completions), 3)
+
+    def test_llama_length_then_continuation_does_not_restart_server(self):
+        model = LlamaModel(model_path=self.model_path, tool_schemas=agent.TOOL_SCHEMAS)
+        self.addCleanup(model.close)
+        self.replies = [completion("The answer is ", finish="length"), completion("four.")]
+        result = agent.run_agent("Assess", model, verbose=False, context=RunContext(budget=TokenBudget()))
+        self.assertEqual(result, "The answer is four.")
+        first, retry = self.completions
+        self.assertIn("tools", first)
+        self.assertNotIn("tools", retry)
+        self.start_server.assert_called_once()
+
+    def test_shared_policy_replaces_legacy_retries_even_on_repeated_overflow(self):
+        model = LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.addCleanup(model.close)
+        old = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "reply"}]
+        current = [{"role": "user", "content": "latest"}]
+        for allowance in (0, 1):
+            self.completions.clear()
+            self.replies = [context_error(), context_error(), completion("unexpected")]
+            metrics = RequestMetrics()
+            context = RunContext(budget=TokenBudget(retries=allowance))
+            with self.assertRaisesRegex(ValueError, "smaller file range"):
+                context.respond(model, old + old + current, metrics=metrics)
+            self.assertEqual(len(self.completions), 1 + allowance)
+            self.assertEqual(metrics.calls, 1 + allowance)
+            self.assertEqual(metrics.recoveries, allowance)
+            self.assertEqual(metrics.history_turns_omitted, 2 * allowance)
+            if allowance:
+                self.assertEqual(self.completions[1]["messages"], current)
 
     def test_context_retry_stops_when_the_current_request_does_not_fit(self):
         model = LlamaModel(model_path=self.model_path, tool_schemas=[])

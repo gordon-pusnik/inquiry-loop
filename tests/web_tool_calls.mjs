@@ -86,10 +86,11 @@ const verdict = "Jev evidence check (shadow) — partial (96%, jev-test)";
 const responseText = "Research answer [S1].\n\nSources\n\n- [S1](<https://example.test/source>)";
 showEvent({
   kind: "outcome",
-  payload: { status: "completed", answer: responseText, evidence_checks: [verdict], timing: "1s" },
+  payload: { status: "completed", answer: responseText, evidence_checks: [verdict], timing: "1s", token_summary: "generated 15" },
 });
 assert.deepEqual(results.children.map((entry) => entry.classList.has("tool-call")),
-                 [true, true, true, true, true, false, false]);
+                 [true, true, true, true, true, false, false, false]);
+assert.equal(results.children.at(-2).textContent, "generated 15");
 assert.equal(thinking.hidden, true);
 const answer = get("thread").children.at(-1);
 assert.equal(answer.children[2].children[0].textContent, verdict);
@@ -127,7 +128,7 @@ checkbox.checked = true;
 checkbox.listeners.change();
 assert.equal(results.classList.has("hide-tool-calls"), false);
 assert.equal(stored.get(preference), "true");
-assert.equal(results.children.length, 7);
+assert.equal(results.children.length, 8);
 
 checkbox.checked = false;
 checkbox.listeners.change();
@@ -148,6 +149,16 @@ finishSubmit({ ok: false, json: async () => ({ detail: "Server is busy." }) });
 await command;
 
 showEvent({ kind: "request", payload: { text: "A request that fails after starting" } });
+showEvent({ kind: "tool_recovery", payload: {} });
+assert.match(results.children.at(-1).textContent, /one smaller operation/);
+assert.equal(results.children.at(-1).classList.has("tool-call"), false);
+showEvent({ kind: "answer_recovery", payload: {action: "continue"} });
+assert.match(results.children.at(-1).textContent, /Continuing the interrupted answer/);
+showEvent({ kind: "answer_recovery", payload: {action: "regenerate"} });
+assert.match(results.children.at(-1).textContent, /shorter answer/);
+showEvent({ kind: "context_retry", payload: {history_turns_omitted: 1} });
+assert.match(results.children.at(-1).textContent, /Retrying without older conversation turns/);
+assert.equal(results.children.at(-1).classList.has("tool-call"), false);
 showEvent({ kind: "model_token_limit", payload: {
   prompt_tokens: 8300, completion_tokens: null, max_tokens: 2048, context_size: 8192,
 } });
@@ -155,6 +166,9 @@ const tokenNotice = results.children.at(-1);
 assert.equal(tokenNotice.textContent,
              "Token limit reached · Prompt: 8300 · Generated: unavailable · Output limit: 2048 · Context size: 8192");
 assert.equal(tokenNotice.classList.has("tool-call"), false);
+showEvent({ kind: "model_token_limit", payload: { summary: "generated unknown · output cap 4096" } });
+assert.equal(results.children.at(-1).textContent, "Token limit reached · generated unknown · output cap 4096");
+assert.equal(results.children.at(-1).classList.has("tool-call"), false);
 showEvent({ kind: "error", payload: { message: "Model failed." } });
 assert.equal(thinking.hidden, true);
 

@@ -16,7 +16,7 @@ from inquiry_loop.backends.llama_dashboard import completion_metrics, server_sna
 from inquiry_loop.paths import ENV_FILE
 from inquiry_loop.providers.cache_locks import model_cache_lease
 from inquiry_loop.providers.hub_models import matching_projector
-from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError
+from inquiry_loop.response_types import EmptyModelResponse, ModelResponse, ModelTokenLimitError, reasoning_usage
 
 
 def resolve_server(model_path=None):
@@ -93,6 +93,7 @@ class LlamaModel:
         # Bounded log of completed model calls for the dashboard's recent-requests table.
         self.recent_requests = deque(maxlen=12)
         self._process = self._client = None
+        self.recovery_timeout = timeout
         self._launch_args = (server_command, gpu_layers, timeout)
         self._restart_required = False
         self._cache_lease = ExitStack()
@@ -220,11 +221,12 @@ class LlamaModel:
             # If detection fails, default to no vision support
             pass
 
-    def _complete(self, payload):
+    def _complete(self, payload, retry_timeout=None):
         import httpx
 
         try:
-            reply = self._client.post("/v1/chat/completions", json=payload)
+            options = {"timeout": retry_timeout} if retry_timeout is not None else {}
+            reply = self._client.post("/v1/chat/completions", json=payload, **options)
         except httpx.TimeoutException as exc:
             raise RuntimeError("llama-server timed out. Increase LLAMA_TIMEOUT or request a shorter response.") from exc
         except httpx.RequestError as exc:
@@ -256,7 +258,7 @@ class LlamaModel:
                         and prompt + generated >= self.max_context_tokens - 1)
         return False
 
-    def _token_limit_error(self, message, body):
+    def _token_limit_error(self, message, body, *, cause="unknown"):
         usage = body.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         prompt = usage.get("prompt_tokens")
@@ -264,25 +266,35 @@ class LlamaModel:
         error = body.get("error")
         if type(prompt) is not int and isinstance(error, dict):
             prompt = error.get("n_prompt_tokens")
+        choices = body.get("choices")
+        partial = choices[0].get("message") if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
+        partial = partial if isinstance(partial, dict) else {}
+        if partial.get("refusal"):
+            raise ValueError("The model refused the request. No tool was executed.")
         return ModelTokenLimitError(
-            message,
+            message, cause=cause, text=partial.get("content"), length_stop=cause != "context",
+            **reasoning_usage(usage),
+            has_tools=partial.get("tool_calls") or partial.get("function_call"),
             prompt_tokens=prompt if type(prompt) is int and prompt >= 0 else None,
             completion_tokens=generated if type(generated) is int and generated >= 0 else None,
             max_tokens=self.max_tokens,
             context_size=self.max_context_tokens,
         )
 
-    def respond(self, messages, *, allow_tools=True, cancellation=None):
+    supports_token_budget = True
+
+    def respond(self, messages, *, allow_tools=True, cancellation=None, token_budget=None, retry_timeout=None):
+        self.context_retries = []
         if cancellation is not None:
             cancellation.check()
         if self._restart_required:
             self._launch(*self._launch_args)
             self._restart_required = False
         if cancellation is None:
-            return self._respond(messages, allow_tools)
+            return self._respond(messages, allow_tools, token_budget, retry_timeout)
         try:
             with cancellation.interrupt_with(self._abort_completion):
-                return self._respond(messages, allow_tools)
+                return self._respond(messages, allow_tools, token_budget, retry_timeout)
         finally:
             if self._restart_required:
                 self._stop_server()
@@ -294,7 +306,7 @@ class LlamaModel:
             self._restart_required = True
             self._process.kill()
 
-    def _respond(self, messages, allow_tools):
+    def _respond(self, messages, allow_tools, token_budget, retry_timeout):
         self.last_stats = {}
         if self._process is None or self._process.poll() is not None:
             raise RuntimeError("llama-server is not running.")
@@ -303,13 +315,16 @@ class LlamaModel:
         if allow_tools and self.tool_schemas:
             payload.update(tools=self.tool_schemas, tool_choice="auto", parallel_tool_calls=False)
         started = time.monotonic()
-        reply, result = self._complete(payload)
+        reply, result = (self._complete(payload) if retry_timeout is None
+                         else self._complete(payload, retry_timeout))
         omitted_messages = omitted_turns = 0
         if self._context_exceeded(reply, result):
             turns = [index for index, message in enumerate(messages) if message["role"] == "user"]
-            if len(turns) > 1:
+            if token_budget is None and len(turns) > 1:
                 # Retry with fewer complete prior turns, keeping the current request and its tool results.
                 for omitted_turns in sorted({len(turns) // 2, len(turns) - 1}):
+                    rejected = self._token_limit_error("Context exhausted", result, cause="context")
+                    self.context_retries.append(dict(rejected.diagnostic(), omitted_turns=omitted_turns))
                     omitted_messages = turns[omitted_turns] - turns[0]
                     payload["messages"] = messages[:turns[0]] + messages[turns[omitted_turns]:]
                     reply, result = self._complete(payload)
@@ -318,7 +333,7 @@ class LlamaModel:
             if self._context_exceeded(reply, result):
                 raise self._token_limit_error(
                     "The current request and its tool results exceed the llama.cpp context window. "
-                    "Narrow the task or increase LLAMA_CONTEXT_SIZE.", result)
+                    "Narrow the task or read a smaller file range.", result, cause="context")
         if not reply.is_success:
             raise RuntimeError(f"llama-server rejected the completion (HTTP {reply.status_code}). "
                                "Check the model's chat template and context budget.")
@@ -343,15 +358,17 @@ class LlamaModel:
         if message.get("function_call") is not None or (valid_calls and "tools" not in payload):
             raise ValueError("llama-server returned an unexpected tool call. No tool was executed.")
         if (text is not None and not isinstance(text, str)) or (not valid_calls and not (text or "").strip()):
-            raise ValueError("llama-server returned neither usable text nor tool calls.")
+            raise EmptyModelResponse("llama-server returned neither usable text nor tool calls.")
 
         usage = result.get("usage")
         usage = usage if isinstance(usage, dict) else {}
         timings = result.get("timings")
         timings = timings if isinstance(timings, dict) else {}
         self.last_stats = {"prompt_tokens": usage.get("prompt_tokens"),
+                           "completion_tokens": usage.get("completion_tokens"),
                            "generation_tokens": usage.get("completion_tokens"),
                            "generation_seconds": time.monotonic() - started, "speed_kind": "request"}
+        self.last_stats.update(reasoning_usage(usage))
         if omitted_turns:
             self.last_stats.update(history_turns_omitted=omitted_turns, history_messages_omitted=omitted_messages)
         decoded = timings.get("predicted_n")

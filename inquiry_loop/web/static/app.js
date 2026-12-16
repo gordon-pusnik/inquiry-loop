@@ -319,6 +319,7 @@ function showEvent({kind, payload}) {
       thread.append(messageCard("assistant", payload.answer, payload.evidence_checks));
     }
     if (payload.error) note(payload.error, true);
+    if (payload.token_summary && !payload.error) note(payload.token_summary);
     note(payload.status === "interrupted" ? "Request stopped." : payload.status + " · " + payload.timing);
     if (payload.omitted_turns) note("Older turns omitted from the model context: " + payload.omitted_turns);
   } else if (kind === "stopped") {
@@ -363,10 +364,18 @@ function showEvent({kind, payload}) {
     activity("evidence check", payload).classList.add("tool-call");
   } else if (kind === "research_followup") {
     activity("research followup", payload).classList.add("tool-call");
+  } else if (kind === "tool_recovery") {
+    note("Discarded the interrupted tool batch. Requesting one smaller operation.");
+  } else if (kind === "answer_recovery") {
+    note(payload.action === "continue" ? "Continuing the interrupted answer with tools disabled."
+                                        : "Requesting a shorter answer with tools disabled.");
+  } else if (kind === "context_retry") {
+    note("Context limit reached. Retrying without older conversation turns. Saved history is unchanged.");
   } else if (kind === "model_token_limit") {
     const {prompt_tokens, completion_tokens, max_tokens, context_size} = payload;
-    note(`Token limit reached · Prompt: ${prompt_tokens ?? "unavailable"} · Generated: ${completion_tokens ?? "unavailable"}` +
-         ` · Output limit: ${max_tokens} · Context size: ${context_size}`);
+    note(payload.summary ? "Token limit reached · " + payload.summary :
+         `Token limit reached · Prompt: ${prompt_tokens ?? "unavailable"} · Generated: ${completion_tokens ?? "unavailable"}` +
+         ` · Output limit: ${max_tokens ?? "unknown"} · Context size: ${context_size ?? "unknown"}`);
   } else if (kind === "models") {
     const panel = node("div", undefined, "result");
     if (!payload.items.length) panel.append(node("p", "No matching models."));

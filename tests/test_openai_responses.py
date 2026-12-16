@@ -170,14 +170,52 @@ class ResponsesTests(unittest.TestCase):
         self.assertNotIn("Phoenix city census estimate", synthesis["input"][-1]["content"])
         self.assertIn("gap", planner["input"][0]["content"])
 
+    def test_continuation_replays_assembled_answer_instead_of_ending(self):
+        from inquiry_loop.actions import _run_chat
+        from inquiry_loop.response_types import RunContext
+        from inquiry_loop.token_budget import TokenBudget
+        self.replies = [([REASONING, message("Beginning ")], {"status": "incomplete",
+                         "incomplete_details": {"reason": "max_output_tokens"}}),
+                        ([message("ending.")], {}), ([message("Followup.")], {})]
+        context = RunContext(budget=TokenBudget())
+        with contextlib.closing(agent.create_model("openai")) as model:
+            answer = _run_chat("Question", model, max_steps=2, metrics=None, context=context)
+            self.assertEqual(answer, "Beginning ending.")
+            next_context = RunContext(previous_messages=context.messages, replay_items=context.replay_items)
+            _run_chat("Next", model, max_steps=2, metrics=None, context=next_context)
+        self.assertNotIn("opaque-replay-token", str(self.requests[1]))
+        self.assertEqual(self.requests[2]["input"][1], {"role": "assistant", "content": answer})
+
+    def test_tool_retry_preserves_prior_replay_items_and_discards_incomplete_batch(self):
+        from inquiry_loop.response_types import RunContext
+        from inquiry_loop.token_budget import TokenBudget
+
+        broken = dict(TOOL_CALL, id="fc_broken", call_id="broken", arguments='{"private":')
+        self.replies = [([REASONING, TOOL_CALL], {}),
+                        ([broken], {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}}),
+                        ([message("Done.")], {})]
+        directory = Mock(return_value={"entries": []})
+        with contextlib.closing(agent.create_model("openai")) as model:
+            answer = agent.run_agent("List", model, context=RunContext(budget=TokenBudget()),
+                                     tools={"list_dir": directory}, verbose=False)
+        self.assertEqual(answer, "Done.")
+        directory.assert_called_once()
+        retry = self.requests[-1]
+        self.assertIn("tools", retry)
+        self.assertEqual(retry["input"][1:], self.requests[1]["input"][1:])
+        self.assertIn(REASONING, retry["input"])
+        self.assertNotIn("broken", str(retry))
+
     def test_incomplete_response_does_not_dispatch_tools(self):
         self.replies = [([TOOL_CALL], {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"}})]
         directory = Mock()
         with (contextlib.closing(agent.create_model("openai")) as model,
               patch.dict(agent.TOOLS, {"list_dir": directory}),
-              self.assertRaisesRegex(ValueError, "incomplete result")):
+              self.assertRaisesRegex(ValueError, "incomplete result") as failure):
             agent.run_agent("List this directory.", model, verbose=False)
         directory.assert_not_called()
+        self.assertEqual(failure.exception.cause, "output")
+        self.assertEqual(failure.exception.response_kind, "tool_call")
 
     def test_unsupported_effort_is_rejected_only_for_responses_models(self):
         with patch.dict(os.environ, {"OPENAI_REASONING_EFFORT": "none"}):

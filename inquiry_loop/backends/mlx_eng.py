@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from inquiry_loop.response_types import ModelResponse
+from inquiry_loop.response_types import EmptyModelResponse, ModelResponse, ModelTokenLimitError
 
 import copy
 from collections import deque
@@ -17,6 +17,7 @@ from time import perf_counter
 from uuid import uuid4
 
 from inquiry_loop.paths import ENV_FILE
+from inquiry_loop.token_budget import fit_prompt
 from inquiry_loop.providers.cache_locks import cache_mutation, model_cache_lease
 
 
@@ -142,6 +143,7 @@ class MLXModel:
             self.timeout_seconds = int(os.environ.get("MLX_TIMEOUT", "0"))
         except ValueError:
             raise ValueError(timeout_error) from None
+        self.recovery_timeout = self.timeout_seconds or None
         if self.timeout_seconds < 0:
             raise ValueError(timeout_error)
         if not 0 < self.max_tokens < self.max_context_tokens or self.prefill_step_size <= 0 or cache_mb < 0:
@@ -211,7 +213,7 @@ class MLXModel:
                     function["arguments"] = json.loads(function["arguments"])
         return history
 
-    def _parse_response(self, text):
+    def _parse_response(self, text, *, continuation=False):
         start, end = self._tool_markers or (None, None)
         think_start = getattr(self.tokenizer, "think_start", None)
         think_end = getattr(self.tokenizer, "think_end", None)
@@ -252,9 +254,11 @@ class MLXModel:
                 stop = min((n for n in markers if n >= 0), default=len(text))
                 answer.append(text[position:stop])
                 position = stop
-        result = "".join(answer).strip()
-        if not calls and not result:
-            raise ValueError("MLX-LM returned neither a tool call nor an answer.")
+        result = "".join(answer)
+        if not continuation:
+            result = result.strip()
+        if not calls and not result.strip():
+            raise EmptyModelResponse("MLX-LM returned neither a tool call nor an answer.")
         return calls, result
 
     supports_cancellation = True
@@ -262,7 +266,9 @@ class MLXModel:
     # Setting this to False ensures image tool results fall back to metadata-only mode.
     supports_vision = False
 
-    def respond(self, messages, *, allow_tools=True, cancellation=None):
+    supports_token_budget = True
+
+    def respond(self, messages, *, allow_tools=True, cancellation=None, token_budget=None, retry_timeout=None):
         if cancellation is not None:
             cancellation.check()
         started = perf_counter()
@@ -271,7 +277,8 @@ class MLXModel:
         if allow_tools and self.tool_schemas and self._tool_markers is None:
             raise ValueError("This MLX model has no supported native tool calling. Use Chat or Research, "
                              "or select a tool-capable model for Code.")
-        deadline = started + self.timeout_seconds if self.timeout_seconds else None
+        timeout = self.timeout_seconds if retry_timeout is None else retry_timeout
+        deadline = started + timeout if timeout else None
 
         def check_progress(*_):
             if cancellation is not None:
@@ -283,21 +290,30 @@ class MLXModel:
         reset_peak = getattr(self.mx, "reset_peak_memory", None)
         if callable(reset_peak):
             reset_peak()
-        history = self._messages(messages)
         plain_prompt = getattr(self.tokenizer, "has_chat_template", True) is False
-        if plain_prompt:
-            turns = [f"{message['role'].capitalize()}: {message['content']}" for message in history]
-            prompt = "\n\n".join([*turns, "Assistant:"])
-            tokens = self.tokenizer.encode(prompt, add_special_tokens=True)
-        else:
-            prompt = self.tokenizer.apply_chat_template(
-                history, tools=self.tool_schemas if allow_tools else None, tokenize=False,
-                add_generation_prompt=True, enable_thinking=self.enable_thinking,
-            )
-            tokens = self.tokenizer.encode(prompt, add_special_tokens=False)
+
+        def encode(candidate):
+            check_progress()
+            history = self._messages(candidate)
+            if plain_prompt:
+                turns = [f"{message['role'].capitalize()}: {message['content']}" for message in history]
+                prompt = "\n\n".join([*turns, "Assistant:"])
+            else:
+                prompt = self.tokenizer.apply_chat_template(
+                    history, tools=self.tool_schemas if allow_tools else None, tokenize=False,
+                    add_generation_prompt=True, enable_thinking=self.enable_thinking,
+                )
+            return self.tokenizer.encode(prompt, add_special_tokens=plain_prompt), prompt
+
+        minimum = max(1, (self.reasoning_budget or 0) + 1)
+        tokens, prompt, limit, budget_stats = fit_prompt(
+            messages, encode, self.max_context_tokens, self.max_tokens, token_budget, minimum)
         check_progress()
-        if len(tokens) + self.max_tokens > self.max_context_tokens:
-            raise ValueError("MLX context budget exceeded. Shorten the task or adjust MLX_MAX_CONTEXT_TOKENS within your memory budget.")
+        if not limit:
+            raise ModelTokenLimitError(
+                "MLX context budget exceeded. Shorten the task or read a smaller file range.", cause="context",
+                prompt_tokens=len(tokens), completion_tokens=0, max_tokens=self.max_tokens,
+                context_size=self.max_context_tokens, budget_stats=budget_stats)
         visible = _VisibleText(self.tokenizer, self._tool_markers)
         think_start = getattr(self.tokenizer, "think_start", None)
         inside = bool(isinstance(think_start, str) and think_start and prompt.rstrip().endswith(think_start))
@@ -313,7 +329,7 @@ class MLXModel:
             parts.append(think_start)
             visible.feed(think_start)
         stream = self._stream_generate(
-            self.model, self.tokenizer, prompt=tokens, max_tokens=self.max_tokens,
+            self.model, self.tokenizer, prompt=tokens, max_tokens=limit,
             sampler=sampler, prefill_step_size=self.prefill_step_size, **options,
         )
         try:
@@ -353,12 +369,27 @@ class MLXModel:
                 pass
             finally:
                 self.mx.clear_cache()
+        self.last_stats.update(budget_stats)
         if finish != "stop":
-            raise ValueError(f"MLX-LM did not finish within its output budget ({self.max_tokens} tokens); partial output was discarded and no partial tool calls were executed. Request a concise assessment or increase MLX_MAX_TOKENS within the context budget.")
+            if finish != "length":
+                raise ValueError("MLX-LM stopped unexpectedly. Partial output was discarded.")
+            # Never treat unfinished reasoning or tool markup as an answer.
+            fragment = "".join(parts)
+            if inside or fragment.startswith("<think>"):
+                fragment = fragment.partition("</think>")[2]
+            has_tools = self._tool_markers and self._tool_markers[0] in fragment
+            if has_tools:
+                fragment = fragment.partition(self._tool_markers[0])[0]
+            raise ModelTokenLimitError(
+                f"MLX-LM did not finish within its output budget ({limit} tokens); "
+                "partial output was discarded and no partial tool calls were executed.",
+                cause="output", prompt_tokens=len(tokens), completion_tokens=self.last_stats["generation_tokens"],
+                max_tokens=limit, context_size=self.max_context_tokens, has_tools=has_tools, budget_stats=budget_stats,
+                text=fragment if self.last_stats["ttft_seconds"] is not None else None)
         generated = "".join(parts)
         if plain_trim:
             generated = generated[:-plain_trim]
-        calls, text = self._parse_response(generated)
+        calls, text = self._parse_response(generated, continuation=bool(token_budget and token_budget.continuation))
         return ModelResponse.from_parts(calls, text, self.last_stats, finish)
 
     def close(self):

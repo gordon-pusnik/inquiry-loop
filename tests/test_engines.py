@@ -10,6 +10,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import ANY, Mock, patch
 
+from inquiry_loop.response_types import RunContext
+from inquiry_loop.token_budget import TokenBudget
 from inquiry_loop import agent, cli
 from inquiry_loop.backends.airllm_eng import AirLLMModel
 from inquiry_loop.backends.openai_eng import OpenAIModel
@@ -33,7 +35,7 @@ class BackendTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(cli.main(["--no-trace", *argv]), 0)
                 factory.assert_called_once_with(backend, stub=False, model_path=path)
-                run.assert_called_once_with("hello", factory.return_value, max_steps=agent.MAX_STEPS, metrics=ANY)
+                run.assert_called_once_with("hello", factory.return_value, max_steps=agent.MAX_STEPS, metrics=ANY, context=ANY)
 
     def test_cli_rejects_invalid_backend_and_irrelevant_path(self):
         for argv in (["--llm=unknown"], ["--model-path", "/model"]):
@@ -128,10 +130,22 @@ class BackendTests(unittest.TestCase):
             model.respond([{"role": "user", "content": "hello"}])
         model.model.model_generate.assert_not_called()
 
+    def test_airllm_budget_uses_formatted_input_without_changing_model(self):
+        model = self.make_local_model(['{"answer":"ok"}'])
+        model.max_context_tokens = 12
+        context = RunContext(budget=TokenBudget(margin=3))
+        response = context.respond(model, [{"role": "user", "content": "hi"}])
+        self.assertEqual(response.stats["max_tokens"], 6)
+        self.assertEqual(model.max_new_tokens, 8)
+        self.assertEqual(response.text, "ok")
+        model.tokenizer.assert_called_once()
+
     def test_airllm_token_limit_closes_stream(self):
         model = self.make_local_model(['{"answer":"ok"}'])
         model.max_new_tokens = 1
-        self.assertEqual(tuple(model.respond([])), ([], "ok"))
+        with self.assertRaisesRegex(ValueError, "output-token limit"):
+            model.respond([])
+        model.tokenizer.decode.assert_not_called()
         self.assertEqual(len(self.closed_streams), 1)
 
     def test_airllm_model_config_applied_before_generation(self):

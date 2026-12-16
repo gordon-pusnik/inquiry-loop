@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 from inquiry_loop import agent, cli
 from inquiry_loop.request_metrics import RequestMetrics
-from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus
+from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError, RunContext, RunStatus
 from inquiry_loop.session_store import SessionRunner, SessionStore
 
 
@@ -259,6 +259,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(calls[0]['function']['name'], 'list_dir')
         self.assertIsInstance(agent.StubModel().respond([]), ModelResponse)
 
+    @patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "false"})
     def test_openai_truncation_is_failed_without_executing_partial_calls(self):
         from inquiry_loop.backends.openai_eng import OpenAIModel
         model = OpenAIModel.__new__(OpenAIModel)
@@ -272,6 +273,73 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(result.status, RunStatus.FAILED)
         action.assert_not_called()
         self.assertIn('output-token limit', result.error)
+        self.assertIn("Attempt 1 · prompt unknown · generated unknown · limit unknown", self.runner.stats_text())
+        with contextlib.closing(SessionStore(self.path)) as reopened:
+            run, = reopened.runs(result.session_id)
+            stats = json.loads(run["stats_json"])
+            self.assertEqual(stats["calls"], 1)
+            self.assertEqual(stats["attempts"][0]["response_kind"], "mixed")
+            self.assertNotIn("unused", run["stats_json"])
+            self.assertNotIn("unused", str([e["payload_json"] for e in reopened.events(result.run_id)]))
+            self.assertEqual(json.loads(reopened.get_session(result.session_id)["history_json"]), [])
+
+    @patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "true", "INQUIRY_RECOVERY_CALLS": "1"})
+    def test_openai_repeated_tool_truncation_never_saves_fragments(self):
+        from inquiry_loop.backends.openai_eng import OpenAIModel
+        model = OpenAIModel.__new__(OpenAIModel)
+        model.model, model.tool_schemas, model.client = "test", agent.TOOL_SCHEMAS, Mock()
+        create = model.client.chat.completions.create
+        create.return_value = SimpleNamespace(choices=[SimpleNamespace(
+            finish_reason="length", message=SimpleNamespace(content="private text",
+                tool_calls=[tool("write_file", path="unused", content="private content")]))])
+        action = Mock()
+        with patch.dict(agent.TOOLS, {"write_file": action}):
+            result = self.run_task(model)
+        self.assertEqual(result.status, RunStatus.INCOMPLETE)
+        self.assertEqual(create.call_count, 2)
+        action.assert_not_called()
+        self.assertEqual(result.stats["recoveries"], 1)
+        self.assertNotIn("private", str([create.call_args, self.store.events(result.run_id)]))
+        self.assertEqual(json.loads(self.store.get_session(result.session_id)["history_json"]), [])
+
+    @patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "true", "INQUIRY_RECOVERY_CALLS": "1"})
+    def test_cli_tool_retry_then_resume_uses_only_completed_edit(self):
+        path = Path(self.directory.name) / "target.txt"
+        path.write_text("Before")
+        fresh = tool("write_file", path=str(path), content="After", old_text="Before")
+        model = Model([ModelTokenLimitError("stop", cause="output", has_tools=True, text="secret fragment"),
+                       ModelResponse([fresh], ""), ModelResponse([], "Saved.")])
+        args = ["--llm=mlx", "--db", str(self.path)]
+        with (patch("inquiry_loop.cli.create_model", return_value=model),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main([*args, "Edit"]), 0)
+        self.assertEqual(path.read_text(), "After")
+        self.assertIn("recoveries 1", output.getvalue())
+        self.assertNotIn("secret fragment", output.getvalue())
+        session, = self.store.list_sessions()
+        resumed = Model()
+        with (patch("inquiry_loop.cli.create_model", return_value=resumed),
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(cli.main([*args, "--resume", session["id"], "What changed?"]), 0)
+        prompt, = resumed.histories
+        self.assertEqual([m["role"] for m in prompt], ["system", "user", "assistant", "tool", "assistant", "user"])
+        self.assertNotIn("one smaller operation", str(prompt))
+        self.assertNotIn("secret fragment", str(prompt))
+
+    def test_cli_context_retry_survives_session_reload(self):
+        model = Model([ModelResponse([], "one"), ModelTokenLimitError("Overflow", cause="context"),
+                       ModelResponse([], "two", {"prompt_tokens": 10, "generation_tokens": 3})])
+        with (patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "true", "INQUIRY_RECOVERY_CALLS": "1"}),
+              patch("inquiry_loop.cli.create_model", return_value=model),
+              patch("builtins.input", side_effect=["first", "second", "/quit"]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["--llm=mlx", "--interactive", "--db", str(self.path)]), 0)
+        self.assertIn("recoveries 1", output.getvalue())
+        self.assertEqual([len(prompt) for prompt in model.histories], [2, 4, 2])
+        with contextlib.closing(SessionStore(self.path)) as reopened:
+            session, = reopened.list_sessions()
+            saved = json.loads(reopened.get_session(session["id"])["history_json"])
+            self.assertEqual([m["content"] for m in saved], ["first", "one", "second", "two"])
 
     def test_cli_commands_and_continuing_history(self):
         model = Model()

@@ -209,6 +209,7 @@ class ResearchTests(unittest.TestCase):
         self.assertNotIn(QUESTION, str(model.respond.call_args_list[2]))
         self.assertEqual(output.getvalue().count("partial (73%, jev-example)\nopenai processed request"), 2)
 
+    @patch.dict("os.environ", {"INQUIRY_TOKEN_RECOVERY": "false"})
     def test_resumed_research_defaults_to_shadow_in_next_cli_process(self):
         model = Mock(model_id="model")
         model.respond.return_value = ModelResponse([], "Evidence [S1].")
