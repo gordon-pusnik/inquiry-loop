@@ -169,6 +169,10 @@ assert.equal(tokenNotice.classList.has("tool-call"), false);
 showEvent({ kind: "model_token_limit", payload: { summary: "generated unknown · output cap 4096" } });
 assert.equal(results.children.at(-1).textContent, "Token limit reached · generated unknown · output cap 4096");
 assert.equal(results.children.at(-1).classList.has("tool-call"), false);
+const beforeOutcome = results.children.length;
+showEvent({kind: "outcome", payload: {status: "incomplete", timing: "1s", token_summary: "generated unknown · output cap 4096"}});
+assert.equal(results.children.length, beforeOutcome + 1);
+assert.equal(results.children.at(-1).textContent, "incomplete · 1s");
 showEvent({ kind: "error", payload: { message: "Model failed." } });
 assert.equal(thinking.hidden, true);
 

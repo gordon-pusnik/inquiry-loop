@@ -1,12 +1,55 @@
 """Track per-attempt token usage separately from aggregate request speed."""
 
 import math
+import os
 
+from inquiry_loop.prompt_usage import prompt_estimates
 from inquiry_loop.response_types import token_counts
 
 
 def _number(value):
     return value if type(value) in (int, float) and math.isfinite(value) else None
+
+
+def _context_pressure(counts):
+    """Measure one attempt without changing the backend's limits or retry policy."""
+    prompt, output = counts["prompt_tokens"], counts["completion_tokens"]
+    if prompt is None:
+        return {}
+    used = prompt + (output or 0)
+    size = counts["context_size"] or None
+    limit = size
+    notes = []
+    if "INQUIRY_CONTEXT_LIMIT" in os.environ:
+        try:
+            configured = int(os.environ["INQUIRY_CONTEXT_LIMIT"])
+            if configured <= 0:
+                raise ValueError
+            limit = min(size, configured) if size else configured
+        except ValueError:
+            notes.append("Ignoring invalid INQUIRY_CONTEXT_LIMIT")
+    try:
+        threshold = float(os.environ.get("INQUIRY_COMPACT_THRESHOLD", "0.8"))
+        if not 0 < threshold <= 1:
+            raise ValueError
+    except ValueError:
+        notes.append("Invalid INQUIRY_COMPACT_THRESHOLD, using 80%")
+        threshold = 0.8
+
+    usage = "prompt only" if output is None else "total"
+    label = f"{usage} {used:,}"
+    fraction = None
+    if limit:
+        fraction = used / limit
+        source = "configured limit" if limit != size else "context"
+        label += f" / {limit:,} ({fraction:.1%} of {source})"
+        if fraction >= threshold:
+            notes.append(f"High context usage (threshold {threshold * 100:g}%)")
+    else:
+        label += " tokens (utilization unknown)"
+    return {"context_usage": label, "pressure_notice": " · ".join(notes),
+            "monitoring_limit": limit, "context_fraction": fraction,
+            "high_context_usage": fraction >= threshold if fraction is not None else None}
 
 
 class RequestMetrics:
@@ -20,8 +63,10 @@ class RequestMetrics:
         self.history_turns_omitted = 0
         self.recoveries = 0
         self.attempts = []
+        self._pressure_level = 0
+        self._short_on_space = False
 
-    def record_attempt(self, model, stats):
+    def record_attempt(self, model, stats, original=None, prompt=None, *, already_omitted=False, continuation=False):
         # llama.cpp may have retried context overflows within one respond() call.
         stats = dict(stats) if isinstance(stats, dict) else {}
         retries = getattr(model, "context_retries", None)
@@ -32,23 +77,32 @@ class RequestMetrics:
             if retries:
                 stats.setdefault("history_turns_omitted", retries[-1]["omitted_turns"])
         stats.setdefault("max_tokens", getattr(model, "max_tokens", getattr(model, "max_new_tokens", None)))
-        stats.setdefault("context_size", getattr(model, "max_context_tokens", None))
+        if stats.get("context_size") is None:
+            stats["context_size"] = getattr(model, "max_context_tokens", None)
         self.record(stats)
+        if prompt:
+            omitted = stats.get("history_turns_omitted", 0)
+            removed = omitted if type(omitted) is int and omitted > 0 and not already_omitted else 0
+            self.attempts[-1].update(prompt_estimates(original, prompt, removed, continuation=continuation))
 
     def context_warning(self):
-        if self.attempts:
-            last = self.attempts[-1]
-            cap = last.get("configured_max_tokens", last["max_tokens"])
-            if last["remaining"] is not None and cap and last["remaining"] < cap:
-                return (f"Warning: {last['remaining']} context tokens remain. "
-                        f"A full {cap}-token response would not fit.")
-        return ""
+        if not self.attempts:
+            return ""
+        last = self.attempts[-1]
+        notices = [last.get("pressure_notice", "")]
+        cap = last.get("configured_max_tokens", last["max_tokens"])
+        if last.get("headroom_warning"):
+            notices.append(f"Warning: {last['remaining']} context tokens remain. "
+                           f"A full {cap}-token response would not fit.")
+        return " · ".join(filter(None, notices))
 
     def token_summary(self):
         if not self.attempts:
             return ""
         last = self.attempts[-1]
-        if not self.recoveries and not any(v is not None for v in last.values()):
+        has_counts = any(last.get(key) is not None for key in
+                         ("prompt_tokens", "completion_tokens", "max_tokens", "context_size", "reasoning_tokens"))
+        if not (self.recoveries or has_counts or last.get("cause") or last.get("estimated_tokens", {}).get("observations")):
             return ""
 
         def show(value):
@@ -61,6 +115,19 @@ class RequestMetrics:
                  f"generated {show(last['completion_tokens'])}", f"output cap {cap}",
                  f"context {show(last['context_size'])}", f"remaining {show(last['remaining'])}",
                  f"recoveries {self.recoveries}", f"older turns omitted {self.history_turns_omitted}"]
+        if "context_usage" in last:
+            parts.append(last["context_usage"])
+        if estimates := last.get("estimated_tokens"):
+            parts.append("Estimated text tokens " + ", ".join(
+                f"{name.replace('_', ' ')} {amount:,}" for name, amount in estimates.items()))
+            if by_tool := last["estimated_arguments_by_tool"]:
+                ranked = sorted(by_tool.items(), key=lambda item: -item[1])
+                parts.append("Estimated arguments by tool " + ", ".join(
+                    f"{name} {amount:,}" for name, amount in ranked))
+            if last["compaction_enabled"] and estimates["observations"]:
+                parts.append(f"duplicate results compacted {last['duplicate_results']} · "
+                             f"writes compacted {last['writes_compacted']} · "
+                             f"estimated tokens saved {last['estimated_tokens_saved']:,}")
         if "reasoning_tokens" in last:
             parts.append(f"reasoning {last['reasoning_tokens']}")
         if len(self.attempts) > 1 and "reasoning_tokens" in self.attempts[-2]:
@@ -93,6 +160,21 @@ class RequestMetrics:
                 counts["remaining"] = max(0, size - prompt - output)
         if stats.get("cause") in ("context", "output", "unknown") and "response_kind" in stats:
             counts.update(cause=stats["cause"], response_kind=stats["response_kind"])
+        counts.update(_context_pressure(counts))
+        # Announce entry into high usage and crossing the monitoring limit once
+        # per request. Keep showing current utilization on every attempt.
+        if counts.get("high_context_usage") is not None:
+            level = int(counts["high_context_usage"]) + int(counts["context_fraction"] >= 1)
+            if level == 2 and self._pressure_level == 1:
+                counts["pressure_notice"] = "High context usage (at or above 100% of the monitoring limit)"
+            elif level and level <= self._pressure_level:
+                counts["pressure_notice"] = ""
+            self._pressure_level = level
+        cap = counts.get("configured_max_tokens", counts["max_tokens"])
+        if counts["remaining"] is not None and cap:
+            short = counts["remaining"] < cap
+            counts["headroom_warning"] = short and not self._short_on_space
+            self._short_on_space = short
         self.attempts.append(counts)
         omitted = stats.get("history_turns_omitted")
         if type(omitted) is int and omitted > 0:

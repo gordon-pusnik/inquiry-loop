@@ -44,6 +44,11 @@ class AnswerRecoveryTests(unittest.TestCase):
         first, second = model.respond.call_args_list
         self.assertEqual(second.args[0][:-2], first.args[0])
         self.assertEqual(second.args[0][-2]["content"], prefix)
+        estimates = self.metrics.attempts[-1]["estimated_tokens"]
+        self.assertEqual(estimates["history"], 0)
+        self.assertEqual(estimates["current_request"], 2)
+        self.assertEqual(estimates["current_assistant"], (len(prefix) + 3) // 4)
+        self.assertEqual(estimates["instructions"], (len(second.args[0][-1]["content"]) + 3) // 4)
         self.assertFalse(second.kwargs["allow_tools"])
         self.assertEqual((self.metrics.calls, self.metrics.recoveries), (2, 1))
         self.assertEqual([k for k, _ in self.events].count("model_response"), 1)

@@ -325,6 +325,7 @@ class StrataTests(unittest.TestCase):
         self.assertEqual(failure.exception.cause, "output")
         create.assert_called_once()
 
+    @patch.dict("os.environ", INQUIRY_CONTEXT_LIMIT="5000", INQUIRY_COMPACT_THRESHOLD="0.8")
     def test_token_limits_report_counts_without_partial_content(self):
         model = self.make_model(max_tokens=4096)
         action = Mock()
@@ -348,6 +349,9 @@ class StrataTests(unittest.TestCase):
             self.assertEqual(data["response_kind"], kind)
             self.assertEqual(data["cause"], "output")
             self.assertIn("prompt 350 · generated 4096 · output cap 4096", data["summary"])
+            self.assertIn("4,446 / 5,000 (88.9% of configured limit)", data["summary"])
+            self.assertIn("High context usage", data["summary"])
+            self.assertIsNone(data["context_size"])
             self.assertNotIn("secret", json.dumps([events, metrics.as_dict(), str(caught.exception)]))
             action.assert_not_called()
 

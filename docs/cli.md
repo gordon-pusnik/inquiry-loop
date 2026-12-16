@@ -27,6 +27,47 @@ Run these commands from the repository root. See the [Getting Started](../README
 
 Set credentials in `.env` or in the environment. Existing environment variables take precedence. `.env` and the default `.agent/` trace directory are ignored by Git. Keep [`.env.example`](../.env.example) limited to placeholders.
 
+## Context monitoring
+
+The token summary shows prompt plus generated tokens for the latest model attempt. For example, `total 26,814 / 32,768 (81.8% of context)` triggers **High context usage** at the default 80% threshold. Tool calls can trigger this notice before the next model call. Each attempt is measured independently. Reasoning tokens already included in generated tokens count once.
+
+- Set `INQUIRY_COMPACT_THRESHOLD` to a fraction greater than 0 and at most 1 (default `0.80`).
+- Optionally set `INQUIRY_CONTEXT_LIMIT` to a positive token count, such as `32768`. Monitoring uses the smaller of that limit and the known backend window. A **configured limit** is a monitoring target. The reported context size and remaining space still refer to the backend window.
+- With no known window or configured limit, Strata and other backends show the total with **utilization unknown**. Missing generation counts produce a **prompt only** reading. Missing prompt counts prevent a percentage. A rejected prompt can exceed 100%.
+- Restart after changing settings. Invalid values produce a notice and fall back to the defaults. Monitoring works with recovery off and does not change limits, compact history or make extra calls. An output cap can still be reached at low context usage.
+
+The high-usage warning appears when a request first reaches the threshold. A separate notice flags crossing 100%. Usage below the threshold allows a fresh warning if pressure rises again. Each attempt still records its own utilization.
+
+### Duplicate tool results
+
+To enable tool compaction, set `INQUIRY_CONTEXT_COMPACTION=true` in the project’s `.env` and restart. It defaults to off and works independently of token recovery. When enabled, every model prompt is checked, even below the monitoring threshold.
+
+For `read_file`, `list_dir`, `search_file` and `search_web`, an earlier successful result that matches the latest call’s tool name, argument string and result text exactly can be replaced with a shorter JSON note. The latest result remains in full. Tool calls still execute normally. The model receives all call IDs and matching result messages. Saved sessions and tool events keep the original results. Errors, changed results, images and shell commands are left intact. This step does not summarize conversation turns or make extra model calls.
+
+### Completed file writes
+
+With `INQUIRY_CONTEXT_COMPACTION=true`, subsequent model prompts replace large successful `write_file` arguments with a record of the path, operation (write or edit), completion status, bytes written and a flag indicating omitted content. This applies when `content` and `old_text` together contain at least 1,024 characters and the record is shorter. The latest successful write is eligible immediately. To inspect the exact text again, the model can read the file.
+
+The call identifier and original tool result remain paired. Failed, ambiguous, small and backend-native replay calls retain their arguments. Tool execution, retry checks, saved history and traces still use the full arguments. This feature does not redact stored file contents or increase the output allowance for generating a write.
+
+With compaction enabled and observations present, the summary reports duplicate results compacted, writes compacted and combined estimated tokens saved for that attempt. Zero savings means no eligible reduction remained after history omissions.
+
+### Prompt breakdown
+
+The CLI and web token summaries split estimated text tokens by source, even with compaction off. Each estimate covers the latest attempt after history omissions and duplicate removal.
+
+| Label | What it counts |
+| --- | --- |
+| Instructions | System and developer messages, plus any continuation instruction. |
+| History | Earlier user and assistant text still included in the prompt. |
+| Current request | The latest real user message. In Research this includes the source excerpts packaged with the question. |
+| Tool arguments | Argument strings from all included calls, including earlier turns. |
+| Observations | Tool result text from all included turns. |
+| Tool names | Function names, when present. |
+| Current assistant | Assistant text following the current request, including a partial answer sent for continuation, when present. |
+
+**Estimated arguments by tool** ranks the remaining argument tokens from largest to smallest. Counts combine calls to the same tool across included turns. Unrecognized names appear under `other`. These figures break down the tool arguments total. Each category rounds up at roughly four characters per token. Image data, backend formatting, hidden replay items and tool definitions are excluded. Estimates can differ substantially from backend counts, especially for code and non-English text. A high **history** estimate indicates how much prior dialogue is present. Large **tool arguments** can come from file contents sent to a write operation.
+
 ## Context budgeting
 
 To enable context budgeting, add these settings to the project’s `.env` and restart Inquiry Loop.

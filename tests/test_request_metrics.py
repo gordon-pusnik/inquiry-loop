@@ -29,6 +29,50 @@ class RequestMetricsTests(unittest.TestCase):
             self.assertIn("generated 10", metrics.token_summary())
             self.assertEqual("Warning" in metrics.token_summary(), warning)
 
+    @patch.dict("os.environ", {}, clear=True)
+    def test_context_usage_is_per_attempt_and_threshold_is_inclusive(self):
+        metrics = RequestMetrics()
+        for prompt, high in [(69, False), (70, True), (110, True), (5, False)]:
+            metrics.record({"prompt_tokens": prompt, "completion_tokens": 10, "context_size": 100,
+                            "reasoning_tokens": 4})
+            self.assertIn(f"total {prompt + 10} / 100", metrics.token_summary())
+            self.assertEqual("High context usage" in metrics.context_warning(), high)
+            self.assertEqual(metrics.attempts[-1]["high_context_usage"], high)
+            self.assertEqual(metrics.attempts[-1]["context_fraction"], (prompt + 10) / 100)
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_unknown_window_and_partial_usage(self):
+        metrics = RequestMetrics()
+        metrics.record({"prompt_tokens": 64865, "completion_tokens": 4096})
+        self.assertIn("total 68,961 tokens (utilization unknown)", metrics.token_summary())
+        metrics.record({"prompt_tokens": 90, "context_size": 100})
+        self.assertIn("prompt only 90 / 100", metrics.token_summary())
+        self.assertIn("remaining unknown", metrics.token_summary())
+        metrics.record({"completion_tokens": 10, "context_size": 100})
+        self.assertNotIn("%", metrics.token_summary())
+
+    @patch.dict("os.environ", INQUIRY_CONTEXT_LIMIT="100", INQUIRY_COMPACT_THRESHOLD="0.75")
+    def test_configured_limit_warns_before_tool_followup_without_changing_headroom(self):
+        model = Mock(max_tokens=20, max_context_tokens=500)
+        model.respond.return_value = ModelResponse([{"id": "one"}], "", {"prompt_tokens": 70, "completion_tokens": 5})
+        warn = Mock()
+        metrics = RequestMetrics(warn=warn)
+        RunContext().respond(model, [], metrics=metrics)
+        warn.assert_called_once_with("High context usage (threshold 75%)")
+        self.assertIn("75 / 100 (75.0% of configured limit)", metrics.token_summary())
+        self.assertIn("remaining 425", metrics.token_summary())
+        model.respond.assert_called_once_with([])
+
+    def test_invalid_monitoring_settings_keep_backend_limit_and_default_threshold(self):
+        for limit, threshold in [("bad", "nan"), ("0", "1.1"), ("-1", "0")]:
+            with patch.dict("os.environ", INQUIRY_CONTEXT_LIMIT=limit, INQUIRY_COMPACT_THRESHOLD=threshold):
+                metrics = RequestMetrics()
+                metrics.record({"prompt_tokens": 80, "completion_tokens": 0, "context_size": 100})
+                self.assertIn("80.0% of context", metrics.token_summary())
+                self.assertIn("INQUIRY_CONTEXT_LIMIT", metrics.context_warning())
+                self.assertIn("INQUIRY_COMPACT_THRESHOLD", metrics.context_warning())
+                self.assertIn("High context usage", metrics.context_warning())
+
     def test_warns_before_tool_followup_without_changing_the_budget(self):
         model = Mock(max_tokens=20, max_context_tokens=100)
         model.respond.return_value = ModelResponse([{"id": "one"}], "",

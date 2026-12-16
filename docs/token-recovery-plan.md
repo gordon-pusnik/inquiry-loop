@@ -52,6 +52,20 @@ M1 through M4 are implemented. M5 is planned. Each checkbox is a separate change
 
 **Pass when** a file larger than one completion matches expected UTF-8 bytes under a tiny simulated cap. Duplicate, missing or reordered chunks, changed destinations, disallowed paths, disk errors and cancellation leave the original intact and no abandoned draft.
 
+## Context compaction track
+
+These milestones cover conversation context separately from the large-file work above. Keep full saved history and test CLI and web together.
+
+- [x] **M5.1** [Monitor context usage](cli.md#context-monitoring) and warn at the configured threshold. Verify known windows, missing counts, configured limits and tool follow-ups without changing model inputs.
+- [x] **M5.2** [Compact duplicate read-only observations](cli.md#duplicate-tool-results) in the working prompt. Preserve tool pairs, latest results and full history. Estimate text contributions and savings and consolidate pressure warnings.
+- [x] **M5.3a** [Separate history, current request and tool arguments](cli.md#prompt-breakdown) in CLI and web estimates. Keep continuation instructions and partial answers separate from the user request.
+- [x] **M5.3b** [Compact large completed write and edit arguments](cli.md#completed-file-writes) and rank argument estimates by tool. Preserve full saved arguments, native replay items and repeat-operation checks.
+- [ ] **M5.3c** Reduce older tool observations while retaining relevant results.
+- [ ] **M5.3d** Compact older conversation history deterministically without additional model calls.
+- [ ] **M5.3e** Optionally summarize older turns. Preserve objectives, constraints, decisions and pending work. Keep the original prompt if summarization fails.
+- [ ] **M5.4** Add opt-in automatic compaction with configurable trigger, target and recent-turn retention. Check prompt size before and after.
+- [ ] **M5.5** Add manual `/compact` and a matching web action. Report the change and verify saved history survives reload.
+
 ## Backend rollout
 
 | Backend | First adapter test and boundary |

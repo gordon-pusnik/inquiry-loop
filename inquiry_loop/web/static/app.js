@@ -14,6 +14,7 @@ const preview = get("attachment-preview");
 let attachment = null;
 let reading = null;
 let imageWarning = "";
+let lastLimitSummary = null;
 const imageNotice = "Sending shares this image with the selected model. Tracing saves it with the conversation.";
 
 function attachmentStatus(text) {
@@ -317,6 +318,7 @@ function render(state, preserveThread = false) {
 function showEvent({kind, payload}) {
   const follow = kind === "request" || atLatestMessage();
   if (kind === "request") {
+    lastLimitSummary = null;
     if (thread.firstChild?.className === "muted") thread.replaceChildren();
     thread.append(messageCard("user", payload.text, [], payload.image));
     thinkingStatus.hidden = false;
@@ -327,7 +329,7 @@ function showEvent({kind, payload}) {
       thread.append(messageCard("assistant", payload.answer, payload.evidence_checks));
     }
     if (payload.error) note(payload.error, true);
-    if (payload.token_summary && !payload.error) note(payload.token_summary);
+    if (payload.token_summary && !payload.error && payload.token_summary !== lastLimitSummary) note(payload.token_summary);
     note(payload.status === "interrupted" ? "Request stopped." : payload.status + " · " + payload.timing);
     if (payload.omitted_turns) note("Older turns omitted from the model context: " + payload.omitted_turns);
   } else if (kind === "stopped") {
@@ -380,6 +382,7 @@ function showEvent({kind, payload}) {
   } else if (kind === "context_retry") {
     note("Context limit reached. Retrying without older conversation turns. Saved history is unchanged.");
   } else if (kind === "model_token_limit") {
+    lastLimitSummary = payload.summary;
     const {prompt_tokens, completion_tokens, max_tokens, context_size} = payload;
     note(payload.summary ? "Token limit reached · " + payload.summary :
          `Token limit reached · Prompt: ${prompt_tokens ?? "unavailable"} · Generated: ${completion_tokens ?? "unavailable"}` +

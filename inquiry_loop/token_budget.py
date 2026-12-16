@@ -24,7 +24,8 @@ def load_recovery_settings():
     from dotenv import dotenv_values
 
     settings = dotenv_values(ENV_FILE)
-    for key in ("INQUIRY_TOKEN_RECOVERY", "INQUIRY_RECOVERY_CALLS", "INQUIRY_TOKEN_MARGIN"):
+    for key in ("INQUIRY_TOKEN_RECOVERY", "INQUIRY_RECOVERY_CALLS", "INQUIRY_TOKEN_MARGIN",
+                "INQUIRY_CONTEXT_LIMIT", "INQUIRY_COMPACT_THRESHOLD", "INQUIRY_CONTEXT_COMPACTION"):
         if settings.get(key) is not None:
             os.environ.setdefault(key, settings[key])
 

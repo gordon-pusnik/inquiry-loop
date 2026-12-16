@@ -99,6 +99,20 @@ class ToolRecoveryTests(unittest.TestCase):
                          operation(call("again", "write_file", content="New", old_text="Old", path="./draft.txt")))
         self.write.assert_called_once()
 
+    @patch.dict("os.environ", INQUIRY_CONTEXT_COMPACTION="true")
+    def test_compacted_edit_does_not_weaken_replay_guard(self):
+        args = dict(path="draft.txt", old_text="Old", content="x" * 1024)
+        with self.assertRaisesRegex(ValueError, "repeating a completed write_file"):
+            self.execute(operation(call("edit", "write_file", **args)), interrupted(),
+                         operation(call("repeat", "write_file", **args)))
+        self.write.assert_called_once_with(**args)
+        self.assertEqual(self.path.read_bytes(), b"Header\r\n" + b"x" * 1024 + b"\r\nFooter\r\n")
+        for attempt in self.model.respond.call_args_list[1:]:
+            receipt = json.loads(attempt.args[0][-2]["tool_calls"][0]["function"]["arguments"])
+            self.assertEqual(receipt["operation"], "edit")
+            self.assertNotIn("old_text", receipt)
+            self.assertNotIn("content", receipt)
+
     def test_uncertain_command_stops_before_recovery(self):
         shell = self.tools["run_shell"] = Mock(return_value={"timed_out": True})
         with self.assertRaisesRegex(ValueError, "outcome of an earlier run_shell is uncertain"):

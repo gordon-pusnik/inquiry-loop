@@ -6,6 +6,7 @@ import time
 from typing import Callable
 
 from inquiry_loop.answer_recovery import AnswerRecovery
+from inquiry_loop.prompt_usage import compact_observations
 from inquiry_loop.cancellation import Cancellation
 from inquiry_loop.token_budget import TokenBudget, configured_budget, prior_turns, omit_turns
 
@@ -218,19 +219,22 @@ class RunContext:
         self.check_cancelled()
         if self.cancellation is not None and getattr(model, "supports_cancellation", False) is True:
             options["cancellation"] = self.cancellation
+        continuation = bool(recovering and recovering.prefix)
         if self.budget and getattr(model, "supports_token_budget", False) is True:
-            options["token_budget"] = (replace(self.budget, preserve_history=True, continuation=bool(recovering.prefix))
+            options["token_budget"] = (replace(self.budget, preserve_history=True, continuation=continuation)
                                        if recovering else self.budget)
         omitted = {}
         previously_trimmed = 0
         while True:
             self.check_cancelled()
+            prompt = compact_observations(messages)
             try:
-                response = model.respond(messages, **options)
+                response = model.respond(prompt, **options)
             except ModelTokenLimitError as exc:
                 diagnostic = {**exc.diagnostic(), **omitted}
                 if metrics is not None:
-                    metrics.record_attempt(model, diagnostic)
+                    metrics.record_attempt(model, diagnostic, messages, prompt,
+                                           already_omitted=bool(omitted), continuation=continuation)
                     diagnostic["summary"] = metrics.token_summary()
                 self.check_cancelled()
                 interrupted = tool_recovery and exc.response_kind in ("tool_call", "mixed")
@@ -282,7 +286,8 @@ class RunContext:
             response = replace(response, stats={**response.stats, **omitted})
         if metrics is not None:
             stats = response.stats if isinstance(response, ModelResponse) else getattr(model, "last_stats", None)
-            metrics.record_attempt(model, stats)
+            metrics.record_attempt(model, stats, messages, prompt,
+                                   already_omitted=bool(omitted), continuation=continuation)
             if isinstance(response, ModelResponse) and response.tool_calls and metrics.warn:
                 if warning := metrics.context_warning():
                     metrics.warn(warning)

@@ -806,6 +806,59 @@ class WebTests(unittest.TestCase):
                 self.assertNotIn("one smaller operation", saved)
                 self.assertNotIn("private fragment", str([events, saved]))
 
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_TOKEN_RECOVERY="false")
+    def test_completed_write_compacts_only_in_the_model_prompt(self):
+        content = "large file text\n" * 200
+        args = json.dumps({"path": "draft.txt", "content": content})
+        call = {"id": "save", "function": {"name": "write_file", "arguments": args}}
+        model = SimpleNamespace(model="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelResponse([call], ""), ModelResponse([], "Saved.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=self.db, backend="openai")
+            self.run_command("/code", client=client)
+            events = self.run_command("Save draft", client=client)
+        self.assertEqual(model.respond.call_count, 2)
+        self.assertEqual((self.workspace / "draft.txt").read_text(), content)
+        prompt = model.respond.call_args.args[0]
+        self.assertEqual(prompt[-1]["tool_call_id"], "save")
+        self.assertNotIn("large file text", str(prompt))
+        summary = events[-1]["payload"]["token_summary"]
+        self.assertIn("Estimated arguments by tool write_file", summary)
+        self.assertIn("writes compacted 1", summary)
+        with closing(SessionStore(self.db)) as store:
+            session, = [s for s in store.list_sessions() if s["mode"] == "code"]
+            history = json.loads(store.get_session(session["id"])["history_json"])
+            saved, = [m for m in history if m.get("tool_calls")]
+            self.assertEqual(saved["tool_calls"][0]["function"]["arguments"], args)
+
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_TOKEN_RECOVERY="false")
+    def test_duplicate_reads_preserve_saved_observations_and_report_prompt_savings(self):
+        def read(identifier):
+            return ModelResponse([{"id": identifier, "function": {"name": "read_file",
+                                   "arguments": json.dumps({"path": "agent.py"})}}], "")
+
+        content = "fixture = True\n" * 100
+        (self.workspace / "agent.py").write_text(content)
+        model = SimpleNamespace(model="fixture", close=Mock(), respond=Mock(side_effect=[
+            read("first"), read("second"), ModelResponse([], "Done")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=self.db, backend="openai")
+            self.run_command("/code", client=client)
+            events = self.run_command("Read twice", client=client)
+        self.assertEqual(model.respond.call_count, 3)
+        self.assertEqual([e["kind"] for e in events].count("tool_result"), 2)
+        results = [json.loads(m["content"]) for m in model.respond.call_args.args[0] if m["role"] == "tool"]
+        self.assertIn("duplicate", results[0])
+        self.assertEqual(results[1]["content"], content)
+        summary = events[-1]["payload"]["token_summary"]
+        self.assertIn("duplicate results compacted 1", summary)
+        self.assertIn("history 0, current request 3, tool arguments 10", summary)
+        with closing(SessionStore(self.db)) as store:
+            session, = [s for s in store.list_sessions() if s["mode"] == "code"]
+            history = json.loads(store.get_session(session["id"])["history_json"])
+            self.assertEqual([json.loads(m["content"])["content"] for m in history if m["role"] == "tool"],
+                             [content, content])
+
     def test_web_continuation_displays_once_and_keeps_incomplete_answer_out_of_history(self):
         model = SimpleNamespace(model="fixture", model_id="fixture", reasoning_effort=None, close=Mock(),
             respond=Mock(side_effect=[ModelTokenLimitError("stop", text="The answer is ", cause="output"),
@@ -843,6 +896,7 @@ class WebTests(unittest.TestCase):
                              ["First", "First answer", "Second", "Second answer"])
             self.assertEqual(model.respond.call_args.args[0], [{"role": "user", "content": "Second"}])
 
+    @patch.dict("os.environ", INQUIRY_CONTEXT_LIMIT="1024", INQUIRY_COMPACT_THRESHOLD="0.2")
     def test_successful_chat_reports_last_attempt_usage(self):
         model = Mock(model_id="fixture", max_tokens=128, max_context_tokens=512,
                      respond=Mock(return_value=ModelResponse([], "Ready", {"prompt_tokens": 100,
@@ -854,6 +908,8 @@ class WebTests(unittest.TestCase):
             outcome, = [e["payload"] for e in events if e["kind"] == "outcome"]
             self.assertIn("prompt 100 · generated 5 · output cap 128", outcome["token_summary"])
             self.assertIn("remaining 407", outcome["token_summary"])
+            self.assertIn("105 / 512 (20.5% of context)", outcome["token_summary"])
+            self.assertIn("High context usage", outcome["token_summary"])
 
     @patch.dict("os.environ", {"INQUIRY_TOKEN_RECOVERY": "false"})
     def test_model_token_limit_is_streamed_and_traced(self):
