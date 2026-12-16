@@ -39,6 +39,10 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 h1, h2, p { margin: 0; }
 h1 { font-size: 1.55rem; letter-spacing: -.04em; }
 h2 { font-size: 1rem; }
+.mode-heading { display: flex; align-items: center; flex-wrap: wrap; gap: .25rem .7rem; }
+#token-recovery { padding: .1rem .55rem; border: 1px solid currentColor; border-radius: 1rem; font-size: .8rem; color: var(--muted); }
+#token-recovery[data-label="On"] { color: var(--accent); }
+#token-recovery[data-label="Invalid settings"] { color: #ffb8bc; }
 .workhead p { color: var(--muted); margin-top: .2rem; }
 .workhead-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .6rem; }
 .tool-call-setting { display: flex; align-items: center; gap: .35rem; }

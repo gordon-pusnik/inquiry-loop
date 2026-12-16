@@ -39,6 +39,7 @@ INQUIRY_TOKEN_MARGIN=8
 
 - **MLX and AirLLM** count the formatted prompt with the loaded tokenizer. They reserve the margin in tokens and lower the output cap only for that call. When even the minimum generation cannot fit, they remove the oldest complete turns until the prompt fits. MLX reserves space for an explicit reasoning budget and at least one answer token. If the current task still cannot fit, generation stops before inference. The summary shows both caps when they differ.
 - **Strata, llama.cpp and OpenAI** keep their normal output settings. After a confirmed context overflow, Inquiry Loop can retry once without complete prior turns. It keeps system instructions, the current request, attachments, tool calls and results. The retry uses the remaining step budget. Saved history stays intact, but the model cannot use omitted details on that request.
+- **Check the setting** at interactive startup or with `/status`. **On** allows one recovery call per request. **Budget only** keeps local budgeting without retries. **Off** disables the shared policy. Restart after editing `.env`.
 - **Limits** apply across the whole request. Set `INQUIRY_RECOVERY_CALLS=0` to keep local budgeting and disable retries, including llama.cpp’s internal retries. Set `INQUIRY_TOKEN_RECOVERY=false` to restore the previous behavior, including llama.cpp’s own context retries. The margin accepts nonnegative integers and applies only to locally counted prompts.
 
 An output cap or an ambiguous length stop does not trigger a context retry. If there are no complete prior turns to remove, shorten the current input or request a smaller file range. Partial tool calls are never executed.
@@ -177,7 +178,7 @@ Use the Left and Right arrow keys to move within a question before submitting it
 | `/code` | Enter the general agent and restore its tool-using conversation. This is the default at launch. |
 | `/search [--mlx\|--gguf] TERM` | Find up to five local models on Hugging Face. |
 | `/download OWNER/REPO [FILENAME]` | Cache a model snapshot or selected file and print its load command when available. |
-| `/status` | Show the active engine, model, cached revision where available, mode, and reasoning effort. In research mode, include the evidence setting and threshold, for example `Mode: research (enforce, threshold: 0.65)`. The threshold is `n/a` in off mode and in shadow mode without an explicit threshold. Works with `--no-trace`. |
+| `/status` | Show token recovery settings, the active engine, model, cached revision where available, mode, and reasoning effort. In research mode, include the evidence setting and threshold, for example `Mode: research (enforce, threshold: 0.65)`. The threshold is `n/a` in off mode and in shadow mode without an explicit threshold. Works with `--no-trace`. |
 | `/research [off\|shadow [threshold]\|enforce [threshold]]` | Switch to research in the current session. With no argument, use `shadow`. |
 | `/new` | Start a fresh conversation in Code mode while keeping the model loaded. The first request creates a saved session in the selected mode when tracing is enabled. |
 | `/sessions` | List saved sessions and backend identities. |

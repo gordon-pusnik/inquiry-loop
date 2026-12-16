@@ -15,6 +15,33 @@ class TokenBudget:
             raise ValueError("INQUIRY_RECOVERY_CALLS must be 0 or 1 and INQUIRY_TOKEN_MARGIN must be nonnegative.")
 
 
+def load_recovery_settings():
+    """Make the policy available before lazy model initialization."""
+    from inquiry_loop.paths import ENV_FILE
+
+    if not ENV_FILE.is_file():
+        return
+    from dotenv import dotenv_values
+
+    settings = dotenv_values(ENV_FILE)
+    for key in ("INQUIRY_TOKEN_RECOVERY", "INQUIRY_RECOVERY_CALLS", "INQUIRY_TOKEN_MARGIN"):
+        if settings.get(key) is not None:
+            os.environ.setdefault(key, settings[key])
+
+
+def recovery_status():
+    """Describe the shared policy without preventing startup on a configuration error."""
+    try:
+        budget = configured_budget()
+    except ValueError as error:
+        return {"label": "Invalid settings", "detail": str(error)}
+    if budget is None:
+        return {"label": "Off", "detail": "Set INQUIRY_TOKEN_RECOVERY=true and restart."}
+    allowance = "Up to 1 retry per request" if budget.retries else "No retries"
+    return {"label": "On" if budget.retries else "Budget only",
+            "detail": f"{allowance} · {budget.margin}-token local margin"}
+
+
 def configured_budget():
     enabled = os.environ.get("INQUIRY_TOKEN_RECOVERY", "false").lower()
     if enabled == "false":

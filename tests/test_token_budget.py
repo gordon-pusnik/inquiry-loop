@@ -8,7 +8,7 @@ from inquiry_loop import agent
 from inquiry_loop.cancellation import Cancellation, RequestCancelled
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError, REPLAY_ITEMS_KEY, RunContext
-from inquiry_loop.token_budget import TokenBudget, configured_budget, fit_prompt, output_budget, prior_turns
+from inquiry_loop.token_budget import TokenBudget, configured_budget, fit_prompt, output_budget, prior_turns, recovery_status
 
 
 OLD = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "old answer"}]
@@ -23,11 +23,14 @@ class TokenBudgetTests(unittest.TestCase):
     def test_default_off_zero_and_invalid_policy(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(configured_budget())
+            self.assertEqual(recovery_status()["label"], "Off")
             os.environ["INQUIRY_TOKEN_RECOVERY"] = "true"
             self.assertEqual(configured_budget(), TokenBudget())
             os.environ["INQUIRY_RECOVERY_CALLS"] = "0"
             self.assertEqual(configured_budget().retries, 0)
+            self.assertEqual(recovery_status()["label"], "Budget only")
             os.environ["INQUIRY_RECOVERY_CALLS"] = "2"
+            self.assertEqual(recovery_status()["label"], "Invalid settings")
             with self.assertRaises(ValueError):
                 configured_budget()
 

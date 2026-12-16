@@ -21,6 +21,7 @@ from inquiry_loop.interactive_models import InteractiveModels, close_model
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.attachments import clipboard_image, file_image
 from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
+from inquiry_loop.token_budget import load_recovery_settings, recovery_status
 from inquiry_loop.session_store import DEFAULT_DB, SessionRunner, SessionStore
 
 
@@ -50,7 +51,13 @@ def _research_evidence_label(settings):
     return f"{settings['evidence_check']}, threshold: {cutoff}"
 
 
+def _print_recovery_status():
+    status = recovery_status()
+    print(f"Token recovery: {status['label']} · {status['detail']}")
+
+
 def _print_model_status(models, mode, research_settings):
+    _print_recovery_status()
     if models.model is None:
         print('No active model. Choose an engine with /model.')
         return
@@ -135,6 +142,9 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
         print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /sessions, /session delete ID|all, /resume ID, /stats [ID], /help, /quit.")
         if runner.sid:
             print(f"Resumed session {runner.sid}; enter a new request to continue. No tools were replayed.")
+    if models.backend == "stub":  # Inference backends already loaded .env at initialization.
+        load_recovery_settings()
+    _print_recovery_status()
     print('Images: /attach [PATH], /paste (macOS), /detach.')
     if attachment is not None:
         print(f'Attached for the next prompt: {attachment}')

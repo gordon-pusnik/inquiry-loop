@@ -21,6 +21,7 @@ from inquiry_loop.interactive_models import InteractiveModels
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.research import format_evidence_check
 from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
+from inquiry_loop.token_budget import load_recovery_settings, recovery_status
 from inquiry_loop.session_store import SessionRunner, SessionStore
 from inquiry_loop.web.workspace import run_development_agent, workspace_tools
 
@@ -55,6 +56,7 @@ def is_prompt(text):
 
 class Controller:
     def __init__(self, *, db, workspace, backend, model, model_path, base_url, max_steps, dev_image=None):
+        load_recovery_settings()
         self.db = db
         self.workspace = workspace
         self.backend = backend
@@ -130,6 +132,7 @@ class Controller:
                         if checks:
                             answer["evidence_checks"] = [format_evidence_check(check) for check in checks]
         return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
+                "recovery": recovery_status(),
                 "revision": revision.name if revision else None, "host": self.host,
                 "accepts_images": accepts_images(model) if model is not None else None,
                 "workspace": str(self.workspace) if self.workspace else None,

@@ -51,8 +51,8 @@ if (!globalThis.crypto) globalThis.crypto = webcrypto;
 globalThis.fetch = async () => ({ ok: false });
 
 const source = await readFile(new URL("../inquiry_loop/web/static/app.js", import.meta.url), "utf8");
-const moduleUrl = "data:text/javascript;base64," + Buffer.from(source + "\nexport { send, showEvent };").toString("base64");
-const { send, showEvent } = await import(moduleUrl);
+const moduleUrl = "data:text/javascript;base64," + Buffer.from(source + "\nexport { send, showEvent, render };").toString("base64");
+const { send, showEvent, render } = await import(moduleUrl);
 const checkbox = get("show-tool-calls");
 const results = get("results");
 const thinking = get("thinking-status");
@@ -245,6 +245,12 @@ const view = {mode: 'chat', backend: 'openai', accepts_images: true, sessions: [
 const getState = async () => ({ok: true, json: async () => ({state: view})});
 globalThis.fetch = getState;
 await eventSource.listeners.done();
+for (const label of ["On", "Budget only", "Off", "Invalid settings"]) {
+  render({...view, recovery: {label, detail: "Policy details"}});
+  assert.equal(get("token-recovery").hidden, false);
+  assert.equal(get("token-recovery").textContent, "Token recovery: " + label);
+  assert.equal(get("token-recovery").title, "Policy details");
+}
 const picture = 'data:image/png;base64,iVBORw0KGgo=';
 const screenshot = {name: 'screen.png', type: 'image/png', size: 8};
 globalThis.FileReader = class {

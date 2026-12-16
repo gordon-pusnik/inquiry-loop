@@ -66,6 +66,16 @@ class WebTests(unittest.TestCase):
         self.assertIn("event: done", stream.text)
         return updates(stream)
 
+    def test_recovery_before_model_load(self):
+        settings = self.workspace / ".env"
+        settings.write_text("INQUIRY_TOKEN_RECOVERY=true\nINQUIRY_TOKEN_MARGIN=8\nINQUIRY_RECOVERY_CALLS=1\n")
+        with patch("inquiry_loop.paths.ENV_FILE", settings), patch.dict(os.environ, INQUIRY_TOKEN_MARGIN="16"):
+            os.environ.pop("INQUIRY_TOKEN_RECOVERY", None)
+            os.environ.pop("INQUIRY_RECOVERY_CALLS", None)
+            state = self.state(self.open_client(db=None, backend="strata"))
+            self.assertIsNone(state["backend"])
+            self.assertEqual(state["recovery"], {"label": "On", "detail": "Up to 1 retry per request · 16-token local margin"})
+
     def state(self, client=None):
         return (client if client is not None else self.client).get("/api/state").json()["state"]
 

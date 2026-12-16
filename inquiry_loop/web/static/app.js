@@ -265,12 +265,20 @@ function render(state, preserveThread = false) {
     Revision: state.revision,
     Workspace: state.workspace || "Unconfigured",
     Effort: state.effort || "Unavailable",
+    "Token recovery": state.recovery?.detail,
     Tracing: state.tracing ? "On" : "Off",
   };
   const status = get("status");
   status.replaceChildren();
   for (const [label, value] of Object.entries(fields)) {
     if (value) status.append(node("dt", label), node("dd", value));
+  }
+  const recovery = get("token-recovery");
+  recovery.hidden = !state.recovery;
+  if (state.recovery) {
+    recovery.dataset.label = state.recovery.label;
+    recovery.textContent = "Token recovery: " + state.recovery.label;
+    recovery.title = state.recovery.detail;
   }
   get("mode-title").textContent = {chat: "Chat", code: "Code", research: "Public research"}[state.mode];
   get("mode-description").textContent = {

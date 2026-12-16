@@ -28,7 +28,12 @@
     </aside>
     <main class="workspace">
       <div class="workhead">
-        <div><h1 id="mode-title">Chat</h1><p id="mode-description">Conversation with the selected model.</p></div>
+        <div>
+          <div class="mode-heading">
+            <h1 id="mode-title">Chat</h1>
+            <span id="token-recovery" role="status" hidden></span>
+          </div>
+          <p id="mode-description">Conversation with the selected model.</p></div>
         <div class="workhead-actions">
           <label class="tool-call-setting"><input id="show-tool-calls" type="checkbox" aria-controls="results" checked> Show tool calls</label>
           <button data-command="/status">Refresh status</button>

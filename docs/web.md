@@ -48,6 +48,8 @@ Use the **Copy response** icon at the top of an assistant message to copy its or
 
 [Context budgeting](cli.md#context-budgeting) is optional. Enable it in `.env` and restart the web server. When a context retry begins, the activity area reports that older turns were omitted from the model prompt. They remain in the saved conversation.
 
+The **Token recovery** badge beside the mode shows the [configured policy](cli.md#context-budgeting) before your first prompt. The active model panel shows details. Restart the server after editing `.env`.
+
 With [answer recovery](cli.md#interrupted-answers) enabled, the activity area tells you when Inquiry Loop is continuing an answer or asking for a shorter one. Both actions disable tools and share the context retry allowance. A completed answer appears once in the conversation. Copy any useful text from an **Incomplete answer** before reloading, since it is excluded from saved history.
 
 In Code mode, a [tool recovery notice](cli.md#interrupted-tool-calls) appears when a truncated batch is discarded and the model is asked for one smaller operation. It stays visible with **Show tool calls** unchecked. Previously completed writes and commands can still have effects even if the request ends early.
