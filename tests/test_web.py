@@ -806,6 +806,29 @@ class WebTests(unittest.TestCase):
                 self.assertNotIn("one smaller operation", saved)
                 self.assertNotIn("private fragment", str([events, saved]))
 
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_OBSERVATION_PREVIEW_CHARS="1024")
+    def test_older_read_preview_keeps_full_file_in_saved_history(self):
+        text = "a" * 1500 + "middle" + "b" * 1500
+        (self.workspace / "agent.py").write_text(text)
+        call = {"id": "read", "function": {"name": "read_file", "arguments": '{"path":"agent.py"}'}}
+        model = SimpleNamespace(model="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelResponse([call], ""), ModelResponse([], "Read."), ModelResponse([], "Done.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=self.db, backend="openai")
+            self.run_command("/code", client=client)
+            self.run_command("Read the file", client=client)
+            events = self.run_command("What was the file name?", client=client)
+        self.assertEqual(model.respond.call_count, 3)
+        self.assertIn(text, str(model.respond.call_args_list[1].args[0]))
+        result, = [m for m in model.respond.call_args.args[0] if m["role"] == "tool"]
+        self.assertEqual(json.loads(result["content"])["partial_preview"]["omitted_characters"], len(text) - 1024)
+        self.assertIn("older observations compacted 1", events[-1]["payload"]["token_summary"])
+        with closing(SessionStore(self.db)) as store:
+            session, = [s for s in store.list_sessions() if s["mode"] == "code"]
+            history = json.loads(store.get_session(session["id"])["history_json"])
+            saved, = [m for m in history if m["role"] == "tool"]
+            self.assertEqual(json.loads(saved["content"])["content"], text)
+
     @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_TOKEN_RECOVERY="false")
     def test_completed_write_compacts_only_in_the_model_prompt(self):
         content = "large file text\n" * 200
@@ -877,6 +900,26 @@ class WebTests(unittest.TestCase):
             self.assertIn("Private prefix more", second[-1]["payload"]["answer"])
             self.assertEqual([m["content"] for m in self.state(client)["history"]],
                              ["First", "The answer is four."])
+
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_COMPACT_KEEP_TURNS="1",
+                INQUIRY_HISTORY_PREVIEW_CHARS="512")
+    def test_chat_excerpts_preserve_visible_history_without_extra_calls(self):
+        older = "Old " * 600
+        recent = "Recent " * 400
+        model = SimpleNamespace(model="fixture", model_id="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelResponse([], older), ModelResponse([], recent), ModelResponse([], "Done.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=self.db, backend="strata", model="fixture")
+            self.run_command("/chat", client=client)
+            self.run_command("First", client=client)
+            self.run_command("Next", client=client)
+            events = self.run_command("Last", client=client)
+            self.assertEqual(model.respond.call_count, 3)
+            prompt = model.respond.call_args.args[0]
+            self.assertLessEqual(len(prompt[1]["content"]), 512)
+            self.assertEqual(prompt[3]["content"], recent)
+            self.assertIn("history turns compacted 1", events[-1]["payload"]["token_summary"])
+            self.assertEqual(self.state(client)["history"][1]["content"], older)
 
     def test_chat_context_retry_preserves_history(self):
         model = SimpleNamespace(model="fixture", model_id="fixture", reasoning_effort=None, respond=Mock(side_effect=[

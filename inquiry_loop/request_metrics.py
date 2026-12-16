@@ -102,7 +102,8 @@ class RequestMetrics:
         last = self.attempts[-1]
         has_counts = any(last.get(key) is not None for key in
                          ("prompt_tokens", "completion_tokens", "max_tokens", "context_size", "reasoning_tokens"))
-        if not (self.recoveries or has_counts or last.get("cause") or last.get("estimated_tokens", {}).get("observations")):
+        if not (self.recoveries or has_counts or last.get("cause") or last.get("history_turns_compacted")
+                or last.get("estimated_tokens", {}).get("observations")):
             return ""
 
         def show(value):
@@ -127,7 +128,13 @@ class RequestMetrics:
             if last["compaction_enabled"] and estimates["observations"]:
                 parts.append(f"duplicate results compacted {last['duplicate_results']} · "
                              f"writes compacted {last['writes_compacted']} · "
-                             f"estimated tokens saved {last['estimated_tokens_saved']:,}")
+                             f"older observations compacted {last['older_observations_compacted']} "
+                             f"(~{last['estimated_observation_tokens_saved']:,} tokens saved)")
+            if last["history_turns_compacted"]:
+                parts.append(f"history turns compacted {last['history_turns_compacted']} "
+                             f"(~{last['estimated_history_tokens_saved']:,} tokens saved)")
+            if last["compaction_enabled"] and (estimates["observations"] or last["history_turns_compacted"]):
+                parts.append(f"estimated tokens saved {last['estimated_tokens_saved']:,}")
         if "reasoning_tokens" in last:
             parts.append(f"reasoning {last['reasoning_tokens']}")
         if len(self.attempts) > 1 and "reasoning_tokens" in self.attempts[-2]:

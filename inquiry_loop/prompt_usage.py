@@ -4,7 +4,8 @@ import json
 import os
 from pathlib import Path
 
-from inquiry_loop.token_budget import omit_turns
+from inquiry_loop.history_compaction import compact_history
+from inquiry_loop.token_budget import omit_turns, prior_turns
 from inquiry_loop.tool_recovery import _unique_object
 
 
@@ -56,15 +57,72 @@ def _write_receipt(arguments, result):
     return receipt if len(receipt) < len(arguments) else None
 
 
-def compact_observations(messages):
-    """Shorten completed writes and earlier duplicate reads in a prompt-only copy."""
+def _older_observation(name, text, keep):
+    """Keep structured metadata and both ends of a large, successful local result."""
+    if not isinstance(text, str) or len(text) <= 2 * keep:
+        return None
+    try:
+        data = json.loads(text, object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or any(key in data for key in ("error", "status", "partial_preview")):
+        return None
+    if name in ("run_shell", "run_workspace"):
+        if (type(data.get("exit_code")) is not int or data["exit_code"] != 0
+                or data.get("timed_out") is not False or data.get("output_limit_exceeded") is not False
+                or not isinstance(data.get("stderr"), str)):
+            return None
+        field = "stdout"
+    elif name in ("read_file", "list_dir", "search_file") and isinstance(data.get("path"), str):
+        field = {"read_file": "content", "list_dir": "entries", "search_file": "matches"}[name]
+    else:
+        return None
+
+    value = data.get(field)
+    if field in ("stdout", "content"):
+        if not isinstance(value, str) or len(value) <= 2 * keep:
+            return None
+        first, last = (keep + 1) // 2, keep // 2
+        unit = "characters"
+    else:
+        if not isinstance(value, list) or len(value) <= 4:
+            return None
+        first = last = 2
+        unit = "items"
+    del data[field]
+    data["partial_preview"] = {"field": field, "first": value[:first], "last": value[-last:],
+                               "omitted_" + unit: len(value) - first - last}
+    preview = json.dumps(data)
+    return preview if len(preview) < len(text) else None
+
+
+def _completed_turns(messages, continuation):
+    # The synthetic user directive on a continuation does not complete the active task.
+    turns = messages[:-2] if continuation else messages
+    count = prior_turns(turns)
+    if not count:
+        return []
+    starts = [i for i, message in enumerate(turns) if message["role"] == "user"]
+    return list(zip(starts[:count], starts[1:count + 1]))
+
+
+def compact_observations(messages, *, continuation=False):
+    """Shorten completed answers and tool exchanges in a prompt-only copy."""
     if not compaction_enabled():
         return messages
     # One Responses replay item list can cover several assistant/tool pairs.
     replay_ids = {item.get("call_id") for message in messages for item in message.get("_replay_items") or []
                   if isinstance(item, dict) and item.get("type") == "function_call" and isinstance(item.get("call_id"), str)}
+    try:
+        keep = int(os.environ.get("INQUIRY_OBSERVATION_PREVIEW_CHARS", "1024"))
+    except ValueError:
+        keep = 0
+    turns = _completed_turns(messages, continuation)
+    historical = range(turns[0][0], turns[-1][1]) if turns and keep >= 2 else range(0)
+    candidates = {}
     latest = {}
     prompt = list(messages)
+    compact_history(prompt, turns)
     for index in range(len(messages) - 1, 0, -1):
         result = messages[index]
         if result.get("role") != "tool" or result.get("_replay_items"):
@@ -90,13 +148,17 @@ def compact_observations(messages):
                 compact_call = {**call, "function": {**function, "arguments": receipt}}
                 prompt[index - 1] = {**action, "tool_calls": [compact_call]}
             continue
+        if (index in historical and name in ("read_file", "list_dir", "search_file", "run_shell", "run_workspace")
+                and not action.get("_replay_items") and call["id"] not in replay_ids
+                and call.get("type", "function") == "function"):
+            candidates[index] = name
         if name not in _READ_ONLY:
             continue
         key = (name, args)
         if key not in latest:
-            latest[key] = text
+            latest[key] = index
             continue
-        if not isinstance(text, str) or len(text) <= len(_RECEIPT) or latest[key] != text:
+        if not isinstance(text, str) or len(text) <= len(_RECEIPT) or messages[latest[key]].get("content") != text:
             continue
         try:
             data = json.loads(text)
@@ -104,6 +166,13 @@ def compact_observations(messages):
             continue
         if isinstance(data, dict) and "error" not in data and data.get("status") != "error":
             prompt[index] = {**result, "content": _RECEIPT}
+            # A duplicate receipt must always point to a complete result.
+            candidates.pop(index, None)
+            candidates.pop(latest[key], None)
+    for index, name in candidates.items():
+        result = messages[index]
+        if preview := _older_observation(name, result.get("content"), keep):
+            prompt[index] = {**result, "content": preview}
     return prompt
 
 
@@ -125,7 +194,8 @@ def prompt_estimates(original, prompt, omitted=0, *, continuation=False):
     end = len(prompt) - 2 if continuation else len(prompt)
     current = next((i for i in range(end - 1, -1, -1) if prompt[i].get("role") == "user"), end)
     lengths = dict(instructions=0, history=0, current_request=0, tool_arguments=0, observations=0)
-    saved = duplicates = writes = 0
+    saved = duplicates = writes = previews = preview_saved = 0
+    answers = history_saved = 0
     by_tool = {}
     for index, (before, message) in enumerate(zip(original, prompt)):
         role = message.get("role")
@@ -153,15 +223,25 @@ def prompt_estimates(original, prompt, omitted=0, *, continuation=False):
                     by_tool[label] = by_tool.get(label, 0) + len(arguments)
                 if isinstance(name, str):
                     lengths["tool_names"] = lengths.get("tool_names", 0) + len(name)
-        if before is not message and role == "assistant":
+        if before is not message and role == "assistant" and not message.get("tool_calls"):
+            history_saved += _text_length(before) - size
+            answers += 1
+        elif before is not message and role == "assistant":
             saved += (len(before["tool_calls"][0]["function"]["arguments"])
                       - len(message["tool_calls"][0]["function"]["arguments"]))
             writes += 1
         elif before is not message and role == "tool":
-            saved += _text_length(before) - _text_length(message)
-            duplicates += 1
+            reduction = _text_length(before) - _text_length(message)
+            saved += reduction
+            if message["content"] == _RECEIPT:
+                duplicates += 1
+            else:
+                previews += 1
+                preview_saved += reduction
     return {"compaction_enabled": compaction_enabled(),
             "estimated_tokens": {key: (value + 3) // 4 for key, value in lengths.items()},
             "estimated_arguments_by_tool": {key: (value + 3) // 4 for key, value in by_tool.items()},
-            "writes_compacted": writes,
-            "duplicate_results": duplicates, "estimated_tokens_saved": saved // 4}
+            "writes_compacted": writes, "older_observations_compacted": previews,
+            "estimated_observation_tokens_saved": preview_saved // 4,
+            "history_turns_compacted": answers, "estimated_history_tokens_saved": history_saved // 4,
+            "duplicate_results": duplicates, "estimated_tokens_saved": (saved + history_saved) // 4}

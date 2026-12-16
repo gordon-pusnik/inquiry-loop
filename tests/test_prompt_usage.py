@@ -103,6 +103,71 @@ class PromptUsageTests(unittest.TestCase):
         self.assertIn("Estimated arguments by tool read_file 3, other 2", summary)
         self.assertNotIn("private name", str(metrics.as_dict()))
 
+    @patch.dict("os.environ", INQUIRY_OBSERVATION_PREVIEW_CHARS="513")
+    def test_only_completed_turns_get_previews_and_savings_exclude_omitted_history(self):
+        content = "a" * 1200 + "private middle" + "b" * 1200
+        result = json.dumps(dict(path="file", content=content, offset=20, truncated=True,
+                                 next_offset=20 + len(content), eof=False))
+        messages = [{"role": "user", "content": "Earlier"}, *pair("old", result=result),
+                    {"role": "assistant", "content": "Read."}, {"role": "user", "content": "Current"},
+                    *pair("new", args='{"path":"other"}', result=result)]
+        original = copy.deepcopy(messages)
+        prompt = compact_observations(messages)
+        self.assertEqual(messages, original)
+        self.assertEqual(prompt[:2] + prompt[3:], original[:2] + original[3:])
+        self.assertEqual(prompt[2]["tool_call_id"], "old")
+        data = json.loads(prompt[2]["content"])
+        self.assertEqual(data["next_offset"], 20 + len(content))
+        self.assertTrue(data["truncated"])
+        self.assertEqual(data["partial_preview"], {"field": "content", "first": "a" * 257,
+                         "last": "b" * 256, "omitted_characters": len(content) - 513})
+        self.assertNotIn("private middle", prompt[2]["content"])
+        stats = prompt_estimates(messages, prompt)
+        self.assertEqual(stats["older_observations_compacted"], 1)
+        self.assertEqual(stats["duplicate_results"], 0)
+        self.assertEqual(stats["estimated_observation_tokens_saved"], (len(result) - len(prompt[2]["content"])) // 4)
+        self.assertEqual(prompt_estimates(messages, prompt, omitted=1)["estimated_tokens_saved"], 0)
+        for value in ["0", "-1", "bad", "4096"]:
+            with patch.dict("os.environ", INQUIRY_OBSERVATION_PREVIEW_CHARS=value):
+                self.assertEqual(compact_observations(messages), messages)
+
+    @patch.dict("os.environ", INQUIRY_OBSERVATION_PREVIEW_CHARS="1024")
+    def test_older_commands_lists_and_searches_preserve_metadata(self):
+        output = dict(stdout="x" * 5000, stderr="warning", exit_code=0, output_limit_exceeded=False, timed_out=False)
+        entries = [str(i) * 120 for i in range(25)]
+        matches = [dict(line=i, snippet="x" * 150) for i in range(25)]
+        for name, result, field in [("run_workspace", output, "stdout"), ("run_shell", output, "stdout"),
+                                    ("list_dir", dict(path=".", entries=entries), "entries"),
+                                    ("search_file", dict(path="file", matches=matches, query="x"), "matches")]:
+            messages = [{"role": "user", "content": "First"}, *pair("id", name, result=json.dumps(result)),
+                        {"role": "assistant", "content": "Done"}, {"role": "user", "content": "Next"}]
+            preview = json.loads(compact_observations(messages)[2]["content"])
+            partial = preview.pop("partial_preview")
+            self.assertEqual(preview, {k: v for k, v in result.items() if k != field})
+            self.assertEqual(partial["field"], field)
+            if field != "stdout":
+                self.assertEqual(partial["first"], result[field][:2])
+                self.assertEqual(partial["last"], result[field][-2:])
+                self.assertEqual(partial["omitted_items"], 21)
+        for change in [dict(exit_code=1), dict(timed_out=True), dict(output_limit_exceeded=True), dict(error="failed")]:
+            messages[1:3] = pair("id", "run_shell", result=json.dumps({**output, **change}))
+            self.assertEqual(compact_observations(messages), messages)
+
+    @patch.dict("os.environ", INQUIRY_OBSERVATION_PREVIEW_CHARS="1024")
+    def test_protects_continuation_native_replay_and_duplicate_target(self):
+        result = json.dumps(dict(path="file", content="x" * 5000))
+        messages = [{"role": "user", "content": "Read"}, *pair("a", result=result),
+                    {"role": "assistant", "content": "Partial"}, {"role": "user", "content": "Continue"}]
+        self.assertEqual(compact_observations(messages, continuation=True), messages)
+        messages[1]["_replay_items"] = [{"type": "function_call", "call_id": "a"}]
+        self.assertEqual(compact_observations(messages), messages)
+        del messages[1]["_replay_items"]
+        messages[3:3] = pair("b", result=result)
+        prompt = compact_observations(messages)
+        self.assertIn("duplicate", json.loads(prompt[2]["content"]))
+        self.assertEqual(prompt[4], messages[4])
+        self.assertEqual(prompt_estimates(messages, prompt)["older_observations_compacted"], 0)
+
     def test_distinguishes_history_request_and_arguments_across_turns(self):
         messages = [{"role": "user", "content": "past"}, *pair("a", args="1234", result="abcd"),
                     {"role": "assistant", "content": "answered"}, {"role": "user", "content": "read more"},

@@ -227,7 +227,7 @@ class RunContext:
         previously_trimmed = 0
         while True:
             self.check_cancelled()
-            prompt = compact_observations(messages)
+            prompt = compact_observations(messages, continuation=continuation)
             try:
                 response = model.respond(prompt, **options)
             except ModelTokenLimitError as exc:

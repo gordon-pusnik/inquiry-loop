@@ -341,6 +341,25 @@ class SessionTests(unittest.TestCase):
             saved = json.loads(reopened.get_session(session["id"])["history_json"])
             self.assertEqual([m["content"] for m in saved], ["first", "one", "second", "two"])
 
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_COMPACT_KEEP_TURNS="0",
+                INQUIRY_HISTORY_PREVIEW_CHARS="512")
+    def test_cli_compacts_answer_only_in_prompt_and_can_resume_full_text(self):
+        answer = "start " + "a" * 2000 + " end"
+        model = Model([ModelResponse([], answer), ModelResponse([], "Done.")])
+        with (patch("inquiry_loop.cli.create_model", return_value=model),
+              patch("builtins.input", side_effect=["First", "Next", "/quit"]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["--llm=mlx", "--interactive", "--db", str(self.path)]), 0)
+        self.assertEqual(len(model.histories), 2)
+        self.assertLessEqual(len(model.histories[1][2]["content"]), 512)
+        self.assertIn("history turns compacted 1", output.getvalue())
+        session, = self.store.list_sessions()
+        resumed = Model()
+        with patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="false"):
+            runner = SessionRunner(self.store, "mlx", "test-model", session["id"])
+            runner.run("Recall", resumed, agent.run_agent, RequestMetrics(), 16)
+        self.assertEqual(resumed.histories[0][2]["content"], answer)
+
     def test_cli_commands_and_continuing_history(self):
         model = Model()
         output = io.StringIO()

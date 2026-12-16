@@ -40,9 +40,9 @@ The high-usage warning appears when a request first reaches the threshold. A sep
 
 ### Duplicate tool results
 
-To enable tool compaction, set `INQUIRY_CONTEXT_COMPACTION=true` in the project’s `.env` and restart. It defaults to off and works independently of token recovery. When enabled, every model prompt is checked, even below the monitoring threshold.
+To enable tool and history compaction, set `INQUIRY_CONTEXT_COMPACTION=true` in the project’s `.env` and restart. It defaults to off and works independently of token recovery. When enabled, every model prompt is checked, even below the monitoring threshold.
 
-For `read_file`, `list_dir`, `search_file` and `search_web`, an earlier successful result that matches the latest call’s tool name, argument string and result text exactly can be replaced with a shorter JSON note. The latest result remains in full. Tool calls still execute normally. The model receives all call IDs and matching result messages. Saved sessions and tool events keep the original results. Errors, changed results, images and shell commands are left intact. This step does not summarize conversation turns or make extra model calls.
+For `read_file`, `list_dir`, `search_file` and `search_web`, an earlier successful result that matches the latest call’s tool name, argument string and result text exactly can be replaced with a shorter JSON note. The latest result remains in full. Tool calls still execute normally. The model receives all call IDs and matching result messages. Saved sessions and tool events keep the original results. This duplicate check skips errors, changed results, images and shell commands. This step does not summarize conversation turns or make extra model calls.
 
 ### Completed file writes
 
@@ -50,11 +50,34 @@ With `INQUIRY_CONTEXT_COMPACTION=true`, subsequent model prompts replace large s
 
 The call identifier and original tool result remain paired. Failed, ambiguous, small and backend-native replay calls retain their arguments. Tool execution, retry checks, saved history and traces still use the full arguments. This feature does not redact stored file contents or increase the output allowance for generating a write.
 
-With compaction enabled and observations present, the summary reports duplicate results compacted, writes compacted and combined estimated tokens saved for that attempt. Zero savings means no eligible reduction remained after history omissions.
+### Older tool observations
+
+With `INQUIRY_CONTEXT_COMPACTION=true`, Code mode can shorten large results from **completed earlier requests** in a saved session. The current request keeps its unique observations through tool follow-ups and answer continuations. A fresh session has no older results to shorten.
+
+- File reads and successful shell or workspace commands retain the first and last 512 characters of file text or standard output by default when the field exceeds 2,048 characters. Paths, paging information, exit status and standard error stay available.
+- Directory listings and file searches larger than 2,048 serialized characters with more than four items keep the first two and last two items. A preview is used only when shorter than the original.
+- Each `partial_preview` identifies the field and how many characters or items were removed. Errors, timeouts, commands that exceeded their output limit, web evidence, images, native replay calls and the full result referenced by a duplicate note are excluded from previews. Original results remain in SQLite. If a follow-up needs the missing middle, inspect the original tool output or request a fresh read of the relevant range.
+
+Set `INQUIRY_OBSERVATION_PREVIEW_CHARS` to change the combined text preview length (default `1024`). The size threshold is twice that value. Larger values retain more context. Zero, values below two and invalid integers disable historical previews while keeping duplicate and write compaction enabled. Restart after changing settings.
+
+With compaction enabled and observations present, the summary reports duplicate results, writes and older observations compacted. The estimated savings for older observations are included in the combined estimate for that attempt.
+
+### Earlier conversation history
+
+With `INQUIRY_CONTEXT_COMPACTION=true`, Chat and Code keep the latest **four completed turns** of dialogue in full by default. The current request is separate. All user messages, including the original objective and later corrections, stay verbatim during this step. Earlier tool exchanges follow the independent rules above. An actual context overflow can still trigger [omission of entire turns](#context-budgeting).
+
+For older assistant answers longer than 2,048 characters, the model receives a labeled excerpt of up to 1,024 characters. It includes the beginning and end and selects sentences and lines with cues such as decisions, constraints, changed files and pending work. Selection uses English keywords and file patterns and can miss details. It makes no extra model calls. The app skips unfinished turns and answers with native replay items. Your visible conversation and saved SQLite history retain the complete answers.
+
+| Optional setting | Default | Effect |
+| --- | ---: | --- |
+| `INQUIRY_COMPACT_KEEP_TURNS` | `4` | Number of recent completed turns protected from answer shortening. Zero makes all completed turns eligible. |
+| `INQUIRY_HISTORY_PREVIEW_CHARS` | `1024` | Maximum characters per excerpt. Only answers longer than twice this value qualify. Increase it to retain more detail, or set it to zero to disable just answer excerpts. |
+
+A negative turn count, a preview length below 256 or a non-integer value disables answer excerpts. Restart after changing settings. The token summary reports **history turns compacted** and their estimated savings when answers are shortened. The combined estimate includes these savings once. The separate **older turns omitted** count tracks whole turns dropped from the prompt.
 
 ### Prompt breakdown
 
-The CLI and web token summaries split estimated text tokens by source, even with compaction off. Each estimate covers the latest attempt after history omissions and duplicate removal.
+The CLI and web token summaries split estimated text tokens by source, even with compaction off. Each estimate covers the latest attempt after history omissions and prompt compaction.
 
 | Label | What it counts |
 | --- | --- |
