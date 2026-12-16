@@ -360,6 +360,22 @@ class SessionTests(unittest.TestCase):
             runner.run("Recall", resumed, agent.run_agent, RequestMetrics(), 16)
         self.assertEqual(resumed.histories[0][2]["content"], answer)
 
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_AUTO_COMPACT="true",
+                INQUIRY_CONTEXT_LIMIT="2000", INQUIRY_COMPACT_THRESHOLD="0.5", INQUIRY_COMPACT_TARGET="0.4",
+                INQUIRY_HISTORY_PREVIEW_CHARS="1024", INQUIRY_COMPACT_KEEP_TURNS="0")
+    def test_cli_auto_compaction_reports_unmet_target_without_dropping_request(self):
+        model = Model([ModelResponse([], "answer " * 200), ModelResponse([], "Done.")])
+        request = "Preserve this. " * 200
+        with (patch("inquiry_loop.cli.create_model", return_value=model),
+              patch("builtins.input", side_effect=["First", request, "/quit"]),
+              contextlib.redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(cli.main(["--llm=mlx", "--interactive", "--db", str(self.path)]), 0)
+        self.assertEqual(len(model.histories), 2)
+        self.assertEqual(model.histories[1][-1]["content"], request.strip())
+        self.assertLessEqual(len(model.histories[1][2]["content"]), 256)
+        self.assertEqual(output.getvalue().count("Auto-compaction · estimated prompt"), 1)
+        self.assertIn("above target (800)", output.getvalue())
+
     def test_cli_commands_and_continuing_history(self):
         model = Model()
         output = io.StringIO()

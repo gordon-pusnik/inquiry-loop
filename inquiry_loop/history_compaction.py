@@ -29,7 +29,7 @@ def _excerpt(text, limit):
     return _HEADER + _GAP.join(parts)
 
 
-def compact_history(prompt, turns):
+def compact_history(prompt, turns, *, limit_cap=None):
     """Replace only final assistant prose in a prompt copy. Keep one message per role."""
     try:
         keep = int(os.environ.get("INQUIRY_COMPACT_KEEP_TURNS", "4"))
@@ -38,6 +38,8 @@ def compact_history(prompt, turns):
         return
     if keep < 0 or limit < 256:
         return
+    if limit_cap is not None:
+        limit = min(limit, limit_cap)
     for start, stop in turns[:max(0, len(turns) - keep)]:
         index = stop - 1
         while index > start and prompt[index]["role"] == "system":

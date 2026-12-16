@@ -63,7 +63,7 @@ These milestones cover conversation context separately from the large-file work 
 - [x] **M5.3c** [Preview large local tool observations from completed earlier requests](cli.md#older-tool-observations). Preserve active results, error details and saved history. Report estimated savings.
 - [x] **M5.3d** [Extract long older answers](cli.md#earlier-conversation-history) without additional inference. Preserve user messages, recent dialogue, native replay and stored history. Report separate savings in CLI and web.
 - [ ] **M5.3e** Optionally summarize older turns. Preserve objectives, constraints, decisions and pending work. Keep the original prompt if summarization fails.
-- [ ] **M5.4** Add opt-in automatic compaction with configurable trigger, target and recent-turn retention. Check prompt size before and after.
+- [x] **M5.4** Add [opt-in automatic compaction](cli.md#automatic-context-compaction) with configurable trigger, target and recent-turn retention. Report estimated prompt size before and after and surface unmet targets.
 - [ ] **M5.5** Add manual `/compact` and a matching web action. Report the change and verify saved history survives reload.
 
 ## Backend rollout

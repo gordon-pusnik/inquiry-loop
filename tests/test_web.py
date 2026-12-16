@@ -921,6 +921,26 @@ class WebTests(unittest.TestCase):
             self.assertIn("history turns compacted 1", events[-1]["payload"]["token_summary"])
             self.assertEqual(self.state(client)["history"][1]["content"], older)
 
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true", INQUIRY_AUTO_COMPACT="true",
+                INQUIRY_CONTEXT_LIMIT="500", INQUIRY_COMPACT_THRESHOLD="0.80", INQUIRY_COMPACT_TARGET="0.50",
+                INQUIRY_HISTORY_PREVIEW_CHARS="1024", INQUIRY_COMPACT_KEEP_TURNS="0")
+    def test_auto_compaction_notice_precedes_inference_and_saved_chat_is_intact(self):
+        older = "Old answer. " * 120
+        model = SimpleNamespace(model="fixture", model_id="fixture", close=Mock(),
+                                respond=Mock(side_effect=[ModelResponse([], older), ModelResponse([], "Done.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=self.db, backend="strata", model="fixture")
+            self.run_command("First", client=client)
+            events = self.run_command("Next", client=client)
+            notices = [e["payload"]["message"] for e in events if e["kind"] == "notice"]
+            self.assertEqual(len(notices), 1)
+            self.assertIn("Auto-compaction · estimated prompt", notices[0])
+            self.assertIn("target met (250)", notices[0])
+            self.assertEqual(model.respond.call_count, 2)
+            self.assertLessEqual(len(model.respond.call_args.args[0][1]["content"]), 512)
+            self.assertIn("history turns compacted 1", events[-1]["payload"]["token_summary"])
+            self.assertEqual(self.state(client)["history"][1]["content"], older)
+
     def test_chat_context_retry_preserves_history(self):
         model = SimpleNamespace(model="fixture", model_id="fixture", reasoning_effort=None, respond=Mock(side_effect=[
             ModelResponse([], "First answer"), ModelTokenLimitError("Overflow", cause="context"),

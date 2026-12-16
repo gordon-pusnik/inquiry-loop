@@ -27,7 +27,7 @@ def load_recovery_settings():
     for key in ("INQUIRY_TOKEN_RECOVERY", "INQUIRY_RECOVERY_CALLS", "INQUIRY_TOKEN_MARGIN",
                 "INQUIRY_CONTEXT_LIMIT", "INQUIRY_COMPACT_THRESHOLD", "INQUIRY_CONTEXT_COMPACTION",
                 "INQUIRY_OBSERVATION_PREVIEW_CHARS", "INQUIRY_COMPACT_KEEP_TURNS",
-                "INQUIRY_HISTORY_PREVIEW_CHARS"):
+                "INQUIRY_HISTORY_PREVIEW_CHARS", "INQUIRY_AUTO_COMPACT", "INQUIRY_COMPACT_TARGET"):
         if settings.get(key) is not None:
             os.environ.setdefault(key, settings[key])
 
@@ -57,6 +57,30 @@ def configured_budget():
     except ValueError:
         raise ValueError("INQUIRY_RECOVERY_CALLS and INQUIRY_TOKEN_MARGIN must be integers.") from None
     return TokenBudget(retries, margin)
+
+
+def monitoring_settings(size):
+    """Use the same effective window and threshold before and after inference."""
+    size = size if type(size) is int and size > 0 else None
+    limit = size
+    notes = []
+    if "INQUIRY_CONTEXT_LIMIT" in os.environ:
+        try:
+            configured = int(os.environ["INQUIRY_CONTEXT_LIMIT"])
+            if configured <= 0:
+                raise ValueError
+            limit = min(size, configured) if size else configured
+        except ValueError:
+            notes.append("Ignoring invalid INQUIRY_CONTEXT_LIMIT")
+    try:
+        threshold = float(os.environ.get("INQUIRY_COMPACT_THRESHOLD", "0.8"))
+        if not 0 < threshold <= 1:
+            raise ValueError
+    except ValueError:
+        notes.append("Invalid INQUIRY_COMPACT_THRESHOLD, using 80%")
+        threshold = 0.8
+
+    return limit, threshold, notes
 
 
 def output_budget(context_size, prompt_tokens, cap, margin, minimum=1):

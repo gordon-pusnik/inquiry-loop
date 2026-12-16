@@ -106,7 +106,7 @@ def _completed_turns(messages, continuation):
     return list(zip(starts[:count], starts[1:count + 1]))
 
 
-def compact_observations(messages, *, continuation=False):
+def compact_observations(messages, *, continuation=False, tighter=None):
     """Shorten completed answers and tool exchanges in a prompt-only copy."""
     if not compaction_enabled():
         return messages
@@ -122,7 +122,7 @@ def compact_observations(messages, *, continuation=False):
     candidates = {}
     latest = {}
     prompt = list(messages)
-    compact_history(prompt, turns)
+    compact_history(prompt, turns, limit_cap=tighter)
     for index in range(len(messages) - 1, 0, -1):
         result = messages[index]
         if result.get("role") != "tool" or result.get("_replay_items"):
@@ -171,7 +171,8 @@ def compact_observations(messages, *, continuation=False):
             candidates.pop(latest[key], None)
     for index, name in candidates.items():
         result = messages[index]
-        if preview := _older_observation(name, result.get("content"), keep):
+        chars = min(keep, tighter // 2) if tighter else keep
+        if preview := _older_observation(name, result.get("content"), chars):
             prompt[index] = {**result, "content": preview}
     return prompt
 

@@ -1,10 +1,11 @@
 """Track per-attempt token usage separately from aggregate request speed."""
 
 import math
-import os
 
+from inquiry_loop.auto_compaction import describe_preflight
 from inquiry_loop.prompt_usage import prompt_estimates
 from inquiry_loop.response_types import token_counts
+from inquiry_loop.token_budget import monitoring_settings
 
 
 def _number(value):
@@ -18,23 +19,7 @@ def _context_pressure(counts):
         return {}
     used = prompt + (output or 0)
     size = counts["context_size"] or None
-    limit = size
-    notes = []
-    if "INQUIRY_CONTEXT_LIMIT" in os.environ:
-        try:
-            configured = int(os.environ["INQUIRY_CONTEXT_LIMIT"])
-            if configured <= 0:
-                raise ValueError
-            limit = min(size, configured) if size else configured
-        except ValueError:
-            notes.append("Ignoring invalid INQUIRY_CONTEXT_LIMIT")
-    try:
-        threshold = float(os.environ.get("INQUIRY_COMPACT_THRESHOLD", "0.8"))
-        if not 0 < threshold <= 1:
-            raise ValueError
-    except ValueError:
-        notes.append("Invalid INQUIRY_COMPACT_THRESHOLD, using 80%")
-        threshold = 0.8
+    limit, threshold, notes = monitoring_settings(size)
 
     usage = "prompt only" if output is None else "total"
     label = f"{usage} {used:,}"
@@ -65,8 +50,15 @@ class RequestMetrics:
         self.attempts = []
         self._pressure_level = 0
         self._short_on_space = False
+        self._preflight_notified = None
 
-    def record_attempt(self, model, stats, original=None, prompt=None, *, already_omitted=False, continuation=False):
+    def notify_preflight(self, report):
+        if self.warn and self._preflight_notified is None:
+            self.warn(describe_preflight(report))
+            self._preflight_notified = report
+
+    def record_attempt(self, model, stats, original=None, prompt=None, *, already_omitted=False,
+                       continuation=False, preflight=None):
         # llama.cpp may have retried context overflows within one respond() call.
         stats = dict(stats) if isinstance(stats, dict) else {}
         retries = getattr(model, "context_retries", None)
@@ -80,6 +72,8 @@ class RequestMetrics:
         if stats.get("context_size") is None:
             stats["context_size"] = getattr(model, "max_context_tokens", None)
         self.record(stats)
+        if preflight:
+            self.attempts[-1]["auto_compaction"] = preflight
         if prompt:
             omitted = stats.get("history_turns_omitted", 0)
             removed = omitted if type(omitted) is int and omitted > 0 and not already_omitted else 0
@@ -102,7 +96,7 @@ class RequestMetrics:
         last = self.attempts[-1]
         has_counts = any(last.get(key) is not None for key in
                          ("prompt_tokens", "completion_tokens", "max_tokens", "context_size", "reasoning_tokens"))
-        if not (self.recoveries or has_counts or last.get("cause") or last.get("history_turns_compacted")
+        if not (self.recoveries or has_counts or last.get("auto_compaction") or last.get("cause") or last.get("history_turns_compacted")
                 or last.get("estimated_tokens", {}).get("observations")):
             return ""
 
@@ -118,6 +112,9 @@ class RequestMetrics:
                  f"recoveries {self.recoveries}", f"older turns omitted {self.history_turns_omitted}"]
         if "context_usage" in last:
             parts.append(last["context_usage"])
+        preflight = last.get("auto_compaction")
+        if preflight and preflight != self._preflight_notified:
+            parts.append(describe_preflight(preflight))
         if estimates := last.get("estimated_tokens"):
             parts.append("Estimated text tokens " + ", ".join(
                 f"{name.replace('_', ' ')} {amount:,}" for name, amount in estimates.items()))

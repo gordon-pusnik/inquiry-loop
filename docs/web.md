@@ -60,6 +60,8 @@ To compact [duplicate tool results](cli.md#duplicate-tool-results), [large compl
 
 With the same compaction setting, [earlier conversation history](cli.md#earlier-conversation-history) can use labeled excerpts of long assistant replies in Chat and Code. The latest four completed turns of dialogue and all user messages are protected from excerpting by default. Activity shows **history turns compacted** and estimated savings when this happens. The full replies remain visible in the conversation. Set `INQUIRY_HISTORY_PREVIEW_CHARS=0` and restart to disable just answer excerpts.
 
+For [automatic context compaction](cli.md#automatic-context-compaction), enable both `INQUIRY_CONTEXT_COMPACTION=true` and `INQUIRY_AUTO_COMPACT=true`, then restart the server. Activity reports the estimated prompt size before and after the extra pass and whether it met the target. The default trigger is 80% and the target is 50% of the monitoring limit. If only protected content remains, the request can proceed above target. The full saved conversation stays visible.
+
 To limit how many generated tokens a compatible GGUF model spends thinking, set `LLAMA_REASONING_BUDGET` in `.env` and restart the web process. The budget applies to each model call, including follow-up planning and final synthesis in Research. [llama.cpp settings](cli.md#local-gguf-models-with-llamacpp)
 
 MLX models without native tool calling can run in Chat and Research. Choose a tool-capable model for Code. For MLX models, use `MLX_REASONING_BUDGET` to opt in to capped thinking on compatible models and `MLX_TIMEOUT` to set a timeout in seconds. Both apply per model call. Restart the web process after editing `.env`. [MLX settings](cli.md#model-backends)

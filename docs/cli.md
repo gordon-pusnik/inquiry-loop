@@ -7,6 +7,7 @@ Run these commands from the repository root. See the [Getting Started](../README
 | Setting | Used by |
 | --- | --- |
 | `INQUIRY_TOKEN_RECOVERY`, `INQUIRY_RECOVERY_CALLS`, `INQUIRY_TOKEN_MARGIN` | [Optional context budgeting](#context-budgeting) for CLI and web. Off by default. |
+| `INQUIRY_CONTEXT_COMPACTION`, `INQUIRY_AUTO_COMPACT`, `INQUIRY_COMPACT_TARGET` | [Automatic context compaction](#automatic-context-compaction) for CLI and web. Off by default. |
 | `OPENAI_API_KEY` | OpenAI model requests. `AGENT_MODEL` overrides the default `gpt-4o-mini`. |
 | `OPENAI_REASONING_EFFORT` | Initial reasoning effort for the supported OpenAI Responses models. Values are `low`, `medium`, `high`, and `max`. Defaults to `medium`. |
 | `LLAMA_MODEL_PATH` | Default local GGUF file for `--llm=llama`. `--model-path` overrides it for one run. |
@@ -74,6 +75,27 @@ For older assistant answers longer than 2,048 characters, the model receives a l
 | `INQUIRY_HISTORY_PREVIEW_CHARS` | `1024` | Maximum characters per excerpt. Only answers longer than twice this value qualify. Increase it to retain more detail, or set it to zero to disable just answer excerpts. |
 
 A negative turn count, a preview length below 256 or a non-integer value disables answer excerpts. Restart after changing settings. The token summary reports **history turns compacted** and their estimated savings when answers are shortened. The combined estimate includes these savings once. The separate **older turns omitted** count tracks whole turns dropped from the prompt.
+
+### Automatic context compaction
+
+To tighten older excerpts when a prompt approaches the monitoring limit, add these settings to `.env` and restart. The following example uses a 32,768-token monitoring budget for a smaller machine.
+
+```dotenv
+INQUIRY_CONTEXT_COMPACTION=true
+INQUIRY_AUTO_COMPACT=true
+INQUIRY_CONTEXT_LIMIT=32768
+INQUIRY_COMPACT_THRESHOLD=0.80
+INQUIRY_COMPACT_TARGET=0.50
+INQUIRY_COMPACT_KEEP_TURNS=4
+```
+
+Before inference, the optional pass checks the prompt **after** ordinary compaction. In this example it starts at 26,215 estimated prompt tokens and aims for 16,384. It uses the smaller of a configured limit and a known backend window. You can raise the configured value on larger machines, or omit it for a backend that reports its window before inference. For Strata, set a monitoring limit when the window is unknown. This feature does not change the server window, output allowance or recovery settings.
+
+The pass works oldest first, stopping when the target is met. It tightens eligible answer excerpts to at most 512 and then 256 characters, and older text observations to 256 and then 128 characters. Smaller configured previews stay small. It respects disabled preview types. The newest four completed turns are protected from this extra pass by default. All user messages, active work, native replay items and call/result pairs remain intact. Answer continuations reuse the selected excerpts. The original session stays in SQLite. No extra model call is needed.
+
+The CLI and web Activity show estimated prompt size before and after this pass. Planning uses roughly three characters per token plus six tokens per message and available tool schemas. This allows more room for code than the four-character text breakdown below. It excludes image bytes, opaque replay data and future output. The backend’s reported counts can differ. The combined text savings already include the shortened excerpts.
+
+**Above target** means the pass ran out of eligible reductions. The request proceeds with the existing backend limits and recovery policy. If the window is unknown or settings are invalid, the app reports why the extra pass was skipped. Use `0 < INQUIRY_COMPACT_TARGET < INQUIRY_COMPACT_THRESHOLD <= 1` and a nonnegative integer for recent turns. Set `INQUIRY_AUTO_COMPACT=false` to keep ordinary compaction alone.
 
 ### Prompt breakdown
 

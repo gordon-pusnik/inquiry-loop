@@ -6,7 +6,7 @@ import time
 from typing import Callable
 
 from inquiry_loop.answer_recovery import AnswerRecovery
-from inquiry_loop.prompt_usage import compact_observations
+from inquiry_loop.auto_compaction import prepare_prompt
 from inquiry_loop.cancellation import Cancellation
 from inquiry_loop.token_budget import TokenBudget, configured_budget, prior_turns, omit_turns
 
@@ -163,11 +163,12 @@ class RunContext:
 
     def respond(self, model, messages, *, metrics=None, retry_allowed=True, final_instruction=None,
                 answer_mode=None, tool_recovery=None, **options):
+        selection = {}
         timeout = getattr(model, "recovery_timeout", None)
         deadline = time.monotonic() + timeout if self.budget and type(timeout) in (int, float) else None
         try:
             return self._respond(model, messages, metrics, retry_allowed, final_instruction, deadline,
-                                 tool_recovery=tool_recovery, **options)
+                                 selection=selection, tool_recovery=tool_recovery, **options)
         except ModelTokenLimitError as exc:
             if tool_recovery and exc.response_kind in ("tool_call", "mixed"):
                 return self._incomplete("The interrupted tool batch was discarded. No calls from it were executed. "
@@ -192,7 +193,8 @@ class RunContext:
             if metrics is not None:
                 metrics.recoveries += 1
             try:
-                raw = self._respond(model, prompt, metrics, False, None, deadline, recovering=recovery, **retry)
+                raw = self._respond(model, prompt, metrics, False, None, deadline,
+                                    selection=selection, recovering=recovery, **retry)
             except ModelTokenLimitError as second:
                 ending = second.partial_text if second.length_stop else None
                 return self._incomplete(recovery.assemble(ending) or recovery.prefix)
@@ -215,7 +217,7 @@ class RunContext:
         return ModelResponse([], "Incomplete answer (token limit reached)\n\n" + text, finish_reason="incomplete")
 
     def _respond(self, model, messages, metrics, retry_allowed, final_instruction, deadline,
-                 recovering=None, tool_recovery=None, **options):
+                 *, selection, recovering=None, tool_recovery=None, **options):
         self.check_cancelled()
         if self.cancellation is not None and getattr(model, "supports_cancellation", False) is True:
             options["cancellation"] = self.cancellation
@@ -227,14 +229,18 @@ class RunContext:
         previously_trimmed = 0
         while True:
             self.check_cancelled()
-            prompt = compact_observations(messages, continuation=continuation)
+            prompt, preflight = prepare_prompt(messages, model, allow_tools=options.get("allow_tools", True),
+                                                continuation=continuation, selection=selection)
+            if preflight and metrics is not None:
+                metrics.notify_preflight(preflight)
+            self.check_cancelled()
             try:
                 response = model.respond(prompt, **options)
             except ModelTokenLimitError as exc:
                 diagnostic = {**exc.diagnostic(), **omitted}
                 if metrics is not None:
                     metrics.record_attempt(model, diagnostic, messages, prompt,
-                                           already_omitted=bool(omitted), continuation=continuation)
+                                           already_omitted=bool(omitted), continuation=continuation, preflight=preflight)
                     diagnostic["summary"] = metrics.token_summary()
                 self.check_cancelled()
                 interrupted = tool_recovery and exc.response_kind in ("tool_call", "mixed")
@@ -278,7 +284,7 @@ class RunContext:
                 continue
             except Exception:
                 if metrics is not None:
-                    metrics.record_attempt(model, omitted)
+                    metrics.record_attempt(model, omitted, preflight=preflight)
                 raise
             break
         if omitted:
@@ -287,7 +293,7 @@ class RunContext:
         if metrics is not None:
             stats = response.stats if isinstance(response, ModelResponse) else getattr(model, "last_stats", None)
             metrics.record_attempt(model, stats, messages, prompt,
-                                   already_omitted=bool(omitted), continuation=continuation)
+                                   already_omitted=bool(omitted), continuation=continuation, preflight=preflight)
             if isinstance(response, ModelResponse) and response.tool_calls and metrics.warn:
                 if warning := metrics.context_warning():
                     metrics.warn(warning)
