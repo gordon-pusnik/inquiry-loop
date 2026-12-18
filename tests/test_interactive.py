@@ -24,6 +24,7 @@ class ReusableModel:
         return [], f"Answer to {messages[-1]['content']}"
 
 
+@patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
 class InteractiveTests(unittest.TestCase):
     def test_help_lists_commands_on_separate_lines(self):
         with (patch("builtins.input", side_effect=["/help", "/quit"]),

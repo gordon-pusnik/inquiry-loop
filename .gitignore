@@ -9,7 +9,5 @@ __pycache__/
 .agent/
 
 # Milestones, etc.
-PRODUCT_MILESTONES.md
-docs/plans/
 /AGENTS.md
-/plan.md
+/docs/platform-plan.md

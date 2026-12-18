@@ -31,6 +31,7 @@ def context_error():
                                              "n_prompt_tokens": 8300, "n_ctx": 8192}})
 
 
+@patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
 class LlamaTests(unittest.TestCase):
     def setUp(self):
         directory = self.enterContext(tempfile.TemporaryDirectory())

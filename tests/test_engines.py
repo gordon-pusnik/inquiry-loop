@@ -27,6 +27,7 @@ class BackendTests(unittest.TestCase):
         ], capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    @patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
     def test_cli_defaults_to_openai_and_selects_airllm(self):
         for argv, backend, path in ((["hello"], "openai", None),
                                     (["--llm=airllm", "--model-path", "/model", "hello"], "airllm", "/model")):

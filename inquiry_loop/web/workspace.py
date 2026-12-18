@@ -9,46 +9,32 @@ import stat
 from inquiry_loop import agent
 from inquiry_loop.development import DevelopmentRunner
 from inquiry_loop.response_types import RunContext
+from inquiry_loop.workspace_files import database_path, deletion_tool, protected, session_file
 
 
 _GIT_LOG_PRETTY = {"oneline", "short", "medium", "full", "fuller", "reference", "email", "raw"}
 _GIT_LOG_FORMAT = re.compile(r"(?:[^%]|%(?:[%HhTtPpsbBnf]|[ac][nNeEdDrRtTiIs]))*")
 
 
-def _protected(parts):
-    parts = (part.casefold() for part in parts)
-    return any(part in {".git", ".agent"} or part == ".env" or part.startswith(".env.")
-               for part in parts)
-
-
-def _database_path(db):
-    return Path(db).expanduser().resolve() if db not in (None, ":memory:") else None
-
-
-def _session_file(path, database):
-    return database is not None and (
-        path == database or path.is_relative_to(database.with_name(database.name + ".locks"))
-        or (path.parent == database.parent and path.name.startswith(database.name + "-"))
-    )
-
-
 def run_development_agent(request, model, *, root, image, db=None, context=None, **options):
     context = context if context is not None else RunContext()
     root = root.resolve()
-    database = _database_path(db)
+    database = database_path(db)
     development = DevelopmentRunner(
         root, image, check_cancelled=context.check_cancelled,
-        excluded=lambda path: _protected(path.parts) or _session_file(root / path, database),
+        excluded=lambda path: protected(path.parts) or session_file(root / path, database),
     )
     tools = workspace_tools(root, db=db)
-    write_file = tools["write_file"]
 
-    def save(*args, **kwargs):
-        result = write_file(*args, **kwargs)
-        development.dirty = True
-        return result
+    def mutating(tool):
+        def run(*args, **kwargs):
+            result = tool(*args, **kwargs)
+            development.dirty = True
+            return result
+        return run
 
-    tools.update(run_workspace=development.run, write_file=save)
+    tools.update(run_workspace=development.run, write_file=mutating(tools["write_file"]),
+                 delete_file=mutating(tools["delete_file"]))
     try:
         return agent.run_agent(request, model, context=context, tools=tools, **options)
     finally:
@@ -57,16 +43,16 @@ def run_development_agent(request, model, *, root, image, db=None, context=None,
 
 def workspace_tools(root, *, db=None):
     root = root.resolve()
-    database = _database_path(db)
+    database = database_path(db)
 
     def path_in_workspace(value):
         path = root / value
         resolved = path.resolve()
         if not resolved.is_relative_to(root):
             raise ValueError("Path must stay inside the workspace.")
-        if _protected(path.relative_to(root).parts) or _protected(resolved.relative_to(root).parts):
+        if protected(path.relative_to(root).parts) or protected(resolved.relative_to(root).parts):
             raise ValueError("Path is reserved for service configuration or metadata.")
-        if _session_file(resolved, database):
+        if session_file(resolved, database):
             raise ValueError("Path is reserved for session storage.")
         return resolved
 
@@ -74,7 +60,7 @@ def workspace_tools(root, *, db=None):
         target = path_in_workspace(path)
         if tool == "list_dir":
             return {"path": str(target), "entries": sorted(
-                name for name in os.listdir(target) if not _protected((name,)))}
+                name for name in os.listdir(target) if not protected((name,)))}
         try:
             info = target.stat()
         except FileNotFoundError:
@@ -186,6 +172,7 @@ def workspace_tools(root, *, db=None):
             invoke("search_file", path, query=query, max_results=max_results),
         "write_file": lambda path, content, old_text=None:
             invoke("write_file", path, content=content, old_text=old_text),
+        "delete_file": deletion_tool(root, db),
         "run_shell": run_shell,
         "search_web": agent.search_web,
     }

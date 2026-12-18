@@ -97,7 +97,7 @@ def _model_identity(model, backend):
     identity = next((str(value) for value in (getattr(model, 'model_id', None),
                     getattr(model, 'model', None), getattr(model, 'model_path', None))
                      if isinstance(value, (str, os.PathLike))), type(model).__name__)
-    if backend == 'strata' and isinstance(getattr(model, 'base_url', None), str):
+    if backend in ('strata', 'moe') and isinstance(getattr(model, 'base_url', None), str):
         identity += f' @ {model.base_url}'
     return identity
 
@@ -116,9 +116,9 @@ def _hub_models():
     return hub_models
 
 
-def model_entries(arguments, *, strata_base_url=None):
+def model_entries(arguments, *, strata_base_url=None, moe_base_url=None):
     if not arguments or arguments[0] not in SWITCHABLE:
-        raise ValueError('Usage: /models openai|strata|mlx|llama [TERM]')
+        raise ValueError('Usage: /models openai|strata|moe|mlx|llama [TERM]')
     backend, *query = arguments
     term = ' '.join(query)
     if backend == 'openai':
@@ -128,11 +128,14 @@ def model_entries(arguments, *, strata_base_url=None):
             entries = [ModelEntry(backend, model, model) for model in available_models(term)]
         except ImportError as exc:
             raise ValueError('Install the OpenAI SDK with python3 -m pip install -r requirements.txt.') from exc
-    elif backend == 'strata':
-        from inquiry_loop.backends.strata_eng import available_models
-
-        entries = [ModelEntry(backend, model, model)
-                   for model in available_models(term, base_url=strata_base_url)]
+    elif backend in ('strata', 'moe'):
+        if backend == 'moe':
+            from inquiry_loop.backends.moe_eng import available_models
+            url = moe_base_url
+        else:
+            from inquiry_loop.backends.strata_eng import available_models
+            url = strata_base_url
+        entries = [ModelEntry(backend, model, model) for model in available_models(term, base_url=url)]
     else:
         entries = []
         hub = _hub_models()
@@ -170,18 +173,18 @@ def local_model_path(backend, selection, *, check_path=None):
         raise ValueError(f'Could not inspect the local model: {selection}') from exc
 
 
-def _switch_model(models, arguments, listed_models, *, check_path=None, strata_options=None):
+def _switch_model(models, arguments, listed_models, *, check_path=None, strata_options=None, moe_options=None):
     if len(arguments) == 1 and arguments[0].isascii() and arguments[0].isdigit():
         entry = numbered_model(arguments[0], listed_models)
         arguments = (entry.backend, entry.selector)
     if len(arguments) not in (1, 2) or arguments[0] not in SWITCHABLE:
-        raise ValueError('Usage: /model NUMBER or /model openai|strata|mlx|llama [MODEL_ID_OR_PATH]')
+        raise ValueError('Usage: /model NUMBER or /model openai|strata|moe|mlx|llama [MODEL_ID_OR_PATH]')
     backend, *selection = arguments
-    if backend == 'strata':
-        options = dict(strata_options or {})
+    if backend in ('strata', 'moe'):
+        options = dict((moe_options if backend == 'moe' else strata_options) or {})
         if selection:
             if not selection[0].strip():
-                raise ValueError('Enter a Strata model ID.')
+                raise ValueError('Enter a model ID.')
             options['model'] = selection[0]
         models.switch(backend, **options)
     elif not selection:

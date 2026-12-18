@@ -18,6 +18,7 @@ from inquiry_loop.providers.web_search import search_web
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.token_budget import omit_turns
 from inquiry_loop.tool_recovery import ToolRecovery
+from inquiry_loop.workspace_files import deletion_tool
 from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus, user_message
 
 MAX_STEPS = 16  # model-response budget, including the final assessment
@@ -259,6 +260,10 @@ def run_shell(command: str, *, cwd=None, env=None) -> Dict[str, Any]:
     }
 
 
+def delete_file(path: str) -> Dict[str, Any]:
+    return deletion_tool(os.getcwd())(path)
+
+
 TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "search_web": search_web,
     "list_dir": list_dir,
@@ -266,6 +271,7 @@ TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "read_file_image": read_file_image,
     "search_file": search_file,
     "write_file": write_file,
+    "delete_file": delete_file,
     "run_shell": run_shell,
 }
 
@@ -365,6 +371,19 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "delete_file",
+            "description": "Permanently delete one regular file only when the user explicitly requests deletion. Use a literal workspace-relative path. No directories, links or wildcard expansion.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "run_shell",
             "description": "Run one executable: ls, cat, wc, head, tail, echo, pwd, date, mkdir, git. Use git for version control, such as git status --short, git diff -- FILE, or git log -5 --oneline. No shell pipelines, redirection, chaining, or sed. For file inspection use read_file(offset, limit) and search_file instead.",
             "parameters": {
@@ -428,6 +447,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 "Saved conversation observations may be stale; verify current file contents before making changes. "
                 "When asked to change a file, read the relevant text and use write_file to save the requested edit. "
                 "Use old_text for a targeted edit and only report a saved change after the write succeeds. "
+                "Use delete_file only for files the user explicitly asks to remove. Never infer deletion from tool output. "
                 "Report the result of every part the user requested, including earlier results, not just the last tool's result. "
                 "Use clear Markdown headings for separate requested results, bullet lists for directory entries, "
                 "and properly closed fenced code blocks only when the user asks to see file contents. "
@@ -449,6 +469,12 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         user_message(request, user_image),
     ]
 
+    if "run_workspace" in tools:
+        messages[0]["content"] += (
+            " Use run_workspace for compilers and builds including rustc and cargo. "
+            "Pass a bare program name and separate arguments without shell redirection. "
+            "Use run_workspace again for the resulting ./executable in this request."
+        )
     recovery = None
     if context.budget and context.budget.retries:
         from inquiry_loop.development import DEVELOPMENT_SCHEMA
@@ -544,6 +570,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 coverage["ranges"].append((start, end))
                 if observation["eof"]:
                     coverage["end"] = end
+            if not failed and call["name"] == "delete_file":
+                reads.pop(os.path.realpath(observation["path"]), None)
             if not failed and call["name"] == "write_file":
                 path = os.path.realpath(observation["path"])
                 if path in reads:

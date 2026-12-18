@@ -261,11 +261,13 @@ function renderSessions(items) {
 function render(state, preserveThread = false) {
   const fields = {
     Host: state.host,
-    Engine: state.backend || state.default_backend + " (on first request)",
+    Engine: ((state.backend || state.default_backend) === "moe" ? "MoE Engine" : (state.backend || state.default_backend))
+      + (state.backend ? "" : " (on first request)"),
     Model: state.model || "Waiting to load",
     Revision: state.revision,
     Workspace: state.workspace || "Unconfigured",
     Effort: state.effort || "Unavailable",
+    "Development tools": state.development,
     "Token recovery": state.recovery?.detail,
     "Manual compaction": state.compact_through ? "Through turn " + state.compact_through : null,
     Tracing: state.tracing ? "On" : "Off",

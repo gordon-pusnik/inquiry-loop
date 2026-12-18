@@ -38,6 +38,7 @@ def updates(response):
 
 class WebTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, INQUIRY_DEV_IMAGE=''))
         scratch = Path(self.enterContext(TemporaryDirectory()))
         self.workspace = scratch / "workspace"
         self.workspace.mkdir()
@@ -338,6 +339,22 @@ class WebTests(unittest.TestCase):
         transcript = model.respond.call_args.args[0]
         self.assertNotIn("data_base64", next(message["content"] for message in transcript if message["role"] == "tool"))
 
+    def test_development_image_from_dotenv_requires_workspace_and_can_be_disabled(self):
+        settings = self.workspace.parent / ".env"
+        settings.write_text("INQUIRY_DEV_IMAGE=fixture:rust\n")
+        with patch("inquiry_loop.paths.ENV_FILE", settings), patch.dict(os.environ):
+            os.environ.pop("INQUIRY_DEV_IMAGE", None)
+            client = self.open_client(db=None)
+            self.assertEqual(self.state(client)["development"], "Enabled for Code (fixture:rust)")
+            self.assertIn("fixture:rust", str(self.run_command("/status", client=client)))
+            self.assertEqual(self.state(self.open_client(db=None, dev_image=""))["development"], "Disabled")
+            self.assertIn("other", self.state(self.open_client(db=None, dev_image="other"))["development"])
+            with TestClient(create_app(db=None), base_url=ORIGIN) as chat:
+                chat.get("/")
+                self.assertEqual(self.state(chat)["development"], "Disabled")
+            with self.assertRaisesRegex(ValueError, "workspace"):
+                create_app(db=None, dev_image="explicit")
+
     def test_code_runs_a_development_command_with_an_opt_in_image(self):
         call = {"id": "compile", "function": {
             "name": "run_workspace", "arguments": '{"program":"cargo","args":["test"]}',
@@ -383,6 +400,21 @@ class WebTests(unittest.TestCase):
         factory.return_value.run.assert_called_once_with(program="make", args=["test"])
         outcome, = [event["payload"] for event in events if event["kind"] == "outcome"]
         self.assertEqual(outcome["answer"], "Tests passed.")
+
+    def test_web_code_deletes_one_workspace_file(self):
+        path = self.workspace / "draft.txt"
+        path.write_text("obsolete")
+        call = {"id": "delete", "function": {"name": "delete_file", "arguments": '{"path":"draft.txt"}'}}
+        model = SimpleNamespace(model="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelResponse([call], ""), ModelResponse([], "Deleted.")]))
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            client = self.open_client(db=None, backend="openai")
+            self.run_command("/code", client=client)
+            events = self.run_command("Delete draft.txt", client=client)
+        self.assertFalse(path.exists())
+        result, = [event["payload"] for event in events if event["kind"] == "tool_result"]
+        self.assertEqual(result["name"], "delete_file")
+        self.assertTrue(result["observation"]["deleted"])
 
     def test_web_code_mode_saves_an_edit_only_inside_the_workspace(self):
         path = self.workspace / "draft.txt"
@@ -433,6 +465,45 @@ class WebTests(unittest.TestCase):
         other_app = create_app(db=None, lan_host=host, lan_password=password)
         with TestClient(other_app, base_url=lan_origin, client=("8.8.8.8", 50000)) as client:
             self.assertEqual(client.get("/", auth=credentials).status_code, 403)
+
+    def test_lan_dashboards_during_chat(self):
+        host = "192.168.250.142"
+        origin = f"http://{host}:8765"
+        credentials = ("inquiry", "a dedicated fixture password")
+        started, release = Event(), Event()
+
+        def respond(*args, **kwargs):
+            started.set()
+            if not release.wait(10):
+                raise TimeoutError("Dashboard checks did not finish.")
+            return ModelResponse([], "LAN answer.")
+
+        model = SimpleNamespace(model_id="fixture", respond=respond, close=Mock())
+        with patch("inquiry_loop.web.controller.agent.create_model", return_value=model):
+            app = create_app(db=None, backend="strata", model="fixture", lan_host=host,
+                             lan_password=credentials[1], base_url="http://strata.example:8080/v1")
+        # Only the chat client runs the shared application's lifespan.
+        with (patch.object(strata_eng, "dashboard_metrics", return_value={"live": {"state": "busy"}}),
+              TestClient(app, base_url=origin, client=("192.168.250.20", 50000)) as chat):
+            chat.auth = credentials
+            self.assertEqual(chat.get("/").status_code, 200)
+            command = {"id": str(uuid4()), "text": "Hello"}
+            try:
+                self.assertEqual(chat.post("/api/commands", json=command,
+                                           headers={"Origin": origin}).status_code, 202)
+                self.assertTrue(started.wait(3))
+                for address in (host, "192.168.250.21"):
+                    with closing(TestClient(app, base_url=origin, client=(address, 50001))) as monitor:
+                        self.assertEqual(monitor.get("/dashboard").status_code, 401)
+                        monitor.auth = credentials
+                        self.assertEqual(monitor.get("/dashboard").status_code, 200)
+                        self.assertEqual(monitor.get("/api/dashboard").json()["live"]["state"], "busy")
+                        other = {"id": str(uuid4()), "text": "Another prompt"}
+                        self.assertEqual(monitor.post("/api/commands", json=other,
+                                                      headers={"Origin": origin}).status_code, 409)
+            finally:
+                release.set()
+            self.assertIn("LAN answer.", chat.get(f"/api/commands/{command['id']}/events").text)
 
     def test_lan_requires_an_explicit_private_address_and_strong_password(self):
         for host in ("0.0.0.0", "127.0.0.1", "8.8.8.8", "localhost"):

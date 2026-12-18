@@ -48,6 +48,7 @@ class APIStatusError(APIError):
         self.body = {"error": {"message": "context overflow"}}
 
 
+@patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
 class StrataTests(unittest.TestCase):
     def setUp(self):
         self.client = Mock()

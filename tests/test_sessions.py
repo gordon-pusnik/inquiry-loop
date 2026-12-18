@@ -39,6 +39,7 @@ class Model:
 
 class SessionTests(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch.dict(os.environ, INQUIRY_DEV_IMAGE=''))
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.path = Path(self.directory.name) / 'traces.sqlite3'

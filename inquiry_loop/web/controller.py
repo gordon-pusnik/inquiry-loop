@@ -21,6 +21,7 @@ from inquiry_loop.interactive_models import InteractiveModels
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.research import format_evidence_check
 from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
+from inquiry_loop.development import development_status
 from inquiry_loop.token_budget import load_recovery_settings, recovery_status
 from inquiry_loop.session_store import SessionRunner, SessionStore
 from inquiry_loop.web.workspace import run_development_agent, workspace_tools
@@ -29,7 +30,7 @@ HELP = [
     ("/chat", "Chat without tools"),
     ("/code", "Run the coding agent in the selected workspace"),
     ("/research [off|shadow|enforce [threshold]]", "Research a public question"),
-    ("/models openai|strata|mlx|llama [TERM]", "List available or cached models"),
+    ("/models openai|strata|moe|mlx|llama [TERM]", "List available or cached models"),
     ("/model NUMBER", "Select from the latest list"),
     ("/model BACKEND [ID_OR_PATH]", "Load a model"),
     ("/model delete NUMBER", "Preview and delete a cached MLX or GGUF model"),
@@ -38,7 +39,7 @@ HELP = [
     ("/effort [low|medium|high|max]", "Read or set reasoning effort"),
     ("/search [--mlx|--gguf] TERM", "Find Hugging Face models"),
     ("/download OWNER/REPO [FILENAME]", "Download to the local cache"),
-    ("/status", "View model and mode"),
+    ("/status", "View model, mode and development tools"),
     ("/compact [off]", "Shorten older context for this session or undo manual compaction"),
     ("/new", "Start a fresh conversation"),
     ("/sessions", "List saved sessions"),
@@ -62,8 +63,10 @@ class Controller:
         self.workspace = workspace
         self.backend = backend
         self.options = {"model": model, "model_path": model_path, "base_url": base_url}
-        self.strata_options = {key: value for key, value in self.options.items()
-                               if backend == "strata" and key in ("model", "base_url") and value is not None}
+        endpoint_options = {key: value for key, value in self.options.items()
+                               if key in ("model", "base_url") and value is not None}
+        self.strata_options = endpoint_options if backend == "strata" else {}
+        self.moe_options = endpoint_options if backend == "moe" else {}
         self.max_steps = max_steps
         self.store = None
         self.dev_image = dev_image
@@ -136,6 +139,7 @@ class Controller:
                         if checks:
                             answer["evidence_checks"] = [format_evidence_check(check) for check in checks]
         return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
+                "development": development_status(self.dev_image),
                 "recovery": recovery_status(), "compact_through": through,
                 "revision": revision.name if revision else None, "host": self.host,
                 "accepts_images": accepts_images(model) if model is not None else None,
@@ -163,11 +167,12 @@ class Controller:
             if not identity or any(char.isspace() for char in identity):
                 raise ValueError("The saved session has no valid OpenAI model ID.")
             return {"model": identity}, None
-        if backend == "strata":
+        if backend in {"strata", "moe"}:
+            options = self.moe_options if backend == "moe" else self.strata_options
             model, separator, _ = identity.rpartition(" @ ")
             if model and separator:
-                return {**self.strata_options, "model": model}, None
-            raise ValueError("The saved session has no valid Strata model and endpoint.")
+                return {**options, "model": model}, None
+            raise ValueError(f"The saved session has no valid {backend} model and endpoint.")
         if backend == "airllm" and self.backend == "airllm":
             return {"model_path": self.options["model_path"]}, None
         if backend not in {"llama", "mlx"}:
@@ -320,7 +325,8 @@ class Controller:
             raise ValueError('Use /sessions, /session ID rename "TITLE", /session delete ID|all, /resume ID, or /stats [ID].')
 
     def _list_models(self, args, emit):
-        self.listed_models = model_entries(args, strata_base_url=self.strata_options.get("base_url"))
+        self.listed_models = model_entries(
+            args, strata_base_url=self.strata_options.get("base_url"), moe_base_url=self.moe_options.get("base_url"))
         self.catalog_args = args
         self.model_rows = {}
         items = []
@@ -394,7 +400,7 @@ class Controller:
             self.mode = "chat"
             self.evidence = _research_settings("shadow")
         elif command == "/status" and not args:
-            pass
+            emit("notice", {"message": f"Development tools: {development_status(self.dev_image)}"})
         elif command == "/help" and not args:
             emit("help", {"items": HELP})
         elif command in {"/chat", "/code", "/new"} and not args:
@@ -425,7 +431,7 @@ class Controller:
                 self.models.switch(self.backend, **({"stub": True} if self.backend == "stub" else options))
             else:
                 _switch_model(self.models, args, self.listed_models, check_path=self._check_model_path,
-                              strata_options=self.strata_options)
+                              strata_options=self.strata_options, moe_options=self.moe_options)
             self.volatile = []
         elif command == "/effort":
             if args:

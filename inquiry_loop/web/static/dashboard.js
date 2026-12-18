@@ -86,7 +86,7 @@ function addTile(grid, built) {
   if (built) grid.append(built);
 }
 
-function llamaTiles(grid, eng, live, totals, requests) {
+function requestTiles(grid, eng, live, totals, requests, moe) {
   const last = requests[0];
   const trend = key => sparkline(requests.map(r => r[key]).filter(Number.isFinite).reverse());
   if (live.generated != null) {
@@ -95,7 +95,9 @@ function llamaTiles(grid, eng, live, totals, requests) {
     if (live.cached_tokens != null) detail.push(`${live.cached_tokens.toLocaleString()} cached`);
     addTile(grid, tile("Current Output", `${live.generated.toLocaleString()} tokens`, detail.join(" · ")));
   }
-  if (live.context_used != null) {
+  if (moe && live.prompt_tokens != null) {
+    addTile(grid, barTile("Live Context", live.prompt_tokens + (live.generated || 0), eng.context, "tokens"));
+  } else if (live.context_used != null) {
     addTile(grid, barTile("Live Context", live.context_used, eng.context, "tokens"));
   } else if (last?.prompt_tokens != null && last.output_tokens != null) {
     addTile(grid, barTile("Last Context", last.prompt_tokens + last.output_tokens, eng.context, "tokens"));
@@ -123,7 +125,7 @@ function llamaTiles(grid, eng, live, totals, requests) {
   if (totals.peak_context > 0) {
     addTile(grid, barTile("Peak Context", totals.peak_context, eng.context, "tokens"));
   }
-  if (totals.prompt_tokens != null || totals.output_tokens != null) {
+  if (!moe && (totals.prompt_tokens != null || totals.output_tokens != null)) {
     addTile(grid, tile("Server Tokens", `${totals.output_tokens?.toLocaleString() ?? "—"} generated`,
       `${totals.prompt_tokens?.toLocaleString() ?? "—"} prompt tokens processed`));
   }
@@ -151,12 +153,13 @@ function render(data) {
 
   // Subtitle
   const subtitle = document.getElementById("dash-subtitle");
+  const moe = data.backend === "moe";
   const llama = data.backend === "llama";
   const modelLabel = llama ? eng.model?.split("/").pop() : eng.model;
   const context = eng.context ?? eng.max_context;
   const ctxLabel = context ? `${context.toLocaleString()} token context` : "";
   const engineLabel = eng.version ? `Engine ${eng.version}` : "";
-  subtitle.textContent = [llama ? "llama.cpp" : "Strata", modelLabel, ctxLabel, engineLabel].filter(Boolean).join(" · ");
+  subtitle.textContent = [moe ? "MoE Engine" : llama ? "llama.cpp" : "Strata", modelLabel, ctxLabel, engineLabel].filter(Boolean).join(" · ");
 
   const grid = document.getElementById("dash-grid");
   grid.replaceChildren();
@@ -166,14 +169,33 @@ function render(data) {
     const stateTile = el("div", { className: "dash-tile" });
     stateTile.append(el("h3", { textContent: "State" }));
     stateTile.append(statusBadge(live.state, live.phase));
-    if (llama && live.active != null) {
+    if ((llama || moe) && live.active != null) {
       const queue = live.queued == null ? "" : ` · ${live.queued} queued`;
       stateTile.append(el("div", { className: "dash-detail", textContent: `${live.active} active${queue}` }));
     } else if (live.queued > 0) stateTile.append(el("div", { className: "dash-detail", textContent: `${live.queued} queued` }));
     grid.append(stateTile);
   }
 
-  if (llama) llamaTiles(grid, eng, live, totals, requests);
+  if (llama || moe) requestTiles(grid, eng, live, totals, requests, moe);
+  if (moe) {
+    if (live.state === "reading" && live.prompt_total > 0)
+      addTile(grid, barTile("Prompt Progress", live.prompt_read || 0, live.prompt_total, "tokens"));
+    const first = live.ttft_s ?? requests[0]?.ttft_s;
+    if (Number.isFinite(first)) addTile(grid, tile("Time to First Token", (first * 1000).toFixed(0) + " ms",
+      live.ttft_s != null ? "Current request" : "Last request", sparkline(requests.map(r => r.ttft_s).reverse())));
+    if (convCache.enabled) {
+      addTile(grid, tile("Conversation Cache", `${convCache.parked} / ${convCache.slots} parked`,
+        `${(convCache.bytes / 1048576).toFixed(1)} / ${convCache.budget_mib} MiB · ${convCache.evictions} evicted`));
+      addTile(grid, tile("Cache Hits", `${convCache.hits} hits · ${convCache.misses} misses`,
+        `${convCache.reused_tokens.toLocaleString()} tokens reused`));
+    }
+    addTile(grid, tile("Process Memory", fmtBytes(hw.process_footprint), "", sparkline(history.process_footprint || [])));
+    addTile(grid, tile("MLX Memory", fmtBytes(hw.mlx_active), hw.mlx_peak ? "Peak " + fmtBytes(hw.mlx_peak) : "",
+      sparkline(history.mlx_active || [])));
+    if (eng.load_s != null) addTile(grid, tile("Model Load", eng.load_s.toFixed(1) + " s"));
+    if (totals.errors != null) addTile(grid, tile("Request Outcomes",
+      `${totals.errors} errors · ${totals.cancelled} cancelled`, `${totals.rejected} rejected · ${totals.tool_calls} tool calls`));
+  }
   if (typeof eng.images === "boolean") {
     addTile(grid, tile("Model Input", eng.images ? "Text and images" : "Text"));
   }
@@ -184,7 +206,7 @@ function render(data) {
       sparkline(history.tok_s || [])));
   }
 
-  // GPU Load (Strata hardware sensors)
+  // GPU Load
   const gpuUtil = hw.gpu_util != null ? `${hw.gpu_util}%` : null;
   const cores = staticHw.cores ? `${staticHw.cores} cores` : "";
   addTile(grid, tile("GPU Load", gpuUtil, cores, sparkline(history.gpu_util || [])));
@@ -193,7 +215,7 @@ function render(data) {
   const vramUsed = fmtBytes(hw.gpu_mem_used);
   const vramTotal = fmtBytes(hw.gpu_mem_total);
   const expertCache = eng.expert_cache_mib ? `cache: ${(eng.expert_cache_mib / 1024).toFixed(1)} GB` : "";
-  addTile(grid, tile(data.backend === "llama" ? "Memory Used" : "VRAM",
+  addTile(grid, tile(moe ? "Metal Memory" : llama ? "Memory Used" : "VRAM",
     vramUsed && vramTotal ? `${vramUsed} / ${vramTotal}` : vramUsed,
     expertCache, sparkline((history.gpu_mem_used || []).map(v => v != null ? v / 1073741824 : null))));
 
@@ -206,18 +228,19 @@ function render(data) {
   const diskW = hw.disk_write_mb != null ? `W: ${hw.disk_write_mb.toFixed(1)} MB/s` : "";
   addTile(grid, tile("Disk I/O", diskR, diskW, sparkline(history.disk_read_mb || [])));
 
-  // --- Row 2: Context, Experts (Strata only), RAM ---
-  if (!llama && live.prompt_tokens != null) {
+  // --- Row 2: Context and experts, RAM ---
+  if (!llama && !moe && live.prompt_tokens != null) {
     addTile(grid, barTile("Context Fill", live.prompt_tokens, context, "tokens"));
-  } else if (!llama && context) {
+  } else if (!llama && !moe && context) {
     addTile(grid, tile("Context Capacity", `${context.toLocaleString()} tokens`));
   }
 
-  // Experts are a Strata MoE concept; skip entirely for other engines.
-  if (data.backend === "strata" && eng.experts) {
+
+  if ((moe || data.backend === "strata") && eng.experts) {
     const expertsLabel = `${(eng.expert_slots || 0).toLocaleString()} / ${(eng.experts || 0).toLocaleString()}`;
     const expertDetail = eng.expert_cache_mib ? `${(eng.expert_cache_mib / 1024).toFixed(1)} GB in VRAM` : "";
-    addTile(grid, tile("Experts in VRAM", expertsLabel, expertDetail));
+    const counts = Object.entries(eng.expert_precision_counts || {}).map(([bits, n]) => `${bits}-bit ${n.toLocaleString()}`);
+    addTile(grid, tile(moe ? "Resident Experts" : "Experts in VRAM", expertsLabel, moe ? counts.join(" · ") : expertDetail));
   }
 
   const ramUsed = fmtBytes(hw.ram_used);
@@ -260,11 +283,11 @@ function render(data) {
     const table = el("table", { className: "dash-table" });
     const thead = el("thead");
     const headerRow = el("tr");
-    const showCache = llama && requests.some(r => r.cached_tokens != null);
-    const showPrefill = llama && requests.some(r => r.prompt_ms != null);
+    const showCache = (llama || moe) && requests.some(r => r.cached_tokens != null);
+    const showPrefill = (llama || moe) && requests.some(r => r.prompt_ms != null);
     const columns = ["Time", "Status", "Prompt"];
     if (showCache) columns.push("Reused");
-    if (showPrefill) columns.push("Prefill");
+    if (showPrefill) columns.push(moe ? "First token" : "Prefill");
     columns.push("Output", "Tok/s", "Duration");
     for (const col of columns) {
       headerRow.append(el("th", { textContent: col }));

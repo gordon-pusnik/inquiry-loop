@@ -68,6 +68,14 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"Header\r\nOld\r\nFooter\r\n")
         self.assertFalse(self.context.messages)
 
+    def test_recovery_does_not_repeat_completed_deletion(self):
+        delete = self.tools["delete_file"] = Mock(wraps=self.tools["delete_file"])
+        with self.assertRaisesRegex(ValueError, "repeating a completed delete_file"):
+            self.execute(operation(call("first", "delete_file", path="draft.txt")), interrupted(),
+                         operation(call("retry", "delete_file", path="./draft.txt")))
+        delete.assert_called_once_with(path="draft.txt")
+        self.assertFalse(self.path.exists())
+
     def test_completed_command_not_reexecuted_and_result_retained(self):
         shell = self.tools["run_shell"] = Mock(return_value={"stdout": "ready", "exit_code": 0})
         self.execute(operation(call("cmd", "run_shell", command="echo ready")), interrupted(),

@@ -31,9 +31,11 @@ Attach one PNG, JPEG, GIF or WebP up to 10 MiB and 25 megapixels. The server sen
 
 Separately, in Code mode, enable **Show tool calls** and expand a successful `read_file_image` result to preview a workspace image and see its dimensions and size. The preview works with text-only models, too.
 
-Build the [development image](cli.md#compile-and-run-workspace-code), then launch the web server with `--workspace /path/to/project --dev-image inquiry-loop-dev:local` to enable Python, C/C++, Rust, Cargo, Go, and Make in Code mode. Commands run in an offline scratch copy. **Stop** cancels the active command and cleans up its container. [Run Inquiry Loop tests from the browser](#run-inquiry-loop-tests-from-the-browser).
+Build the [development image](cli.md#compile-and-run-workspace-code), set `INQUIRY_DEV_IMAGE=inquiry-loop-dev:local` in Inquiry Loop’s `.env`, and restart with `--workspace /path/to/project` to enable Python, C/C++, Rust, Cargo, Go, and Make in Code mode. Without a workspace the default stays disabled. Use `--dev-image NAME` to override the default or `--no-dev-image` to disable it for one launch. Check **Development tools** in the status panel or enter `/status` to see the configured image. Commands run in an offline scratch copy. **Stop** cancels the active command and cleans up its container. [Run Inquiry Loop tests from the browser](#run-inquiry-loop-tests-from-the-browser).
 
 - **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Browser Git supports inspection through `status`, `log`, `diff`, and `show`, with a limited set of options. To inspect specific files, use `git diff -- FILE` or `git diff HEAD -- FILE` and quote paths containing spaces. Code file access stays in the configured workspace and excludes application configuration, session storage, and Git metadata.
+
+  To delete a file, ask `Delete tmp/old draft.txt` in Code mode. [`delete_file`](cli.md#general-agent) takes one literal path relative to `--workspace`. It rejects directories, links, paths outside the workspace and reserved files. **It permanently deletes the host file without a separate confirmation**, including when using the development container. Enable **Show tool calls** to inspect the result.
 
   Use `git log -1 --pretty=fuller HEAD` for commit details or `git log -1 --format="%H %s%n%b" HEAD` for the hash, subject, and body. For line previews, `head -25 FILE` and `head -n 25 FILE` accept any positive line count within the command's output and time limits.
 - **Public research** uses Tavily and a selected synthesis model. Switch among off, shadow, and enforce in the interface or enter `/research enforce 0.65`. Sources show their citation IDs and clickable URLs. The app expands grouped citations such as `[S1, S2]` and accepts a follow-up plan returned in a single JSON code block. Research skips confirmed 404 and 410 responses before synthesis. The Jev verdict appears below the sources, including when you reopen a saved session. Enforce shows both checks when it reassesses evidence from a focused follow-up.
@@ -73,6 +75,8 @@ MLX models without native tool calling can run in Chat and Research. Choose a to
 Click **Stop** next to **Send** while a Chat, Code, or Research prompt is running. The composer becomes available again when the run has stopped. MLX stops at the next generation checkpoint. For active llama.cpp inference, stopping shuts down its private server and the next prompt reloads the selected GGUF automatically. Model loading and calls already in progress to tools or other providers may need to return first. Stopping keeps the last completed conversation checkpoint and any trace events already recorded. Changes already made by a tool stay in the workspace.
 
 ## Engine dashboard
+
+For a separate terminal view on the server machine, run [`python3 agent.py --dashboard`](cli.md#standalone-terminal-dashboard) under the same OS account. It discovers running CLI and web instances, including sessions with tracing disabled. Browser tabs connected to the same web process share one entry. The terminal monitor uses a local socket and does not require a browser login or open another network port.
 
 Open **Dashboard** in a second tab or visit `/dashboard` on the same host and port. The page refreshes every three seconds while visible and follows model changes in the shared workspace. A short request can finish between refreshes. Check **Recent Requests** for completed calls.
 
@@ -115,3 +119,43 @@ python3 -m inquiry_loop.web --lan-host 192.168.250.142 --workspace .
 Choose a password of at least 16 characters when prompted. From the other device, open `http://192.168.250.142:8765` and sign in as `inquiry` using that password. For unattended startup, set `INQUIRY_LOOP_WEB_PASSWORD` in the process environment.
 
 LAN mode listens on the specified interface and shares the configured workspace and saved sessions with anyone who has the password. It uses plain HTTP, so use it on a trusted LAN and leave the port closed to the public internet. If a device on the LAN cannot connect, check Wi-Fi client isolation and the host firewall’s inbound rules for port 8765.
+
+#### Check chat and monitoring from different machines
+
+Run one web process on the inference Mac. Use its LAN address on every device, including the Mac itself. Substitute your actual address for the example above.
+
+1. Open `/` on a client and load a llama.cpp model or connect to Strata with metrics enabled.
+2. Open `/dashboard` directly on the Mac or another client and sign in with the same credentials. Keep the dashboard visible.
+3. Ask for a long response in chat. Watch for activity during generation or a new entry in **Recent Requests** after completion.
+
+All browsers share the model and workspace. Dashboard polling can continue during generation. A second command receives HTTP 409 until the first finishes. The dashboard has no separate admin or read-only login. Anyone with the password can also open chat and issue commands.
+
+## MoE Engine
+
+For the M20.8 or M20.9 gateway, start `sh start_m209.sh` for M20.9 or `sh start_m208.sh` for M20.8 in moe-profiler
+with the other engine stopped. Use **List models** or `/models moe`.
+With both models available, `/model 1` selects Qwen3 and `/model 2`
+selects Qwen4. Numbers refer to the latest list. The first prompt loads
+the selection and may take a few minutes. Switching releases the old
+model and its prompt cache for all clients. Saved chats stay on disk.
+Both models work without Q when their SSD copies are installed.
+For a Qwen3 installation on Q alone, keep it attached until Qwen4
+has answered again. Without an explicit choice, MoE uses the
+single active model advertised by the server unless MOE_MODEL is set.
+
+For the single-model server, use the following setup.
+
+Start the standalone server in moe-profiler with `python3 server_m10.py --mac-sensors`.
+Select **MoE Engine** in the model library and use **Load default** or
+**List models**. You can also start with `python3 -m inquiry_loop.web --llm moe`.
+[Separate configuration and CLI commands](cli.md#moe-engine) use MOE_BASE_URL
+and MOE_MODEL. No Strata configuration changes are needed.
+
+Open **Dashboard** to see live prompt progress, speed, context, resident
+experts by precision, GPU readings, RAM, disk activity, process and MLX
+memory, and recent requests. Conversation cache totals count the server's
+shared in-memory prefix cache. A hit reuses only the identical token prefix.
+First-token time includes processing the remaining prompt. System GPU
+memory and process memory overlap. Temperature and power are optional.
+Starting a new chat clears the message history for that chat. It does not
+flush the engine cache. Launch the engine with --cache-mib 0 to disable it.

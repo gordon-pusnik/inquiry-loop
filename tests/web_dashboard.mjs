@@ -56,3 +56,19 @@ await refresh();
 assert.equal(width("Last Context"), "7.0%");
 assert.ok(!tile("Current Output"));
 assert.ok(!tile("Live Context"));
+
+data = {backend: "moe", engine: {model: "qwen", version: "M11", context: 32768, experts: 6144,
+  expert_slots: 6144, expert_precision_counts: {"2":4201,"3":1390,"4":553}},
+  hardware: {gpu_util: 55, gpu_temp: 70, gpu_power: 20, mlx_active: 1024, process_footprint: 1048576},
+  conversation_cache: {enabled:true, hits:1, misses:1, slots:3, parked:1, bytes:1048576,
+    budget_mib:3072, reused_tokens:504, evictions:0},
+  live: {state:"reading",phase:"prefill",prompt_read:512,prompt_total:1024,prompt_tokens:1024,cached_tokens:504,generated:0},
+  requests:[{prompt_tokens:512,cached_tokens:256,prompt_ms:310,ttft_s:0.31,decode_tok_s:43,output_tokens:12}]};
+await refresh();
+assert.match(get("dash-subtitle").textContent, /^MoE Engine/);
+assert.equal(width("Prompt Progress"),"50.0%");
+assert.equal(width("Last Prompt Reuse"),"50.0%");
+assert.equal(tile("Time to First Token").children[1].textContent,"310 ms");
+for (const name of ["GPU Load","GPU Temp","Power","Process Memory","MLX Memory","Resident Experts",
+                    "Conversation Cache","Cache Hits","Live Context","Recent Requests"]) assert.ok(tile(name), name);
+assert.match(tile("Resident Experts").children[2].textContent,/3-bit/);

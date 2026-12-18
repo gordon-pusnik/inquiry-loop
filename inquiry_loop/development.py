@@ -38,6 +38,30 @@ FILE_LIMIT = 20_000
 COMMAND_TIMEOUT = 60
 
 
+def add_development_options(parser):
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument("--dev-image", help="Local Docker image for Code tools (default: INQUIRY_DEV_IMAGE)")
+    options.add_argument("--no-dev-image", dest="dev_image", action="store_const", const="",
+                         help="Disable development tools for this launch")
+
+
+def configured_image(override=None):
+    """Resolve before creating the first model or selecting its tool schemas."""
+    from inquiry_loop.paths import ENV_FILE
+
+    value = override
+    if value is None:
+        value = os.environ.get("INQUIRY_DEV_IMAGE")
+    if value is None and ENV_FILE.is_file():
+        from dotenv import dotenv_values
+        value = dotenv_values(ENV_FILE).get("INQUIRY_DEV_IMAGE")
+    return (value or "").strip() or None
+
+
+def development_status(image):
+    return f"Enabled for Code ({image})" if image else "Disabled"
+
+
 def _relative(value):
     if not isinstance(value, str) or not value or "\x00" in value:
         raise ValueError("Use a workspace-relative path.")

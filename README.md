@@ -33,6 +33,8 @@ python3 -m inquiry_loop.web --workspace .
 
 Open `http://127.0.0.1:8765`. Use the controls or enter `/help` in the composer to see the [browser commands](docs/web.md#workflows).
 
+In a second terminal, run `python3 agent.py --dashboard` to [monitor running CLI and web instances](docs/cli.md#standalone-terminal-dashboard) on this machine. The monitor follows engine changes and uses no additional model.
+
 With Strata or llama.cpp selected, open the [engine dashboard](docs/web.md#engine-dashboard) in a second tab to follow inference activity, token speeds, and recent requests. The tiles change with the active backend. Strata can also report hardware usage.
 
 For CLI-only use, install the base dependencies. Create `.env` to configure a real model backend:
@@ -49,9 +51,11 @@ python3 agent.py "List the files here and summarize requirements.txt"
 python3 agent.py --interactive
 ```
 
-At the interactive prompt, use `/chat` for text chat, `/code` for the general agent with tools, or `/research` for cited web research. Type `/status` to see the engine, model, mode, and reasoning effort. Use `/model openai`, `/model strata`, `/model mlx`, or `/model llama` to switch engines and stay in the same mode. With tracing enabled, returning to a model restores its conversation for that mode. [Interactive commands](docs/cli.md#interactive-sessions)
+At the interactive prompt, use `/chat` for text chat, `/code` for the general agent with tools, or `/research` for cited web research. Type `/status` to see the engine, model, mode, and reasoning effort. Use `/model openai`, `/model strata`, `/model moe`, `/model mlx`, or `/model llama` to switch engines and stay in the same mode. With tracing enabled, returning to a model restores its conversation for that mode. [Interactive commands](docs/cli.md#interactive-sessions)
 
 Use `/models openai gpt-6.2` to see matching models available to your API project, then `/model openai MODEL_ID` to switch. For startup, pass `--model MODEL_ID` or set the automatic default with `AGENT_MODEL` in `.env`. Use `/effort high` to set reasoning effort for the current supported model. [OpenAI configuration](docs/cli.md#openai-models-and-reasoning-effort)
+
+For **MoE Engine**, start the separate moe-profiler server, then run `python3 agent.py --llm moe -i` or select **MoE Engine** in the web model library. [Setup](docs/cli.md#moe-engine) · [Dashboard](docs/web.md#moe-engine)
 
 For Strata, set `STRATA_BASE_URL` in `.env` to the endpoint on this machine or another reachable host. In the web Model library, select **Strata** and click **List models**. In the CLI, use `/models strata` and `/model NUMBER`, or start with `python3 agent.py --llm=strata -i`. [Strata configuration](docs/cli.md#strata)
 
@@ -101,6 +105,8 @@ python3 agent.py --interactive --dev-image inquiry-loop-dev:local
 python3 -m inquiry_loop.web --workspace . --dev-image inquiry-loop-dev:local
 ```
 
+To reuse the image on future launches, set `INQUIRY_DEV_IMAGE=inquiry-loop-dev:local` in Inquiry Loop’s `.env` and restart. You can then omit `--dev-image`. Web Code mode still needs `--workspace`. Check `/status` for the configured image.
+
 Select a tool-capable model and enter `/code`. Ask it to run `python3 -m unittest discover` or build a program with GCC, G++, Rust, Cargo, Go, or Make. Commands run in an offline copy. Build outputs last for the request; ask the agent to use `write_file` for edits you want to keep. [Runner setup and limits](docs/cli.md#compile-and-run-workspace-code) · [Run tests from the browser](docs/web.md#run-inquiry-loop-tests-from-the-browser)
 
 ### Attach a screenshot
@@ -117,6 +123,7 @@ In `/code`, ask the agent to read a PNG, JPEG, GIF, or WebP file. In the browser
 - [Local web interface](docs/web.md)
 - [CLI and configuration](docs/cli.md): backends, research modes, interactive sessions, and data handling
 - [Architecture](docs/architecture.md): workflows and repository layout
+- [Private AI platform roadmap](docs/platform-plan.md) with planned Go infrastructure, Rust and Tauri desktop development, and milestone checks
 - [Tests and benchmarks](docs/benchmarks.md): commands, findings, and recorded results
 
 ## License

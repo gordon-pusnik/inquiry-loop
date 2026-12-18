@@ -97,6 +97,7 @@ class FileReviewTests(unittest.TestCase):
         self.assertFalse(result['retryable'])
         self.assertIn('next_offset', result['error'])
 
+    @patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
     def test_cli_step_budget_is_forwarded(self):
         with patch.object(cli, 'create_model'), patch.object(cli, 'run_agent', return_value='done') as run, contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["--no-trace", '--stub', '--max-steps', '24', 'review']), 0)

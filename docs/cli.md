@@ -193,15 +193,20 @@ These tools are available in Code mode, not Chat or Research:
 | `search_file` | Find literal text and its location in a file. |
 | `read_file_image` | Read a PNG, JPEG, GIF, or WebP file up to 10 MiB. |
 | `write_file` | Save a complete UTF-8 file or replace one exact match. |
+| `delete_file` | Permanently remove one regular file by workspace-relative path. |
 | `run_shell` | Run an allowlisted host command, including Git. |
 | `search_web` | Look up sources with the configured search provider. |
-| `run_workspace` | Compile or run code in an offline Docker copy. Requires [`--dev-image`](#compile-and-run-workspace-code). |
+| `run_workspace` | Compile or run code in an offline Docker copy. Requires a [development image](#compile-and-run-workspace-code). |
 
 For images, `max_dimension` defaults to 1,024 pixels (range 64–4,096). With Pillow installed, larger images are resized proportionally. The tool returns metadata and base64 data; [backend support](limitations.md#image-input-by-backend) determines whether the agent forwards the image or just metadata to the model.
 
 Text file reads return a continuation offset for large files. The CLI reports partial inspection when the recorded reads leave gaps. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default run budget is 16 model responses, including the final answer. Use `--max-steps` to change it.
 
 In `/code` mode, ask the agent to edit a file and save it. The `write_file` tool can replace one exact excerpt by supplying `old_text` and the replacement `content`. An absent or repeated excerpt leaves the file untouched. With only `path` and `content`, the tool saves a complete UTF-8 file.
+
+To remove a file in Code mode, ask `Delete tmp/old draft.txt`. The agent is instructed to use `delete_file` only on explicit requests. **Deletion is permanent and runs without a separate confirmation.** Each call takes one literal path relative to the CLI working directory or the web workspace. Even with `--dev-image`, deletion affects the host file and the next development command refreshes its copy.
+
+The tool rejects absolute paths, parent traversal, directories, symbolic links, multiply linked files, Git metadata, `.agent`, `.env`, `.env.*` and active session storage. It never expands wildcards or removes directories recursively. A missing file returns a tool error.
 
 To check search by itself or ask the general agent for sources, run:
 
@@ -267,6 +272,33 @@ You can also type `/attach ` and drag a file from Finder into Terminal. Quoted p
 `--image PATH -i` starts with one pending image. `/attach` shows its name, original format and processed dimensions. `/detach` removes it. Switching between Chat and Code keeps it. Replacing it (even unsuccessfully), changing models, entering Research, `/new` or `/resume` clears it. Reattach after a failed submission. Images cannot be used with Research or the stub.
 
 The CLI reads the selected file directly, even outside a `--dev-image` workspace. This does not grant tools access to its directory. PNG, JPEG, GIF and WebP inputs are limited to 10 MiB and 25 megapixels. The first frame is converted to PNG with a longest side of at most 2,048 pixels. Hosted models receive that image. It is attached to one prompt, but traced conversations save it in SQLite and can resend it as history. Use `--no-trace` for independent requests without local persistence.
+
+## Standalone terminal dashboard
+
+Run this in a separate terminal. You can start the monitor before or after the CLI or web server. Restart any instances launched before this update once to enable discovery.
+
+```bash
+python3 agent.py --dashboard
+```
+
+The live overview refreshes every three seconds and follows model switches. It keeps one instance in focus. Press **Tab** or **n** for the next instance, **p** for the previous one, **Space** to pause or resume, and **r** for an immediate refresh. **q** or **Ctrl+C** closes only the monitor. Set `NO_COLOR=1` for a monochrome display.
+
+The graphs show recent trends for the displayed model. Each graph scales to its own recent range. The monitor uses up to 48 engine samples or builds a rolling history from successive polls. GPU temperature and power use current hardware readings or the latest history sample, as in the browser. A dash means no reading is available. Wider terminals show context and memory bars alongside recent requests. Use `--once` for the detailed text report.
+
+The monitor makes no inference calls, starts no model server and opens no session database. It works with `--no-trace` sessions. For a single snapshot or a specific process, use the PID shown next to CLI or WEB.
+
+```bash
+python3 agent.py --dashboard --once
+python3 agent.py --dashboard --pid 12345
+python3 agent.py --dashboard --json
+```
+
+`--once` prints all available rows. Redirected output also defaults to one snapshot. `--json` prints an array of current snapshots and exits. Combine either flag with `--pid` to select one process.
+
+- Each running CLI or web process publishes its active engine, mode, busy state and saved session prefix when available. Browser tabs sharing one server share one entry. One-shot CLI runs are discoverable while handling the request. Short requests can finish between refreshes.
+- Strata, MoE Engine and llama.cpp use the same [engine metrics](web.md#engine-dashboard) as the browser. Available readings include context, throughput, hardware, queue depth, cache usage and up to 12 recent calls. Server measurements can cover other clients of the same engine. Avoid summing them across instances. **BUSY** describes the app instance, while **Server** describes the engine.
+- MLX, AirLLM and OpenAI show available local settings and call statistics. Request rates include prompt processing and overhead. Generation rates measure decoding. Missing counters stay hidden. An unloaded web backend can still show Strata or MoE server metrics.
+- Discovery is local to the same macOS or Linux user via a private directory at `/tmp/inquiry-loop-<uid>`. Each connection reads one snapshot. There is no command channel or additional TCP listener. The feed excludes conversations, tool arguments, attachments, API keys and endpoint URLs. Any process under the same account can read these metrics. If local sockets are blocked, inference still works and the instance will not appear. A server timeout can delay a refresh.
 
 ## Interactive sessions
 
@@ -366,6 +398,16 @@ docker build -f docker/development.Dockerfile -t inquiry-loop-dev:local .
 # From your coding workspace
 python3 /path/to/inquiry-loop/agent.py --interactive --dev-image inquiry-loop-dev:local
 ```
+
+To enable the image automatically, put this line in the Inquiry Loop checkout’s `.env` and restart. This works even when you launch the CLI from another project.
+
+```dotenv
+INQUIRY_DEV_IMAGE=inquiry-loop-dev:local
+```
+
+The CLI and web server check command-line options first, then the exported environment variable, then the checkout’s `.env`. A blank value disables the default. Use `--dev-image NAME` to select another image or `--no-dev-image` to disable development tools for one launch. The web server only applies the default with `--workspace`. The `/status` command reports the configuration. Docker starts the container on the first development command.
+
+For Rust, try asking “Use run_workspace to run rustc --version and cargo --version.” The host `run_shell` tool does not accept either program.
 
 In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `go`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS. The runner uses an offline scratch copy and retains build outputs for the current request. Use `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Go and Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
 
@@ -470,6 +512,43 @@ Use the `.gguf` snapshot path printed by `hf download` for `LLAMA_MODEL_PATH`.
 
 ## Scope and data handling
 
-Without `--dev-image`, CLI file tools operate with the running user’s permissions and can access paths outside the project. With `--dev-image`, the CLI uses the same workspace restrictions as the web app, rooted at the current working directory. Only `run_workspace` runs in Docker. `write_file` changes real files and `run_shell` runs allowed commands on the host. Use an OS sandbox if you need stronger isolation.
+With development tools disabled, CLI file tools other than `delete_file` operate with the running user’s permissions and can access paths outside the project. With a development image configured, the CLI uses the same workspace restrictions as the web app, rooted at the current working directory. Only `run_workspace` runs in Docker. `write_file` changes real files and `run_shell` runs allowed commands on the host. Use an OS sandbox if you need stronger isolation.
 
 With API inference, prompts and tool observations can be sent to the configured provider, including a Strata endpoint on another machine. MLX, llama.cpp, and AirLLM run on your machine. Tavily receives web queries, and TypeSafe receives the public research question and excerpts when Jev is enabled. Hosted incident benchmarks send only public runbook excerpts and synthetic case evidence. SQLite traces can retain requests, excerpts, tool output, and answers.
+
+## MoE Engine
+
+For the M20.8 or M20.9 gateway, start `sh start_m209.sh` for M20.9 or `sh start_m208.sh` for M20.8 in moe-profiler
+with the other engine stopped. Use **List models** or `/models moe`.
+With both models available, `/model 1` selects Qwen3 and `/model 2`
+selects Qwen4. Numbers refer to the latest list. The first prompt loads
+the selection and may take a few minutes. Switching releases the old
+model and its prompt cache for all clients. Saved chats stay on disk.
+Both models work without Q when their SSD copies are installed.
+For a Qwen3 installation on Q alone, keep it attached until Qwen4
+has answered again. Without an explicit choice, MoE uses the
+single active model advertised by the server unless MOE_MODEL is set.
+
+For the single-model server, use the following setup.
+
+Start the standalone moe-profiler server with `python3 server_m10.py --mac-sensors`
+in its own checkout. Wait for http://127.0.0.1:8091/health to return 200.
+From Inquiry Loop, use `python3 agent.py --llm moe -i`. The interactive
+commands are `/models moe [TERM]`, `/model moe [MODEL_ID]` and `/model NUMBER`.
+Use `/chat` for text, `/code` for tools or `/research` for research.
+
+MoE Engine has separate settings. MOE_BASE_URL defaults to
+http://127.0.0.1:8091/v1. Set MOE_MODEL to override single-model discovery.
+MOE_TIMEOUT defaults to 600 seconds and MOE_MAX_TOKENS to 8192. The CLI
+and web app share this per-reply ceiling. To change it, set MOE_MAX_TOKENS
+in .env and restart Inquiry Loop. The prompt and reply share the model's
+context window. If the engine rejects the requested reservation before
+generation and reports exact token counts, the client tries once more
+with the remaining space. For a 32,768-token window and a 25,364-token
+prompt, that allows up to 7,404 reply tokens. This adjustment keeps the
+prompt intact and never resends a partial response or executes partial
+tool calls. Explicit
+--base-url and --model take priority. The local server uses a placeholder
+key. MOE_API_KEY is only needed behind a proxy that requires authentication.
+The Strata key and OpenAI key are never forwarded. Traced sessions include
+the backend, model ID and endpoint. Model switching does not stop the server.

@@ -1,0 +1,150 @@
+"""Offline MoE Engine discovery, generation, dashboard and session tests."""
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+import httpx
+
+from inquiry_loop import actions, engine
+from inquiry_loop.backends import moe_eng
+from inquiry_loop.response_types import ModelTokenLimitError
+
+
+class MoeTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.dict(os.environ, {
+            "STRATA_MODEL":"different", "STRATA_API_KEY":"not-for-moe",
+            "STRATA_BASE_URL":"http://strata.invalid/v1","STRATA_THINKING":"true",
+            "MOE_BASE_URL":"", "MOE_API_KEY":"", "MOE_MODEL":"", "MOE_TIMEOUT":"600",
+            "MOE_MAX_TOKENS":"2048", "PYTHON_DOTENV_DISABLED":"1"}))
+        original = moe_eng._client
+        def client(url, timeout, key, http_client=None):
+            return original(url, timeout, key, httpx.Client(transport=httpx.MockTransport(lambda request: self.respond(request))))
+        self.enterContext(patch.object(moe_eng,"_client",client))
+
+    def respond(self, request):
+        self.assertEqual(request.headers["authorization"],"Bearer moe-local")
+        self.assertEqual(request.url.port,8091)
+        if request.url.path == "/v1/models":
+            return httpx.Response(200,json={"data":[{"id":"Qwen-m9","context_length":32768}]})
+        if request.url.path == "/metrics":
+            self.assertEqual(request.url.params["json"],"1")
+            return httpx.Response(200,json={"backend":"strata","conversation_cache":{"hits":4}})
+        self.assertEqual(request.url.path,"/v1/chat/completions")
+        body=json.loads(request.content)
+        self.assertEqual(body["model"],"Qwen-m9")
+        self.assertFalse(body["chat_template_kwargs"]["enable_thinking"])
+        if body["messages"][0]["content"]=="overflow":
+            return httpx.Response(400,json={"error":{"code":"context_length_exceeded",
+                "n_prompt_tokens":32760,"n_ctx":32768,"message":"context overflow"}})
+        return httpx.Response(200,json={"choices":[{"finish_reason":"stop",
+            "message":{"role":"assistant","content":"yes"}}],
+            "timings":{"cache_n":79,"prompt_ms":23,"predicted_per_second":42},
+            "usage":{"prompt_tokens":100,"completion_tokens":3}})
+
+    def test_discovery_and_chat(self):
+        self.assertEqual(actions.model_entries(["moe","QW"])[0].selector,"Qwen-m9")
+        model=engine.create_model("moe")
+        self.addCleanup(model.close)
+        self.assertEqual(model.max_context_tokens,32768)
+        self.assertEqual(model.timeout,600)
+        self.assertEqual(actions._model_identity(model,"moe"),"Qwen-m9 @ http://127.0.0.1:8091/v1")
+        response=model.respond([{"role":"user","content":"hi"}])
+        self.assertEqual(response.text,"yes")
+        self.assertEqual(response.stats["cached_tokens"],79)
+        with self.assertRaises(ModelTokenLimitError) as cm:
+            model.respond([{"role":"user","content":"overflow"}])
+        self.assertEqual(cm.exception.token_usage["context_size"],32768)
+
+    def test_web_selection_and_dashboard(self):
+        try:
+            from fastapi.testclient import TestClient
+            from inquiry_loop.web.app import create_app
+        except ImportError:
+            self.skipTest("Requires web dependencies")
+        origin="http://127.0.0.1:8765"
+        with TemporaryDirectory() as d, TestClient(create_app(backend="stub",workspace=Path(d),
+                db=Path(d)/"temp.sqlite3"),base_url=origin) as client:
+            self.assertIn('value="moe"',client.get("/").text)
+            def command(text):
+                key=str(uuid4())
+                r=client.post("/api/commands",headers={"Origin":origin},json={"id":key,"text":text})
+                self.assertEqual(r.status_code,202)
+                events=client.get(f"/api/commands/{key}/events").text
+                self.assertNotIn('"kind": "error"',events)
+                return client.get("/api/state").json()["state"]
+            command("/models moe")
+            self.assertEqual(command("/model 1")["backend"],"moe")
+            data=client.get("/api/dashboard").json()
+            self.assertEqual(data["backend"],"moe")
+            self.assertEqual(data["conversation_cache"]["hits"],4)
+            session=command("hi")["session"]
+            self.assertTrue(session)
+            command("/model stub")
+            self.assertEqual(command("/resume "+session)["backend"],"moe")
+
+    def test_catalog_active_default_and_numbered_selection(self):
+        rows = [{"id":"qwen4", "active":True}, {"id":"qwen3", "active":False}]
+        def catalog(request):
+            return httpx.Response(200, json={"data":rows})
+        with patch.object(self, "respond", catalog):
+            entries = actions.model_entries(["moe"])
+            self.assertEqual([r.selector for r in entries], ["qwen3", "qwen4"])
+            for selector, expected in ((None,"qwen4"), (actions.numbered_model("1", entries).selector,"qwen3")):
+                model = moe_eng.MoeModel(tool_schemas=[], model=selector)
+                self.addCleanup(model.close)
+                self.assertEqual(model.model, expected)
+            rows[1]["active"] = True
+            with self.assertRaises(ValueError):
+                moe_eng.MoeModel(tool_schemas=[])
+
+    def test_moe_reply_reservation(self):
+        os.environ.pop("MOE_MAX_TOKENS")
+        model = engine.create_model("moe")
+        self.addCleanup(model.close)
+        self.assertEqual(model.max_tokens, 8192)
+        requests = []
+        normal = self.respond
+
+        def respond(request):
+            body = json.loads(request.content)
+            requests.append(body)
+            if body["max_tokens"] > 7404:
+                return httpx.Response(400, json={"error": {"code": "context_length_exceeded",
+                    "message": "context overflow", "n_prompt_tokens": 25364, "n_ctx": 32768}})
+            return normal(request)
+
+        with patch.object(self, "respond", respond):
+            result = model.respond([{"role":"user","content":"long"}])
+            self.assertEqual([r["max_tokens"] for r in requests], [8192, 7404])
+            self.assertEqual(requests[1], {**requests[0], "max_tokens":7404})
+            self.assertEqual(result.stats["max_tokens"], 7404)
+            self.assertEqual(model.max_tokens, 8192)
+            model.respond([{"role":"user","content":"small"}], allow_tools=False, output_limit=96)
+            self.assertEqual(requests[-1]["max_tokens"], 96)
+            self.assertNotIn("tools", requests[-1])
+
+    def test_moe_no_repeat_after_partial_tool_or_invalid_budget(self):
+        model = engine.create_model("moe")
+        self.addCleanup(model.close)
+        for prompt in (None, 32768, 32769, 25364, "partial", 32760):
+            requests = []
+
+            def respond(request):
+                requests.append(json.loads(request.content)["max_tokens"])
+                if prompt == "partial":
+                    return httpx.Response(200, json={"choices":[{"finish_reason":"length",
+                        "message":{"role":"assistant","tool_calls":[{"id":"a","type":"function",
+                            "function":{"name":"lookup","arguments":"{"}}]}}],
+                        "usage":{"prompt_tokens":25364,"completion_tokens":2048}})
+                return httpx.Response(400, json={"error":{"code":"context_length_exceeded",
+                    "message":"context overflow","n_prompt_tokens":prompt,"n_ctx":32768}})
+
+            with self.subTest(prompt=prompt), patch.object(self,"respond",respond):
+                with self.assertRaises(ModelTokenLimitError):
+                    model.respond([{"role":"user","content":"test"}])
+                self.assertEqual(requests, [2048,8] if prompt == 32760 else [2048])

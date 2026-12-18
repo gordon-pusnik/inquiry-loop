@@ -30,6 +30,7 @@ def message(text, item_id="msg_test"):
             "content": [{"type": "output_text", "text": text, "annotations": []}]}
 
 
+@patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
 class ResponsesTests(unittest.TestCase):
     def setUp(self):
         self.requests = []

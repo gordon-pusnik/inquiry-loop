@@ -6,6 +6,7 @@ import os
 import sys
 
 from inquiry_loop.agent import MAX_STEPS
+from inquiry_loop.development import add_development_options
 from inquiry_loop.paths import STATE_DIR
 
 
@@ -14,8 +15,8 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--lan-host", help="Private IPv4 address on this machine. Requires password authentication.")
     parser.add_argument("--workspace", help="Directory for Code mode")
-    parser.add_argument("--dev-image", help="Enable Code development tools with an approved local Docker image")
-    parser.add_argument("--llm", choices=("stub", "openai", "mlx", "llama", "strata", "airllm"), default="stub")
+    add_development_options(parser)
+    parser.add_argument("--llm", choices=("stub", "openai", "mlx", "llama", "strata", "moe", "airllm"), default="stub")
     parser.add_argument("--model")
     parser.add_argument("--model-path")
     parser.add_argument("--base-url")
@@ -25,12 +26,12 @@ def main():
     args = parser.parse_args()
     if not 1 <= args.port <= 65535 or args.max_steps < 1:
         parser.error("Use a valid port and a positive step budget.")
-    if args.model and (args.llm not in {"strata", "mlx", "openai"} or args.model_path):
-        parser.error("--model selects an OpenAI, Strata, or MLX ID.")
+    if args.model and (args.llm not in {"strata", "moe", "mlx", "openai"} or args.model_path):
+        parser.error("--model selects an OpenAI, Strata, MoE Engine, or MLX ID.")
     if args.model_path and args.llm not in {"airllm", "mlx", "llama"}:
         parser.error("--model-path requires a local backend.")
-    if args.base_url and args.llm != "strata":
-        parser.error("--base-url requires Strata.")
+    if args.base_url and args.llm not in {"strata", "moe"}:
+        parser.error("--base-url requires Strata or MoE Engine.")
     try:
         import uvicorn
         from inquiry_loop.web.app import create_app, is_lan_address

@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+import os
 import io
 import json
 from pathlib import Path
@@ -8,7 +10,7 @@ from unittest.mock import Mock, patch
 
 from inquiry_loop import agent, cli
 from inquiry_loop.cancellation import RequestCancelled
-from inquiry_loop.development import DevelopmentRunner, _workspace_archive
+from inquiry_loop.development import DevelopmentRunner, _workspace_archive, configured_image
 from inquiry_loop.response_types import ModelResponse
 from inquiry_loop.web.workspace import run_development_agent
 
@@ -16,6 +18,51 @@ from inquiry_loop.web.workspace import run_development_agent
 class DevelopmentTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
+
+    def test_development_image_precedence(self):
+        settings = self.root / ".env"
+        with patch("inquiry_loop.paths.ENV_FILE", settings), patch.dict(os.environ):
+            os.environ.pop("INQUIRY_DEV_IMAGE", None)
+            self.assertIsNone(configured_image())
+            settings.write_text("INQUIRY_DEV_IMAGE=fixture:local\n")
+            self.assertEqual(configured_image(), "fixture:local")
+            os.environ["INQUIRY_DEV_IMAGE"] = "exported"
+            self.assertEqual(configured_image(), "exported")
+            self.assertEqual(configured_image("override"), "override")
+            self.assertIsNone(configured_image(""))
+            os.environ["INQUIRY_DEV_IMAGE"] = "  "
+            self.assertIsNone(configured_image())
+
+    def test_moe_cli_uses_dotenv_before_model_creation_and_run(self):
+        settings = self.root / ".env"
+        settings.write_text("INQUIRY_DEV_IMAGE=rust:local\n")
+        model = Mock(model_id="fixture")
+        model.respond.side_effect = [
+            ModelResponse([{"id": "compile", "function": {"name": "run_workspace",
+                           "arguments": '{"program":"rustc","args":["--version"]}'}}], ""),
+            ModelResponse([], "Done.")]
+        with (patch("inquiry_loop.paths.ENV_FILE", settings), patch.dict(os.environ),
+              patch("inquiry_loop.agent.create_engine_model", return_value=model) as engine,
+              patch("inquiry_loop.web.workspace.DevelopmentRunner") as runner,
+              patch("builtins.input", side_effect=["/status", "Check Rust", "/quit"]),
+              redirect_stdout(io.StringIO()) as out):
+            os.environ.pop("INQUIRY_DEV_IMAGE", None)
+            runner.return_value.run.return_value = {"exit_code": 0}
+            self.assertEqual(cli.main(["--llm=moe", "--interactive", "--no-trace"]), 0)
+        self.assertIn("Enabled for Code (rust:local)", out.getvalue())
+        self.assertIn("run_workspace", [s["function"]["name"] for s in engine.call_args.kwargs["tool_schemas"]])
+        self.assertEqual(runner.call_args.args[1], "rust:local")
+        runner.return_value.run.assert_called_once_with(program="rustc", args=["--version"])
+        self.assertIn("run_workspace", model.respond.call_args.args[0][0]["content"])
+
+    def test_image_flags_override_environment(self):
+        for flags, status in [(["--dev-image", "override"], "Enabled for Code (override)"),
+                              (["--no-dev-image"], "Disabled")]:
+            with (self.subTest(flags=flags), patch.dict(os.environ, INQUIRY_DEV_IMAGE="default"),
+                  patch("builtins.input", side_effect=["/status", "/quit"]),
+                  redirect_stdout(io.StringIO()) as out):
+                self.assertEqual(cli.main(["--stub", "-i", "--no-trace", *flags]), 0)
+                self.assertIn("Development tools: " + status, out.getvalue())
 
     def test_snapshot_contains_source_without_protected_files_or_links(self):
         (self.root / "hello.py").write_text('print("hello")\n')

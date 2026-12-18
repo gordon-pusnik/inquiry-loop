@@ -24,6 +24,10 @@ def create_model(llm: str = "openai", *, stub: bool = False, model_path=None,
         from inquiry_loop.backends.airllm_eng import AirLLMModel
 
         return AirLLMModel(tool_schemas=schemas, model_path=model_path)
+    if llm == "moe":
+        from inquiry_loop.backends.moe_eng import MoeModel
+
+        return MoeModel(tool_schemas=schemas, base_url=base_url, model=model)
     if llm == "strata":
         from inquiry_loop.backends.strata_eng import StrataModel
 

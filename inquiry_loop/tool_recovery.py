@@ -7,15 +7,17 @@ import shlex
 
 _INSTRUCTION = (
     "The previous tool request was cut off. Its entire batch was discarded. "
-    "Use the existing observations and do not repeat completed writes or commands. "
+    "Use the existing observations and do not repeat completed writes, deletions or commands. "
     "Request one smaller operation with complete arguments, such as a narrower read_file "
     "range or a unique old_text replacement with write_file. Otherwise answer from the evidence."
 )
-_EFFECTS = {"write_file", "run_shell", "run_workspace"}
+_EFFECTS = {"write_file", "delete_file", "run_shell", "run_workspace"}
 
 
 def _effect_key(name, args):
     """Compare actual operations independently of call IDs and JSON formatting."""
+    if name == "delete_file":
+        return name, os.path.normpath(args["path"])
     if name == "run_shell":
         return name, tuple(shlex.split(args["command"]))
     if name == "run_workspace":
@@ -50,7 +52,8 @@ class ToolRecovery:
             return
         if (not isinstance(result, dict) or "error" in result or result.get("timed_out")
                 or result.get("output_limit_exceeded")
-                or (name != "write_file" and result.get("exit_code") != 0)
+                or (name in {"run_shell", "run_workspace"} and result.get("exit_code") != 0)
+                or (name == "delete_file" and result.get("deleted") is not True)
                 or (name == "write_file" and type(result.get("bytes_written")) is not int)):
             self.uncertain = name
             return

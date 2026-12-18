@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
+import sys
 from functools import partial
 from pathlib import Path
 import shlex
@@ -14,7 +16,11 @@ from inquiry_loop.actions import (
     _research_settings, _research_workflow, _run_chat, _snapshot_root, _switch_model, model_entries,
     numbered_model, preview_model_deletion,
 )
-from inquiry_loop.agent import MAX_STEPS, create_model, run_agent
+from inquiry_loop.agent import MAX_STEPS, TOOLS, create_model, run_agent
+from inquiry_loop.workspace_files import deletion_tool
+from inquiry_loop.dashboard import snapshot
+from inquiry_loop.development import add_development_options, configured_image, development_status
+from inquiry_loop import monitor
 from inquiry_loop.backends.openai_responses_eng import REASONING_EFFORTS
 from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.interactive_models import InteractiveModels, close_model
@@ -56,7 +62,8 @@ def _print_recovery_status():
     print(f"Token recovery: {status['label']} · {status['detail']}")
 
 
-def _print_model_status(models, mode, research_settings, runner=None):
+def _print_model_status(models, mode, research_settings, runner=None, dev_image=None):
+    print(f"Development tools: {development_status(dev_image)}")
     _print_recovery_status()
     if models.model is None:
         print('No active model. Choose an engine with /model.')
@@ -79,8 +86,8 @@ def _print_reasoning_effort(models):
     print(f"Reasoning effort: {effort if effort in REASONING_EFFORTS else 'unavailable'}")
 
 
-def _list_models(arguments, *, strata_base_url=None):
-    entries = model_entries(arguments, strata_base_url=strata_base_url)
+def _list_models(arguments, *, strata_base_url=None, moe_base_url=None):
+    entries = model_entries(arguments, strata_base_url=strata_base_url, moe_base_url=moe_base_url)
     for index, entry in enumerate(entries, 1):
         print(f'{index}. {entry.label}')
     if entries:
@@ -124,15 +131,18 @@ def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS
     """Own the interactive models and keep traced sessions tied to their model."""
     factory = partial(create_model, development_tools=True) if dev_image else create_model
     models = InteractiveModels(factory, backend, model, model_options)
-    strata_options = {key: value for key, value in (model_options or {}).items()
-                      if backend == 'strata' and key in ('model', 'base_url') and value is not None}
+    endpoint_options = {key: value for key, value in (model_options or {}).items()
+                      if backend in ('strata', 'moe') and key in ('model', 'base_url') and value is not None}
     try:
-        _interactive_loop(models, initial_request, max_steps, runner, strata_options, dev_image, attachment)
+        with ExitStack() as stack:
+            _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image, attachment, stack=stack)
     finally:
         models.close()
 
 
-def _interactive_loop(models, initial_request, max_steps, runner, strata_options, dev_image, attachment=None):
+def _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image, attachment=None, *, stack):
+    moe_options = endpoint_options if models.backend == 'moe' else {}
+    strata_options = endpoint_options if models.backend == 'strata' else {}
     try:
         import readline  # Importing enables terminal line editing for input().
     except ImportError:
@@ -180,6 +190,12 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
             runners[key] = SessionRunner(store, backend, identity, mode=mode)
         return runners[key]
 
+    busy = False
+
+    def current():
+        return snapshot(models.backend, models.model, mode, busy, runner.sid if runner else None)
+
+    stack.enter_context(monitor.publish("cli", current))
     try:
         while True:
             request = pending
@@ -196,9 +212,9 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                 command, *arguments = request.split()
                 try:
                     if command == '/help' and not arguments:
-                        print('/models openai|strata|mlx|llama [TERM]: list available or cached models')
+                        print('/models openai|strata|moe|mlx|llama [TERM]: list available or cached models')
                         print('/model NUMBER: select from the latest /models list')
-                        print('/model openai|strata [MODEL_ID], /model mlx|llama [PATH]: load a model or use the configured default')
+                        print('/model openai|strata|moe [MODEL_ID], /model mlx|llama [PATH]: load a model or use the configured default')
                         print('/model delete NUMBER: preview and delete a cached MLX or GGUF model')
                         print('/model delete retry: finish the previous partial deletion')
                         print('/model unload: close the resident local model')
@@ -206,7 +222,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                         print('/tool_calls on|off: show or hide tool activity in the terminal')
                         print('/search [--mlx|--gguf] TERM: find local models on Hugging Face')
                         print('/download OWNER/REPO [FILENAME]: cache a Hugging Face model or file')
-                        print('/status: show the active engine, model, and mode')
+                        print('/status: show the active engine, model, mode and development tools')
                         print('/attach [PATH]: attach an image for the next prompt or show the pending image')
                         print('/paste: attach an image from the macOS clipboard')
                         print('/detach: remove the pending image')
@@ -247,7 +263,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                     if command == '/status':
                         if arguments:
                             raise ValueError('Usage: /status')
-                        _print_model_status(models, mode, research_settings, runner)
+                        _print_model_status(models, mode, research_settings, runner, dev_image)
                         continue
                     if command == '/effort':
                         if arguments:
@@ -263,7 +279,9 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                         print(f'Tool calls: {arguments[0]}')
                         continue
                     if command == '/models':
-                        listed_models = _list_models(arguments, strata_base_url=strata_options.get('base_url'))
+                        listed_models = _list_models(
+                            arguments, strata_base_url=strata_options.get('base_url'),
+                            moe_base_url=moe_options.get('base_url'))
                         catalog_args = arguments
                         continue
                     if command == '/model':
@@ -291,10 +309,10 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                                 unloaded = models.unload_local()
                                 print('Local model unloaded.' if unloaded else 'No local model is loaded.')
                             else:
-                                _switch_model(models, args, listed_models, strata_options=strata_options)
+                                _switch_model(models, args, listed_models, strata_options=strata_options, moe_options=moe_options)
                         finally:
                             runner = select_runner()
-                        _print_model_status(models, mode, research_settings, runner)
+                        _print_model_status(models, mode, research_settings, runner, dev_image)
                         continue
                     if command in ('/chat', '/code'):
                         if arguments:
@@ -389,11 +407,12 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
             # The stub's script represents a whole task, unlike real backends
             # whose loaded weights/client are reusable across fresh tasks.
             if models.model is None:
-                _print_model_status(models, mode, research_settings)
+                _print_model_status(models, mode, research_settings, dev_image=dev_image)
                 continue
             if isinstance(models.model, StubModel):
                 models.model.i = 0
             metrics = RequestMetrics(warn=print)
+            busy = True
             evidence_checks.clear()
             started = time.perf_counter()
             try:
@@ -427,6 +446,8 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
                 _print_token_usage(metrics)
                 print(f"Error: {exc}")
                 continue
+            finally:
+                busy = False
             _print_run_output(answer, evidence_checks, metrics, elapsed, models.backend)
     except (EOFError, KeyboardInterrupt):
         print()
@@ -435,19 +456,25 @@ def _interactive_loop(models, initial_request, max_steps, runner, strata_options
 
 def _code_workflow(dev_image, db):
     if not dev_image:
-        return run_agent
+        if db is None:
+            return run_agent
+        return partial(run_agent, tools={**TOOLS, "delete_file": deletion_tool(Path.cwd(), db)})
     from inquiry_loop.web.workspace import run_development_agent
 
     return partial(run_development_agent, root=Path.cwd(), image=dev_image, db=db)
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description="Run the tool-using agent.")
-    parser.add_argument("--llm", choices=("openai", "airllm", "strata", "mlx", "llama"), default="openai",
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "--dashboard":
+        return monitor.main(argv[1:])
+    parser = argparse.ArgumentParser(description="Run the tool-using agent.",
+                                     epilog="Monitor running instances: python3 agent.py --dashboard [--help]")
+    parser.add_argument("--llm", choices=("openai", "airllm", "strata", "moe", "mlx", "llama"), default="openai",
                         help="LLM backend (default: openai)")
     parser.add_argument("--model-path", help="Local model directory for AirLLM/MLX, or GGUF file for --llm=llama")
-    parser.add_argument("--base-url", help="Strata API base URL (default: http://127.0.0.1:8080/v1)")
-    parser.add_argument("--model", help="OpenAI or Strata API model ID, or MLX-LM model repository")
+    parser.add_argument("--base-url", help="Strata or MoE Engine API base URL")
+    parser.add_argument("--model", help="OpenAI, Strata or MoE Engine API model ID, or MLX-LM model repository")
     parser.add_argument("--stub", action="store_true", help="Use the scripted offline backend")
     parser.add_argument("-i", "--interactive", action="store_true",
                         help="Keep the backend loaded; retain conversation in a traced session")
@@ -457,7 +484,7 @@ def main(argv=None) -> int:
     parser.add_argument("--no-trace", action="store_true", help="Disable persistence and keep tasks independent")
     parser.add_argument("--image", metavar="PATH", action="append",
                         help="Attach one local image to the next Chat or Code prompt")
-    parser.add_argument("--dev-image", help="Enable Code development tools with an approved local Docker image")
+    add_development_options(parser)
     parser.add_argument("--resume", help="Resume a saved session ID or unique prefix without replaying tools")
     parser.add_argument("--research", action="store_true", help="Run one public research question using Tavily and Jev")
     parser.add_argument("--evidence-check", choices=("off", "shadow", "enforce"), default=None,
@@ -481,10 +508,10 @@ def main(argv=None) -> int:
         parser.error("--max-steps must be positive")
     if args.model_path and (args.llm not in ("airllm", "mlx", "llama") or args.stub):
         parser.error("--model-path requires --llm=airllm, --llm=mlx, or --llm=llama without --stub")
-    if args.base_url is not None and (args.llm != "strata" or args.stub):
-        parser.error("--base-url requires --llm=strata without --stub")
-    if args.model is not None and (args.llm not in ("openai", "strata", "mlx") or args.stub):
-        parser.error("--model requires --llm=openai, --llm=strata, or --llm=mlx without --stub")
+    if args.base_url is not None and (args.llm not in ("strata", "moe") or args.stub):
+        parser.error("--base-url requires --llm=strata or --llm=moe without --stub")
+    if args.model is not None and (args.llm not in ("openai", "strata", "moe", "mlx") or args.stub):
+        parser.error("--model requires --llm=openai, --llm=strata, --llm=moe, or --llm=mlx without --stub")
     if args.llm == "mlx" and args.model and args.model_path:
         parser.error("Use --model or --model-path for MLX, not both")
     if args.evidence_check is not None and not args.research:
@@ -499,12 +526,14 @@ def main(argv=None) -> int:
             parser.error(str(exc))
     if args.research and (not args.request or args.interactive or args.resume or args.stub):
         parser.error("--research requires a standalone question and a real synthesis backend")
+    publishing = ExitStack()
     model = None
     store = None
     started = time.perf_counter()
     metrics = RequestMetrics(warn=print)
     evidence_checks = []
     try:
+        args.dev_image = configured_image(args.dev_image)
         run_fn = _code_workflow(args.dev_image, None if args.no_trace else args.db)
         run_settings = None
         if args.research:
@@ -515,7 +544,7 @@ def main(argv=None) -> int:
             run_fn = _research_workflow(evidence_checks.append, evidence_mode, cutoff)
             run_settings = _research_settings(evidence_mode, cutoff)
         options = {"stub": args.stub, "model_path": args.model_path}
-        if args.llm == "strata":
+        if args.llm in ("strata", "moe"):
             options.update(base_url=args.base_url, model=args.model)
         elif args.llm == "mlx" or (args.llm == "openai" and args.model is not None):
             options.update(model=args.model)
@@ -540,6 +569,9 @@ def main(argv=None) -> int:
             finally:
                 model = None  # The interactive loop owns backend cleanup.
         else:
+            mode = runner.mode if runner else "research" if args.research else "code"
+            publishing.enter_context(monitor.publish("cli", lambda: snapshot(
+                backend, model, mode, True, runner.sid if runner else None)))
             request = " ".join(args.request) or "What is in this directory?"
             if args.resume and runner.mode == 'chat':
                 run_fn = _run_chat
@@ -573,6 +605,7 @@ def main(argv=None) -> int:
         parser.exit(1, f"Error: {exc}\n")
     finally:
         try:
+            publishing.close()
             close_model(model)
         finally:
             if store is not None:

@@ -108,6 +108,7 @@ class RequestMetricsTests(unittest.TestCase):
                 metrics.record(stats)
                 self.assertTrue(metrics.summary(35, "openai").endswith("= N/A"))
 
+    @patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
     def test_cli_keeps_answer_and_appends_one_summary(self):
         output = io.StringIO()
         with patch("inquiry_loop.cli.create_model", return_value=Mock()) as factory, \

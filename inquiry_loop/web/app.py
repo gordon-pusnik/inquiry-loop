@@ -19,6 +19,9 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from inquiry_loop.agent import MAX_STEPS
+from inquiry_loop.dashboard import engine_metrics, snapshot
+from inquiry_loop.development import configured_image
+from inquiry_loop import monitor
 from inquiry_loop.attachments import MAX_IMAGE_BYTES, ImageTooLarge, prepare_image
 from inquiry_loop.cancellation import Cancellation
 from inquiry_loop.paths import STATE_DIR
@@ -175,16 +178,29 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
         raise ValueError("Workspace must be a directory.")
     if dev_image and workspace is None:
         raise ValueError("The development runner requires --workspace.")
+    dev_image = configured_image(dev_image) if workspace is not None else None
     controller = Controller(db=db, workspace=workspace, backend=backend, model=model,
                             model_path=model_path, base_url=base_url, max_steps=max_steps, dev_image=dev_image)
     jobs = Jobs(controller)
     token = secrets.token_urlsafe(32)
 
+    def active_engine():
+        backend = controller.models.backend or controller.backend
+        options = controller.moe_options if backend == "moe" else controller.strata_options
+        return backend, controller.models.model, options.get("base_url")
+
+    def current():
+        backend, model, url = active_engine()
+        # Read only the cached state. SQLite belongs to the web executor thread.
+        return snapshot(backend, model, controller.mode, jobs.active is not None,
+                        jobs.state.get("session"), url)
+
     @asynccontextmanager
     async def lifespan(_):
         try:
             await asyncio.wrap_future(jobs.executor.submit(jobs.initialize))
-            yield
+            with monitor.publish("web", current):
+                yield
         finally:
             await asyncio.to_thread(jobs.close)
 
@@ -243,24 +259,18 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
     @app.get("/api/dashboard")
     async def dashboard():
         """Backend-aware dashboard payload; tiles render only for data the engine provides."""
-        backend = controller.models.backend or controller.backend
-        model = controller.models.model
-        if backend == "llama" and hasattr(model, "dashboard_snapshot"):
-            snapshot = await asyncio.to_thread(model.dashboard_snapshot)
-            return {"backend": backend, **snapshot}
-        if backend == "strata":
-            from inquiry_loop.backends.strata_eng import dashboard_metrics
-
-            base_url = getattr(model, "base_url", None) or controller.strata_options.get("base_url")
-            try:
-                data = await asyncio.to_thread(dashboard_metrics, base_url)
-            except TimeoutError as exc:
-                raise HTTPException(504, "Strata server timed out.") from exc
-            except (RuntimeError, ValueError) as exc:
-                raise HTTPException(502, "Cannot retrieve Strata metrics.") from exc
+        backend, model, url = active_engine()
+        label = {"strata": "Strata", "moe": "MoE Engine"}.get(backend, "llama.cpp")
+        try:
+            data = await asyncio.to_thread(engine_metrics, backend, model, url)
+        except TimeoutError as exc:
+            raise HTTPException(504, f"{label} server timed out.") from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(502, f"Cannot retrieve {label} metrics.") from exc
+        if data is not None:
             return {**data, "backend": backend}
-        raise HTTPException(404, "The dashboard is available for the Strata and llama.cpp engines. "
-                                 "Load a model with /model strata or /model llama.")
+        raise HTTPException(404, "The dashboard is available for the Strata, MoE Engine and llama.cpp engines. "
+                                 "Load a model with /model strata, /model moe or /model llama.")
 
     @app.get("/api/strata/dashboard")
     async def strata_dashboard():

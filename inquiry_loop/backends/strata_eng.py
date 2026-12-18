@@ -16,17 +16,17 @@ DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 _INSTALL_HELP = "Install the Strata client dependencies with python3 -m pip install -r requirements.txt."
 
 
-def _base_url(value):
+def _base_url(value, label="Strata"):
     parts = urlsplit(value.strip())
     if (parts.scheme not in ("http", "https") or not parts.hostname
             or parts.username is not None or parts.password is not None
             or parts.query or parts.fragment):
-        raise ValueError("Strata base URL must be an http(s) API address without credentials, query, or fragment.")
+        raise ValueError(f"{label} base URL must be an http(s) API address without credentials, query, or fragment.")
     # Validate the port as well; a bare server address is convenient to copy.
     _ = parts.port
     path = parts.path.rstrip("/") or "/v1"
     if not path.endswith("/v1"):
-        raise ValueError("Strata base URL must end in /v1, not /models or /chat/completions.")
+        raise ValueError(f"{label} base URL must end in /v1, not /models or /chat/completions.")
     return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
 
 
@@ -60,20 +60,20 @@ def _client(base_url, timeout, api_key=None, http_client=None):
     )
 
 
-def _request(operation, *, max_tokens=None):
+def _request(operation, *, max_tokens=None, label="Strata", prefix="STRATA"):
     import openai
 
     try:
         return operation()
     except openai.APITimeoutError as exc:
-        raise RuntimeError("Strata request timed out. Check the loaded model or increase STRATA_TIMEOUT; no automatic retry was made.") from exc
+        raise RuntimeError(f"{label} request timed out. Check the loaded model or increase {prefix}_TIMEOUT; no automatic retry was made.") from exc
     except openai.APIConnectionError as exc:
-        raise RuntimeError("Cannot connect to Strata. Start its API and check the Serving screen's address against --base-url or STRATA_BASE_URL.") from exc
+        raise RuntimeError(f"Cannot connect to {label}. Start its API and check --base-url or {prefix}_BASE_URL.") from exc
     except openai.APIStatusError as exc:
         if exc.status_code in (401, 403):
-            message = "Strata rejected authentication. Set STRATA_API_KEY to the key configured in its Serving screen."
+            message = f"{label} rejected authentication. Set {prefix}_API_KEY to the server key."
         elif exc.status_code == 404:
-            message = "Strata endpoint or model was not found. Check the API base URL and model ID in its Serving screen."
+            message = f"{label} endpoint or model was not found. Check the API base URL and model ID on the server."
         else:
             # Include the server's diagnostic (e.g. context overflow) but
             # avoid SDK request headers, which may contain credentials.
@@ -84,19 +84,19 @@ def _request(operation, *, max_tokens=None):
                     and (error.get("code") == "context_length_exceeded"
                          or error.get("type") == "exceed_context_size_error" or detail == "context overflow")):
                 raise ModelTokenLimitError(
-                    "Strata context overflow. Shorten the prompt or read a smaller file range.",
+                    f"{label} context overflow. Shorten the prompt or read a smaller file range.",
                     cause="context", prompt_tokens=error.get("n_prompt_tokens"),
                     context_size=error.get("n_ctx"), max_tokens=max_tokens) from None
-            message = f"Strata returned HTTP {exc.status_code}. {str(detail)[:500]}".strip()
+            message = f"{label} returned HTTP {exc.status_code}. {str(detail)[:500]}".strip()
         raise RuntimeError(message) from exc
     except openai.APIError as exc:
-        raise RuntimeError("Strata returned an invalid API response.") from exc
+        raise RuntimeError(f"{label} returned an invalid API response.") from exc
 
 
-def _model_rows(response):
+def _model_rows(response, label="Strata"):
     data = getattr(response, "data", None)
     if not isinstance(data, list):
-        raise ValueError("Strata returned an invalid model list.")
+        raise ValueError(f"{label} returned an invalid model list.")
     return data
 
 
@@ -140,7 +140,93 @@ def available_models(term, *, base_url=None):
                       if term in model.casefold())
 
 
-class StrataModel:
+class LocalChatModel:
+    """Shared validation, tool handling and timing for local chat completions."""
+
+    def respond(self, messages, *, allow_tools=True, retry_timeout=None, output_limit=None):
+        limit = min(self.max_tokens, output_limit) if output_limit is not None else self.max_tokens
+        self.last_stats = {}
+        tools = ({"tools": self.tool_schemas, "tool_choice": "auto", "parallel_tool_calls": False}
+                 if allow_tools else {})
+        options = {"timeout": retry_timeout} if retry_timeout is not None else {}
+        response = _request(lambda: self.client.chat.completions.create(
+            model=self.model, messages=messages, stream=False, **tools, **options,
+            max_tokens=limit,
+            extra_body={"chat_template_kwargs": {"enable_thinking": self.enable_thinking and output_limit is None}},
+        ), max_tokens=limit, label=self.label, prefix=self.prefix)
+        choices = getattr(response, "choices", None)
+        if not isinstance(choices, list) or not choices:
+            raise ValueError(f"{self.label} returned no completion choices.")
+        choice = choices[0]
+        finish = getattr(choice, "finish_reason", None)
+        if finish == "length":
+            usage = getattr(response, "usage", None)
+            message = getattr(choice, "message", None)
+            if getattr(message, "refusal", None):
+                raise ValueError("The model refused the request. No tool was executed.")
+            raise ModelTokenLimitError(
+                f"{self.label} stopped at a token limit (configured output cap {limit} tokens). "
+                "The partial response was discarded and no tool calls from it were executed. "
+                "Request a shorter answer or split the task into smaller steps.",
+                prompt_tokens=getattr(usage, "prompt_tokens", None),
+                completion_tokens=getattr(usage, "completion_tokens", None), max_tokens=limit,
+                text=getattr(message, "content", None), length_stop=True, **reasoning_usage(usage),
+                has_tools=getattr(message, "tool_calls", None) or getattr(message, "function_call", None))
+        if finish not in ("stop", "tool_calls"):
+            raise ValueError(f"{self.label} did not complete normally (finish_reason={finish!r}).")
+        message = getattr(choice, "message", None)
+        raw_calls = getattr(message, "tool_calls", None)
+        if raw_calls is not None and not isinstance(raw_calls, list):
+            raise ValueError(f"{self.label} returned an invalid tool-call list.")
+        calls = raw_calls or []
+        seen = set()
+        for call in calls:
+            function = getattr(call, "function", None)
+            call_id = getattr(call, "id", None)
+            if (getattr(call, "type", None) != "function"
+                    or not isinstance(call_id, str) or not call_id or call_id in seen
+                    or not isinstance(getattr(function, "name", None), str) or not function.name):
+                raise ValueError(f"{self.label} returned an invalid or duplicate tool call; no calls from this response were executed.")
+            seen.add(call.id)
+            try:
+                args = json.loads(getattr(function, "arguments", None))
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"{self.label} returned invalid tool-argument JSON; no calls from this response were executed.") from exc
+            if not isinstance(args, dict):
+                raise ValueError(f"{self.label} tool arguments must be a JSON object.")
+        text = getattr(message, "content", None) or ""
+        if not isinstance(text, str) or (not calls and not text.strip()):
+            raise EmptyModelResponse(f"{self.label} returned neither usable tool calls nor an answer. Check reasoning settings and the output-token budget.")
+        if finish == "tool_calls" and not calls:
+            raise ValueError(f"{self.label} reported tool calls without providing any.")
+        timings = getattr(response, "timings", None)
+        if isinstance(timings, dict):
+            milliseconds = timings.get("predicted_ms")
+            self.last_stats = {
+                # Native decode counts can differ from API-visible output.
+                "completion_tokens": None,
+                "generation_tokens": timings.get("predicted_n"),
+                "generation_tps": timings.get("predicted_per_second"),
+                "generation_seconds": milliseconds / 1000 if type(milliseconds) in (int, float) else None,
+            }
+        usage = getattr(response, 'usage', None)
+        self.last_stats.update(reasoning_usage(usage))
+        for field, key in (('prompt_tokens', 'prompt_tokens'), ('completion_tokens', 'completion_tokens')):
+            count = getattr(usage, field, None)
+            if type(count) is int and count >= 0:
+                self.last_stats[key] = count
+        if self.prefix == "MOE" and isinstance(timings, dict):
+            self.last_stats.update(cached_tokens=timings.get("cache_n"), prompt_ms=timings.get("prompt_ms"))
+        return ModelResponse.from_parts(calls, text, self.last_stats, finish)
+
+    def close(self):
+        self.client.close()
+
+
+class StrataModel(LocalChatModel):
+    label = "Strata"
+    prefix = "STRATA"
+
     def __init__(self, *, tool_schemas, base_url=None, model=None, api_key=None,
                  timeout=None, max_tokens=None, enable_thinking=None, http_client=None):
         self.base_url, self.timeout = _endpoint_settings(base_url, timeout)
@@ -185,80 +271,3 @@ class StrataModel:
         if len(ids) != 1:
             raise ValueError("Strata reports multiple models. Select the Serving screen's model ID with --model or STRATA_MODEL.")
         return ids[0]
-
-    def respond(self, messages, *, allow_tools=True, retry_timeout=None, output_limit=None):
-        limit = min(self.max_tokens, output_limit) if output_limit is not None else self.max_tokens
-        self.last_stats = {}
-        tools = ({"tools": self.tool_schemas, "tool_choice": "auto", "parallel_tool_calls": False}
-                 if allow_tools else {})
-        options = {"timeout": retry_timeout} if retry_timeout is not None else {}
-        response = _request(lambda: self.client.chat.completions.create(
-            model=self.model, messages=messages, stream=False, **tools, **options,
-            max_tokens=limit,
-            extra_body={"chat_template_kwargs": {"enable_thinking": self.enable_thinking and output_limit is None}},
-        ), max_tokens=limit)
-        choices = getattr(response, "choices", None)
-        if not isinstance(choices, list) or not choices:
-            raise ValueError("Strata returned no completion choices.")
-        choice = choices[0]
-        finish = getattr(choice, "finish_reason", None)
-        if finish == "length":
-            usage = getattr(response, "usage", None)
-            message = getattr(choice, "message", None)
-            if getattr(message, "refusal", None):
-                raise ValueError("The model refused the request. No tool was executed.")
-            raise ModelTokenLimitError(
-                f"Strata stopped at a token limit (configured output cap {limit} tokens). "
-                "The partial response was discarded and no tool calls from it were executed. "
-                "Request a shorter answer or split the task into smaller steps.",
-                prompt_tokens=getattr(usage, "prompt_tokens", None),
-                completion_tokens=getattr(usage, "completion_tokens", None), max_tokens=limit,
-                text=getattr(message, "content", None), length_stop=True, **reasoning_usage(usage),
-                has_tools=getattr(message, "tool_calls", None) or getattr(message, "function_call", None))
-        if finish not in ("stop", "tool_calls"):
-            raise ValueError(f"Strata did not complete normally (finish_reason={finish!r}).")
-        message = getattr(choice, "message", None)
-        raw_calls = getattr(message, "tool_calls", None)
-        if raw_calls is not None and not isinstance(raw_calls, list):
-            raise ValueError("Strata returned an invalid tool-call list.")
-        calls = raw_calls or []
-        seen = set()
-        for call in calls:
-            function = getattr(call, "function", None)
-            call_id = getattr(call, "id", None)
-            if (getattr(call, "type", None) != "function"
-                    or not isinstance(call_id, str) or not call_id or call_id in seen
-                    or not isinstance(getattr(function, "name", None), str) or not function.name):
-                raise ValueError("Strata returned an invalid or duplicate tool call; no calls from this response were executed.")
-            seen.add(call.id)
-            try:
-                args = json.loads(getattr(function, "arguments", None))
-            except (ValueError, TypeError) as exc:
-                raise ValueError("Strata returned invalid tool-argument JSON; no calls from this response were executed.") from exc
-            if not isinstance(args, dict):
-                raise ValueError("Strata tool arguments must be a JSON object.")
-        text = getattr(message, "content", None) or ""
-        if not isinstance(text, str) or (not calls and not text.strip()):
-            raise EmptyModelResponse("Strata returned neither usable tool calls nor an answer. Check reasoning settings and the output-token budget.")
-        if finish == "tool_calls" and not calls:
-            raise ValueError("Strata reported tool calls without providing any.")
-        timings = getattr(response, "timings", None)
-        if isinstance(timings, dict):
-            milliseconds = timings.get("predicted_ms")
-            self.last_stats = {
-                # Native decode counts can differ from API-visible output.
-                "completion_tokens": None,
-                "generation_tokens": timings.get("predicted_n"),
-                "generation_tps": timings.get("predicted_per_second"),
-                "generation_seconds": milliseconds / 1000 if type(milliseconds) in (int, float) else None,
-            }
-        usage = getattr(response, 'usage', None)
-        self.last_stats.update(reasoning_usage(usage))
-        for field, key in (('prompt_tokens', 'prompt_tokens'), ('completion_tokens', 'completion_tokens')):
-            count = getattr(usage, field, None)
-            if type(count) is int and count >= 0:
-                self.last_stats[key] = count
-        return ModelResponse.from_parts(calls, text, self.last_stats, finish)
-
-    def close(self):
-        self.client.close()
