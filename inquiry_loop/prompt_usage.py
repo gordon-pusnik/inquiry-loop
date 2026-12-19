@@ -52,8 +52,16 @@ def _write_receipt(arguments, result):
             return None
     except UnicodeEncodeError:
         return None
-    receipt = json.dumps({"path": path, "operation": "edit" if old is not None else "write",
-                          "status": "completed", "bytes_written": size, "content_omitted": True})
+    # Keep the compacted historical call within write_file's declared schema.
+    # Extra synthetic keys can be copied by the model into a new call and are
+    # then passed as unexpected keyword arguments to workspace wrappers.
+    receipt_args = {
+        "path": path,
+        "content": f"[Previous write completed ({size} bytes); original content omitted from prompt.]",
+    }
+    if old is not None:
+        receipt_args["old_text"] = "[Previous matched text omitted from prompt.]"
+    receipt = json.dumps(receipt_args)
     return receipt if len(receipt) < len(arguments) else None
 
 

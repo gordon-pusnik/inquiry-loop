@@ -22,10 +22,11 @@ def main():
     parser.add_argument("--base-url")
     parser.add_argument("--db", default=str(STATE_DIR / "web-sessions.sqlite3"))
     parser.add_argument("--no-trace", action="store_true")
-    parser.add_argument("--max-steps", type=int, default=MAX_STEPS)
+    parser.add_argument("--max-steps", type=int,
+                        help=f"Model responses per request (default: INQUIRY_MAX_STEPS or {MAX_STEPS})")
     args = parser.parse_args()
-    if not 1 <= args.port <= 65535 or args.max_steps < 1:
-        parser.error("Use a valid port and a positive step budget.")
+    if not 1 <= args.port <= 65535:
+        parser.error("Use a valid port.")
     if args.model and (args.llm not in {"strata", "moe", "mlx", "openai"} or args.model_path):
         parser.error("--model selects an OpenAI, Strata, MoE Engine, or MLX ID.")
     if args.model_path and args.llm not in {"airllm", "mlx", "llama"}:

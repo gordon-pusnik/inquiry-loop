@@ -62,7 +62,19 @@ class ResponsesTests(unittest.TestCase):
     def test_gpt_6_3_astra_alias_and_snapshot_use_responses(self):
         self.assertTrue(uses_responses("gpt-6.3-astra"))
         self.assertTrue(uses_responses("gpt-6.3-astra-2026-12-01"))
+        self.assertTrue(uses_responses("gpt-6-luna"))
+        self.assertTrue(uses_responses("gpt-6-luna-2026-12-01"))
         self.assertFalse(uses_responses("gpt-4o-mini"))
+
+    def test_gpt_6_luna_uses_responses_with_medium_reasoning(self):
+        self.replies = [([message("Luna response.")], {})]
+        model = create_model("openai", model="gpt-6-luna")
+        try:
+            self.assertEqual(model.respond([{"role": "user", "content": "Hello"}]).text, "Luna response.")
+        finally:
+            model.close()
+        self.assertEqual(self.requests[0]["model"], "gpt-6-luna")
+        self.assertEqual(self.requests[0]["reasoning"], {"effort": "medium"})
 
     def test_code_tool_round_trip_and_resume_preserve_native_items(self):
         self.replies = [

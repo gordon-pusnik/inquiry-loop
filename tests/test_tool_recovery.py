@@ -59,6 +59,28 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual([k for k, _ in self.events].count("tool_recovery"), 1)
         self.assertEqual([k for k, _ in self.events].count("tool_started"), 1)
 
+    def test_truncated_code_block_retries_with_a_small_tool_operation(self):
+        long_answer = ModelTokenLimitError("Truncated", cause="output",
+                                            text="Here is the code:\n```rust\nfn main() {")
+        check = call("check", "run_workspace", program="rustc", args=["draft.rs"])
+        workspace = self.tools["run_workspace"] = Mock(return_value={"exit_code": 0})
+        answer = self.execute(long_answer, operation(check), self.done, steps=3)
+        self.assertEqual(answer, "Done.")
+        workspace.assert_called_once()
+        retry = self.model.respond.call_args_list[1].args[0]
+        self.assertIn("request one small tool operation", retry[0]["content"].lower())
+        self.assertNotIn("Here is the code", str(retry))
+        self.assertEqual([kind for kind, _ in self.events].count("tool_recovery"), 1)
+
+    def test_second_truncated_code_block_is_incomplete(self):
+        long_answer = ModelTokenLimitError("Truncated", cause="output",
+                                            text="Here is the code:\n```rust\nfn main() {")
+        answer = self.execute(long_answer, long_answer)
+        self.assertIn("last verified step", answer)
+        self.assertEqual(self.context.status, RunStatus.INCOMPLETE)
+        self.assertEqual(self.model.respond.call_count, 2)
+        self.write.assert_not_called()
+
     def test_second_truncation_stops_without_changes(self):
         answer = self.execute(interrupted(), interrupted(), operation(self.edit))
         self.assertEqual(self.context.status, RunStatus.INCOMPLETE)
@@ -117,9 +139,10 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), b"Header\r\n" + b"x" * 1024 + b"\r\nFooter\r\n")
         for attempt in self.model.respond.call_args_list[1:]:
             receipt = json.loads(attempt.args[0][-2]["tool_calls"][0]["function"]["arguments"])
-            self.assertEqual(receipt["operation"], "edit")
-            self.assertNotIn("old_text", receipt)
-            self.assertNotIn("content", receipt)
+            self.assertEqual(set(receipt), {"path", "old_text", "content"})
+            self.assertNotIn("operation", receipt)
+            self.assertIn("omitted", receipt["old_text"])
+            self.assertIn("omitted", receipt["content"])
 
     def test_uncertain_command_stops_before_recovery(self):
         shell = self.tools["run_shell"] = Mock(return_value={"timed_out": True})

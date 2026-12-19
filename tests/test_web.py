@@ -339,6 +339,37 @@ class WebTests(unittest.TestCase):
         transcript = model.respond.call_args.args[0]
         self.assertNotIn("data_base64", next(message["content"] for message in transcript if message["role"] == "tool"))
 
+    def test_code_honors_step_budget_from_dotenv(self):
+        settings = self.workspace.parent / ".env"
+        settings.write_text("INQUIRY_MAX_STEPS=2\n")
+        model = SimpleNamespace(model="fixture", close=Mock(), respond=Mock(side_effect=[
+            ModelResponse([{"id": "list", "function": {"name": "list_dir", "arguments": "{}"}}], ""),
+            ModelResponse([], "Done.")]))
+        with (patch("inquiry_loop.paths.ENV_FILE", settings), patch.dict(os.environ),
+              patch("inquiry_loop.web.controller.agent.create_model", return_value=model)):
+            os.environ.pop("INQUIRY_MAX_STEPS", None)
+            client = self.open_client(db=None, backend="openai")
+            self.run_command("/code", client=client)
+            self.run_command("List the workspace", client=client)
+        self.assertEqual(model.respond.call_count, 2)
+        self.assertIn("final response turn", model.respond.call_args.args[0][-1]["content"])
+
+    def test_code_uses_selected_workspace_rules_with_and_without_docker(self):
+        (self.workspace / "AGENTS.md").write_text("Run the workspace test suite.")
+        for image in (None, "fixture:local"):
+            with self.subTest(image=image):
+                model = SimpleNamespace(model="fixture", close=Mock(),
+                                        respond=Mock(return_value=ModelResponse([], "Done.")))
+                with (patch("inquiry_loop.web.controller.agent.create_model", return_value=model),
+                      patch("inquiry_loop.web.workspace.DevelopmentRunner")):
+                    client = self.open_client(db=None, backend="openai", dev_image=image)
+                    self.run_command("/code", client=client)
+                    self.run_command("Check the workspace", client=client)
+                    status = self.run_command("/status", client=client)
+                self.assertIn("Run the workspace test suite.", model.respond.call_args.args[0][0]["content"])
+                self.assertIn("AGENTS.md ready for Code requests", str(status))
+                self.assertEqual(self.state(client)["workspace_instructions"], "AGENTS.md ready for Code requests")
+
     def test_development_image_from_dotenv_requires_workspace_and_can_be_disabled(self):
         settings = self.workspace.parent / ".env"
         settings.write_text("INQUIRY_DEV_IMAGE=fixture:rust\n")

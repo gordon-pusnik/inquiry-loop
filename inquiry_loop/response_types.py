@@ -178,6 +178,11 @@ class RunContext:
                                         "Try a smaller operation.")
             recovery = AnswerRecovery.plan(exc, answer_mode) if self.budget else None
             if recovery is None:
+                if (tool_recovery and self.budget and exc.length_stop and exc.response_kind == "text"
+                        and answer_mode == "code"):
+                    return self._incomplete("The Code response reached its output limit before it completed. "
+                                            "No tool calls from that response were executed. "
+                                            "Completed edits remain in the workspace; continue from the last verified step.")
                 raise
             if (not retry_allowed or self.recovery_calls >= self.budget.retries
                     or deadline is not None and time.monotonic() >= deadline):
@@ -247,17 +252,20 @@ class RunContext:
                                            already_omitted=bool(omitted), continuation=continuation, preflight=preflight)
                     diagnostic["summary"] = metrics.token_summary()
                 self.check_cancelled()
+                long_code_response = (tool_recovery and exc.length_stop and exc.response_kind == "text"
+                                      and AnswerRecovery.plan(exc, "code") is None)
                 interrupted = tool_recovery and exc.response_kind in ("tool_call", "mixed")
                 can_retry = (self.budget and retry_allowed and self.recovery_calls < self.budget.retries
-                             and (interrupted or exc.cause == "context")
+                             and (interrupted or long_code_response or exc.cause == "context")
                              and (deadline is None or time.monotonic() < deadline))
                 # Local tokenizers have already tried the shortest safe prompt.
                 turns = prior_turns(messages) if can_retry and exc.cause == "context" and not exc.budget_stats else 0
                 # A replacement operation needs one more step afterwards for the final answer.
-                if interrupted and can_retry and final_instruction is None and (exc.length_stop or turns):
+                if (interrupted or long_code_response) and can_retry and final_instruction is None and (exc.length_stop or turns):
                     # Retry from the last valid transcript. Never copy any part of the failed batch.
                     previously_trimmed = exc.budget_stats.get("history_turns_omitted", 0)
-                    compact = tool_recovery.prompt(omit_turns(messages, turns or previously_trimmed))
+                    compact = tool_recovery.prompt(omit_turns(messages, turns or previously_trimmed),
+                                                   long_response=bool(long_code_response))
                     if "token_budget" in options:
                         options["token_budget"] = replace(self.budget, preserve_history=True)
                     event = "tool_recovery"

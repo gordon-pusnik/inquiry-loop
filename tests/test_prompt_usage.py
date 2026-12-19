@@ -67,8 +67,11 @@ class PromptUsageTests(unittest.TestCase):
         call = prompt[-2]["tool_calls"][0]
         self.assertEqual(call["id"], "save")
         receipt = call["function"]["arguments"]
-        self.assertEqual(json.loads(receipt), {"path": "file", "operation": "write", "status": "completed",
-                                             "bytes_written": 2048, "content_omitted": True})
+        compact_args = json.loads(receipt)
+        self.assertEqual(set(compact_args), {"path", "content"})
+        self.assertEqual(compact_args["path"], "file")
+        self.assertIn("2048 bytes", compact_args["content"])
+        self.assertNotIn("operation", compact_args)
         stats = prompt_estimates(messages, prompt)
         self.assertEqual((stats["writes_compacted"], stats["duplicate_results"]), (1, 1))
         self.assertEqual(stats["estimated_tokens_saved"],
@@ -76,6 +79,16 @@ class PromptUsageTests(unittest.TestCase):
         self.assertEqual(stats["estimated_arguments_by_tool"]["write_file"], (len(receipt) + 3) // 4)
         with patch.dict("os.environ", INQUIRY_CONTEXT_COMPACTION="false"):
             self.assertEqual(compact_observations(messages), original)
+
+    def test_compacted_edit_call_uses_only_declared_write_file_arguments(self):
+        old_text, content = "before" * 200, "after" * 200
+        args = json.dumps({"path": "file", "old_text": old_text, "content": content})
+        result = json.dumps({"path": "file", "bytes_written": len(content)})
+        prompt = compact_observations(pair("save", "write_file", args, result))
+        compact_args = json.loads(prompt[0]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(set(compact_args), {"path", "old_text", "content"})
+        self.assertIn("omitted", compact_args["old_text"])
+        self.assertIn("omitted", compact_args["content"])
 
     def test_ambiguous_failed_and_native_writes_keep_original_arguments(self):
         args = json.dumps({"path": "file", "content": "x" * 1024})

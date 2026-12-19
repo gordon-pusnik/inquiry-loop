@@ -24,6 +24,7 @@ from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
 from inquiry_loop.development import development_status
 from inquiry_loop.token_budget import load_recovery_settings, recovery_status
 from inquiry_loop.session_store import SessionRunner, SessionStore
+from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.web.workspace import run_development_agent, workspace_tools
 
 HELP = [
@@ -140,6 +141,7 @@ class Controller:
                             answer["evidence_checks"] = [format_evidence_check(check) for check in checks]
         return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
                 "development": development_status(self.dev_image),
+                "workspace_instructions": read_workspace_instructions(self.workspace)[1],
                 "recovery": recovery_status(), "compact_through": through,
                 "revision": revision.name if revision else None, "host": self.host,
                 "accepts_images": accepts_images(model) if model is not None else None,
@@ -250,7 +252,8 @@ class Controller:
                 workflow = partial(run_development_agent, root=self.workspace, image=self.dev_image,
                                    db=self.db, verbose=False)
             else:
-                workflow = partial(agent.run_agent, verbose=False, tools=workspace_tools(self.workspace, db=self.db))
+                workflow = partial(agent.run_agent, verbose=False, workspace_root=self.workspace,
+                                   tools=workspace_tools(self.workspace, db=self.db))
         elif self.mode == "research":
             if isinstance(model, StubModel):
                 raise ValueError("Research requires a real synthesis model.")
@@ -401,6 +404,8 @@ class Controller:
             self.evidence = _research_settings("shadow")
         elif command == "/status" and not args:
             emit("notice", {"message": f"Development tools: {development_status(self.dev_image)}"})
+            _, workspace_status = read_workspace_instructions(self.workspace)
+            emit("notice", {"message": f"Workspace instructions: {workspace_status}"})
         elif command == "/help" and not args:
             emit("help", {"items": HELP})
         elif command in {"/chat", "/code", "/new"} and not args:

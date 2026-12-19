@@ -11,6 +11,13 @@ _INSTRUCTION = (
     "Request one smaller operation with complete arguments, such as a narrower read_file "
     "range or a unique old_text replacement with write_file. Otherwise answer from the evidence."
 )
+_LONG_RESPONSE_INSTRUCTION = (
+    "The previous Code response reached the output limit and was discarded. "
+    "Do not repeat completed writes, deletions or commands. If work remains, request one "
+    "small tool operation now, such as compiling the edited file or fixing one warning. "
+    "Otherwise give a brief final status using only completed observations. "
+    "Do not reproduce the discarded response."
+)
 _EFFECTS = {"write_file", "delete_file", "run_shell", "run_workspace"}
 
 
@@ -72,12 +79,13 @@ class ToolRecovery:
         if self.completed:
             self.active = True
 
-    def prompt(self, messages):
+    def prompt(self, messages, *, long_response=False):
         self.check_outcome()
         self.active = True
         # Replace only the working system message. Preserve tool pairs and native replay items.
         system = messages[0]
-        return [{**system, "content": system["content"] + "\n" + _INSTRUCTION}, *messages[1:]]
+        instruction = _LONG_RESPONSE_INSTRUCTION if long_response else _INSTRUCTION
+        return [{**system, "content": system["content"] + "\n" + instruction}, *messages[1:]]
 
     def validate(self, response, tools):
         """Preflight before any call is traced, checkpointed or dispatched."""

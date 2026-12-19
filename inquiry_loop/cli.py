@@ -18,6 +18,7 @@ from inquiry_loop.actions import (
 )
 from inquiry_loop.agent import MAX_STEPS, TOOLS, create_model, run_agent
 from inquiry_loop.workspace_files import deletion_tool
+from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.dashboard import snapshot
 from inquiry_loop.development import add_development_options, configured_image, development_status
 from inquiry_loop import monitor
@@ -27,7 +28,7 @@ from inquiry_loop.interactive_models import InteractiveModels, close_model
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.attachments import clipboard_image, file_image
 from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
-from inquiry_loop.token_budget import load_recovery_settings, recovery_status
+from inquiry_loop.token_budget import configured_max_steps, load_recovery_settings, recovery_status
 from inquiry_loop.session_store import DEFAULT_DB, SessionRunner, SessionStore
 
 
@@ -64,6 +65,8 @@ def _print_recovery_status():
 
 def _print_model_status(models, mode, research_settings, runner=None, dev_image=None):
     print(f"Development tools: {development_status(dev_image)}")
+    _, workspace_status = read_workspace_instructions(Path.cwd())
+    print(f"Workspace instructions: {workspace_status}")
     _print_recovery_status()
     if models.model is None:
         print('No active model. Choose an engine with /model.')
@@ -478,8 +481,7 @@ def main(argv=None) -> int:
     parser.add_argument("--stub", action="store_true", help="Use the scripted offline backend")
     parser.add_argument("-i", "--interactive", action="store_true",
                         help="Keep the backend loaded; retain conversation in a traced session")
-    parser.add_argument("--max-steps", type=int, default=MAX_STEPS,
-                        help=f"Model-response budget per task, including its final answer (default: {MAX_STEPS})")
+    parser.add_argument("--max-steps", type=int, help=f"Model responses per request (default: INQUIRY_MAX_STEPS or {MAX_STEPS})")
     parser.add_argument("--db", default=str(DEFAULT_DB), help="SQLite trace database path")
     parser.add_argument("--no-trace", action="store_true", help="Disable persistence and keep tasks independent")
     parser.add_argument("--image", metavar="PATH", action="append",
@@ -504,8 +506,10 @@ def main(argv=None) -> int:
         parser.error("--resume cannot be combined with --no-trace")
     if args.resume and not args.interactive and not args.request:
         parser.error("--resume requires a follow-up request or --interactive")
-    if args.max_steps < 1:
-        parser.error("--max-steps must be positive")
+    try:
+        args.max_steps = configured_max_steps(args.max_steps)
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.model_path and (args.llm not in ("airllm", "mlx", "llama") or args.stub):
         parser.error("--model-path requires --llm=airllm, --llm=mlx, or --llm=llama without --stub")
     if args.base_url is not None and (args.llm not in ("strata", "moe") or args.stub):

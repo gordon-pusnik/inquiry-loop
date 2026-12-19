@@ -11,7 +11,7 @@ import httpx
 
 from inquiry_loop.token_budget import TokenBudget
 from inquiry_loop import agent, cli, research
-from inquiry_loop.backends.llama_eng import LlamaModel
+from inquiry_loop.backends.llama_eng import LlamaModel, resolve_server
 from inquiry_loop.cancellation import Cancellation, RequestCancelled
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.response_types import RunContext, RunStatus
@@ -383,6 +383,45 @@ llamacpp:unknown private
                     which.assert_called_once_with(executable)
                 else:
                     self.assertEqual([call.args for call in which.call_args_list], [("llama-server",), ("llama",)])
+
+    def test_unified_cli_symlink_prefers_sibling_standalone_server(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            build = root / "build"
+            build.mkdir()
+            unified = build / "llama"
+            standalone = build / "llama-server"
+            unified.touch()
+            standalone.touch()
+            standalone.chmod(0o755)
+            link = root / "bin" / "llama"
+            link.parent.mkdir()
+            link.symlink_to(unified)
+            with (patch.dict(os.environ, {"LLAMA_SERVER": str(link)}),
+                  patch("inquiry_loop.backends.llama_eng.shutil.which", return_value=str(link))):
+                _, binary = resolve_server(self.model_path)
+            self.assertEqual(binary, str(standalone.resolve()))
+
+    def test_llama_args_are_split_and_forwarded_to_server(self):
+        examples = (
+            "--moe-cache-fit",
+            "-cmoe",
+            "-cmoe --moe-cache-fit",
+            "-cmoe --moe-cache-mib 2048",
+            "-cmoe --moe-cache-mib 4096",
+        )
+        for arguments in examples:
+            with self.subTest(arguments=arguments), patch.dict(os.environ, {"LLAMA_ARGS": arguments}):
+                model = LlamaModel(model_path=self.model_path, tool_schemas=[])
+                model.close()
+                command = self.start_server.call_args.args[0]
+                self.assertEqual(command[1:1 + len(arguments.split())], arguments.split())
+
+    def test_invalid_llama_args_quoting_fails_before_startup(self):
+        with patch.dict(os.environ, {"LLAMA_ARGS": "--moe-cache-fit '"}):
+            with self.assertRaisesRegex(ValueError, "LLAMA_ARGS contains invalid shell-style quoting"):
+                LlamaModel(model_path=self.model_path, tool_schemas=[])
+        self.start_server.assert_not_called()
 
     def test_status_displays_gguf_path_and_resume_uses_resolved_identity(self):
         blob = self.model_path.with_name("cached-blob-hash")

@@ -5,6 +5,7 @@ import json
 from contextlib import ExitStack
 import os
 from pathlib import Path
+import shlex
 import shutil
 import socket
 import subprocess
@@ -36,6 +37,15 @@ def resolve_server(model_path=None):
         binary = shutil.which("llama-server") or shutil.which("llama")
     if not binary:
         raise ValueError("Could not find llama-server or llama. Install llama.cpp or set LLAMA_SERVER to its executable.")
+    # Recent llama.cpp unified CLIs delegate `llama serve` to a shared router
+    # service. Inquiry Loop needs a private, directly managed API server so its
+    # random model alias and process lifecycle stay isolated. When the unified
+    # binary has a sibling standalone server, prefer that server automatically.
+    resolved = Path(binary).resolve()
+    if resolved.name == "llama":
+        standalone = resolved.with_name("llama-server")
+        if standalone.is_file() and os.access(standalone, os.X_OK):
+            binary = str(standalone)
     return path, binary
 
 
@@ -117,8 +127,13 @@ class LlamaModel:
             port = listener.getsockname()[1]
         env = {name: value for name, value in os.environ.items() if not name.startswith("LLAMA_ARG_")}
         env["LLAMA_API_KEY"] = key
+        try:
+            extra_args = shlex.split(os.environ.get("LLAMA_ARGS", ""))
+        except ValueError as exc:
+            raise ValueError(f"LLAMA_ARGS contains invalid shell-style quoting: {exc}") from None
         command = [
-            *server_command, "--model", str(self.model_path), "--alias", self._alias, "--jinja", "--no-webui", "--metrics",
+            *server_command, *extra_args,
+            "--model", str(self.model_path), "--alias", self._alias, "--jinja", "--no-webui", "--metrics",
             "--host", "127.0.0.1", "--port", str(port), "--parallel", "1",
             "--ctx-size", str(self.max_context_tokens), "--gpu-layers", str(gpu_layers), "--no-context-shift",
             "--log-verbosity", "2",

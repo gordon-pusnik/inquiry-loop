@@ -35,6 +35,10 @@ Build the [development image](cli.md#compile-and-run-workspace-code), set `INQUI
 
 - **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Browser Git supports inspection through `status`, `log`, `diff`, and `show`, with a limited set of options. To inspect specific files, use `git diff -- FILE` or `git diff HEAD -- FILE` and quote paths containing spaces. Code file access stays in the configured workspace and excludes application configuration, session storage, and Git metadata.
 
+  Code uses the same per-request step budget as the CLI. Set `INQUIRY_MAX_STEPS=24` in Inquiry Loop’s `.env` and restart the web server, or pass `--max-steps 24` for that launch. The final response counts toward this budget.
+
+  Code loads [workspace instructions](cli.md#workspace-instructions) from the root `AGENTS.md` under `--workspace` for each request. Check **Workspace instructions** in the status panel or enter `/status`.
+
   To delete a file, ask `Delete tmp/old draft.txt` in Code mode. [`delete_file`](cli.md#general-agent) takes one literal path relative to `--workspace`. It rejects directories, links, paths outside the workspace and reserved files. **It permanently deletes the host file without a separate confirmation**, including when using the development container. Enable **Show tool calls** to inspect the result.
 
   Use `git log -1 --pretty=fuller HEAD` for commit details or `git log -1 --format="%H %s%n%b" HEAD` for the hash, subject, and body. For line previews, `head -25 FILE` and `head -n 25 FILE` accept any positive line count within the command's output and time limits.
@@ -54,7 +58,7 @@ The **Token recovery** badge beside the mode shows the [configured policy](cli.m
 
 With [answer recovery](cli.md#interrupted-answers) enabled, the activity area tells you when Inquiry Loop is continuing an answer or asking for a shorter one. Both actions disable tools and share the context retry allowance. A completed answer appears once in the conversation. Copy any useful text from an **Incomplete answer** before reloading, since it is excluded from saved history.
 
-In Code mode, a [tool recovery notice](cli.md#interrupted-tool-calls) appears when a truncated batch is discarded and the model is asked for one smaller operation. It stays visible with **Show tool calls** unchecked. Previously completed writes and commands can still have effects even if the request ends early.
+In Code mode, a [tool recovery notice](cli.md#interrupted-tool-calls) appears when a truncated tool batch or code-heavy response is discarded and the model is asked for one smaller operation. It stays visible with **Show tool calls** unchecked. Previously completed writes and commands can still have effects even if the request ends early.
 
 The activity area shows the latest attempt’s token counts, output cap, context size, utilization and remaining space when available. [Context monitoring](cli.md#context-monitoring) flags high usage at 80% by default, including before tool follow-ups. Set `INQUIRY_CONTEXT_LIMIT` to monitor a specific budget when the backend window is unknown. This setting does not change the server window or compact history. It also reports retries and omitted turns. A warning appears when a full response would exceed the remaining space. Token-limit notices identify an output or context limit when the backend provides enough evidence. Missing values appear as **unknown**. Notices remain visible with **Show tool calls** unchecked. Tracing saves the counts and classifications in a `model_token_limit` event without partial content.
 

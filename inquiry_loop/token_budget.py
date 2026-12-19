@@ -3,6 +3,35 @@ from dataclasses import dataclass
 import os
 
 
+MAX_STEPS = 16  # Model responses per request, including the final assessment.
+
+
+def configured_max_steps(override=None):
+    """Resolve the per-request model-response budget at startup."""
+    if override is not None:
+        if type(override) is not int or override < 1:
+            raise ValueError("--max-steps must be a positive integer.")
+        return override
+
+    value = os.environ.get("INQUIRY_MAX_STEPS")
+    if value is None:
+        from inquiry_loop.paths import ENV_FILE
+
+        if ENV_FILE.is_file():
+            from dotenv import dotenv_values
+
+            value = dotenv_values(ENV_FILE).get("INQUIRY_MAX_STEPS")
+    if value is None or not value.strip():
+        return MAX_STEPS
+    try:
+        steps = int(value)
+    except ValueError:
+        steps = 0
+    if steps < 1:
+        raise ValueError("INQUIRY_MAX_STEPS must be a positive integer.")
+    return steps
+
+
 @dataclass(frozen=True)
 class TokenBudget:
     retries: int = 1

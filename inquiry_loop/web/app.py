@@ -18,7 +18,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
-from inquiry_loop.agent import MAX_STEPS
+from inquiry_loop.token_budget import configured_max_steps
 from inquiry_loop.dashboard import engine_metrics, snapshot
 from inquiry_loop.development import configured_image
 from inquiry_loop import monitor
@@ -157,8 +157,9 @@ class Jobs:
 
 
 def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend="stub",
-               model=None, model_path=None, base_url=None, max_steps=MAX_STEPS, port=8765,
+               model=None, model_path=None, base_url=None, max_steps=None, port=8765,
                lan_host=None, lan_password=None, dev_image=None):
+    max_steps = configured_max_steps(max_steps)
     if lan_host is not None:
         if not is_lan_address(lan_host):
             raise ValueError("--lan-host requires a private IPv4 address assigned to this machine.")

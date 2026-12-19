@@ -9,7 +9,7 @@ from inquiry_loop.response_types import EmptyModelResponse, ModelResponse, Model
 
 
 REASONING_EFFORTS = ("low", "medium", "high", "max")
-_MODEL_FAMILIES = ("gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra")
+_MODEL_FAMILIES = ("gpt-6-luna", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra")
 
 
 def uses_responses(model):

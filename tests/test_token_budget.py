@@ -8,7 +8,7 @@ from inquiry_loop import agent
 from inquiry_loop.cancellation import Cancellation, RequestCancelled
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError, REPLAY_ITEMS_KEY, RunContext
-from inquiry_loop.token_budget import TokenBudget, configured_budget, fit_prompt, output_budget, prior_turns, recovery_status
+from inquiry_loop.token_budget import TokenBudget, configured_budget, configured_max_steps, fit_prompt, output_budget, prior_turns, recovery_status
 
 
 OLD = [{"role": "user", "content": "old"}, {"role": "assistant", "content": "old answer"}]
@@ -20,6 +20,18 @@ def overflow():
 
 
 class TokenBudgetTests(unittest.TestCase):
+    def test_configured_step_budget_prefers_environment_and_rejects_invalid_values(self):
+        with patch.dict(os.environ, INQUIRY_MAX_STEPS="20"), patch("dotenv.dotenv_values") as file:
+            self.assertEqual(configured_max_steps(), 20)
+            self.assertEqual(configured_max_steps(1), 1)
+            file.assert_not_called()
+        for value in ("0", "-1", "2.5", "invalid"):
+            with self.subTest(value=value), patch.dict(os.environ, INQUIRY_MAX_STEPS=value):
+                with self.assertRaisesRegex(ValueError, "INQUIRY_MAX_STEPS must be a positive integer"):
+                    configured_max_steps()
+        with patch.dict(os.environ, INQUIRY_MAX_STEPS=""):
+            self.assertEqual(configured_max_steps(), agent.MAX_STEPS)
+
     def test_default_off_zero_and_invalid_policy(self):
         with patch.dict(os.environ, {}, clear=True):
             self.assertIsNone(configured_budget())

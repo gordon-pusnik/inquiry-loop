@@ -103,6 +103,18 @@ class FileReviewTests(unittest.TestCase):
             self.assertEqual(cli.main(["--no-trace", '--stub', '--max-steps', '24', 'review']), 0)
         self.assertEqual(run.call_args.kwargs['max_steps'], 24)
 
+    @patch.dict("os.environ", {"INQUIRY_DEV_IMAGE": ""}, clear=True)
+    def test_cli_budget_uses_dotenv_with_flag_override(self):
+        settings = Path(self.directory.name) / ".env"
+        settings.write_text("INQUIRY_MAX_STEPS=24\n")
+        with (patch("inquiry_loop.paths.ENV_FILE", settings), patch.object(cli, "create_model"),
+              patch.object(cli, "run_agent", return_value="done") as run,
+              contextlib.redirect_stdout(io.StringIO())):
+            self.assertEqual(cli.main(["--no-trace", "--stub", "review"]), 0)
+            self.assertEqual(run.call_args.kwargs["max_steps"], 24)
+            self.assertEqual(cli.main(["--no-trace", "--stub", "--max-steps", "4", "review"]), 0)
+            self.assertEqual(run.call_args.kwargs["max_steps"], 4)
+
     def test_invalid_step_budget(self):
         with self.assertRaises(ValueError):
             agent.run_agent('Review', ScriptModel([]), max_steps=0)

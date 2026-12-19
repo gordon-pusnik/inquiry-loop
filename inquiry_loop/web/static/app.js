@@ -268,6 +268,7 @@ function render(state, preserveThread = false) {
     Workspace: state.workspace || "Unconfigured",
     Effort: state.effort || "Unavailable",
     "Development tools": state.development,
+    "Workspace instructions": state.workspace_instructions,
     "Token recovery": state.recovery?.detail,
     "Manual compaction": state.compact_through ? "Through turn " + state.compact_through : null,
     Tracing: state.tracing ? "On" : "Off",

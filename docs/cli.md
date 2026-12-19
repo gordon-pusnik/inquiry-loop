@@ -9,10 +9,10 @@ Run these commands from the repository root. See the [Getting Started](../README
 | `INQUIRY_TOKEN_RECOVERY`, `INQUIRY_RECOVERY_CALLS`, `INQUIRY_TOKEN_MARGIN` | [Optional context budgeting](#context-budgeting) for CLI and web. Off by default. |
 | `INQUIRY_CONTEXT_COMPACTION`, `INQUIRY_AUTO_COMPACT`, `INQUIRY_COMPACT_TARGET` | [Automatic context compaction](#automatic-context-compaction) for CLI and web. Off by default. |
 | `OPENAI_API_KEY` | OpenAI model requests. `AGENT_MODEL` overrides the default `gpt-4o-mini`. |
-| `OPENAI_REASONING_EFFORT` | Initial reasoning effort for the supported OpenAI Responses models. Values are `low`, `medium`, `high`, and `max`. Defaults to `medium`. |
+| `OPENAI_REASONING_EFFORT` | Initial reasoning effort for supported OpenAI Responses models, including GPT-6 Luna. Values are `low`, `medium`, `high`, and `max`. Defaults to `medium`. |
 | `LLAMA_MODEL_PATH` | Default local GGUF file for `--llm=llama`. `--model-path` overrides it for one run. |
 | `LLAMA_SERVER` | Optional path to the unified `llama` or standalone `llama-server` executable. |
-| `LLAMA_CONTEXT_SIZE`, `LLAMA_MAX_TOKENS`, `LLAMA_GPU_LAYERS`, `LLAMA_TIMEOUT`, `LLAMA_REASONING_BUDGET` | [llama.cpp context, generation, GPU, timeout and thinking limits](#local-gguf-models-with-llamacpp). |
+| `LLAMA_CONTEXT_SIZE`, `LLAMA_MAX_TOKENS`, `LLAMA_GPU_LAYERS`, `LLAMA_TIMEOUT`, `LLAMA_REASONING_BUDGET`, `LLAMA_ARGS` | [llama.cpp context, generation, GPU, timeout, thinking limits and extra server flags](#local-gguf-models-with-llamacpp). |
 | `MLX_MODEL`, `MLX_MAX_TOKENS`, `MLX_MAX_CONTEXT_TOKENS`, `MLX_REASONING_BUDGET`, `MLX_TIMEOUT` | [MLX model and per-call limits](#model-backends). |
 | `STRATA_BASE_URL` | [Strata endpoint](#strata), default `http://127.0.0.1:8080/v1`. |
 | `STRATA_API_KEY` | Credential for a Strata server that requires authentication. |
@@ -47,7 +47,7 @@ For `read_file`, `list_dir`, `search_file` and `search_web`, an earlier successf
 
 ### Completed file writes
 
-With `INQUIRY_CONTEXT_COMPACTION=true`, subsequent model prompts replace large successful `write_file` arguments with a record of the path, operation (write or edit), completion status, bytes written and a flag indicating omitted content. This applies when `content` and `old_text` together contain at least 1,024 characters and the record is shorter. The latest successful write is eligible immediately. To inspect the exact text again, the model can read the file.
+With `INQUIRY_CONTEXT_COMPACTION=true`, subsequent model prompts replace large successful `write_file` arguments with a short placeholder using only the tool's declared `path`, `content` and optional `old_text` fields. The placeholder retains the path and byte count while making clear that the original text is omitted. This applies when `content` and `old_text` together contain at least 1,024 characters and the placeholder is shorter. The latest successful write is eligible immediately. To inspect the exact text again, the model can read the file.
 
 The call identifier and original tool result remain paired. Failed, ambiguous, small and backend-native replay calls retain their arguments. Tool execution, retry checks, saved history and traces still use the full arguments. This feature does not redact stored file contents or increase the output allowance for generating a write.
 
@@ -171,7 +171,7 @@ Continuation can repeat or omit wording at the join. Inquiry Loop removes only c
 
 ### Interrupted tool calls
 
-In Code mode, `INQUIRY_TOKEN_RECOVERY=true` allows a retry when a backend identifies a tool call cut off by a token limit. Inquiry Loop discards the whole response, including any accompanying text and complete-looking calls. It requests one smaller operation using the original instructions and completed tool observations. For example, the model can request a narrower read or an exact replacement. It can also give a final answer.
+In Code mode, `INQUIRY_TOKEN_RECOVERY=true` allows a retry when a backend identifies a tool call cut off by a token limit, or when a code-heavy response is truncated before a tool call. Inquiry Loop discards the whole response, including any accompanying text and complete-looking calls. It requests one smaller operation using the original instructions and completed tool observations. For example, the model can request a narrower read, compile the edited file, or make one exact replacement. It can also give a brief final answer. A truncated response never executes tools.
 
 The retry needs an unused recovery call and room for a final answer within `--max-steps`. The replacement goes through validation and the same workspace restrictions. After recovery, Code accepts one tool call at a time. It rejects reused call IDs and matching writes or commands already completed in this request. The check compares normalized arguments and cannot detect every equivalent command. If a previous operation may have partially succeeded, inspect its effects before retrying manually.
 
@@ -200,7 +200,7 @@ These tools are available in Code mode, not Chat or Research:
 
 For images, `max_dimension` defaults to 1,024 pixels (range 64–4,096). With Pillow installed, larger images are resized proportionally. The tool returns metadata and base64 data; [backend support](limitations.md#image-input-by-backend) determines whether the agent forwards the image or just metadata to the model.
 
-Text file reads return a continuation offset for large files. The CLI reports partial inspection when the recorded reads leave gaps. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default run budget is 16 model responses, including the final answer. Use `--max-steps` to change it.
+Text file reads return a continuation offset for large files. The CLI reports partial inspection when the recorded reads leave gaps. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default Code budget is 16 model responses per request. The last response is reserved for the answer, which leaves up to 15 tool-enabled turns. Set `INQUIRY_MAX_STEPS=24` in Inquiry Loop’s `.env` and restart to allow up to 23 tool-enabled turns. Summary generation and recovery can use part of that budget. Use `--max-steps 24` for a one-launch override. The flag takes precedence over the exported environment variable, and the exported variable takes precedence over `.env`.
 
 In `/code` mode, ask the agent to edit a file and save it. The `write_file` tool can replace one exact excerpt by supplying `old_text` and the replacement `content`. An absent or repeated excerpt leaves the file untouched. With only `path` and `content`, the tool saves a complete UTF-8 file.
 
@@ -214,6 +214,14 @@ To check search by itself or ask the general agent for sources, run:
 python3 -c 'from inquiry_loop.providers.web_search import search_web; print(search_web("Python asyncio Queue shutdown documentation", max_results=3))'
 python3 agent.py "Find the official Python asyncio Queue.shutdown documentation and cite its URL."
 ```
+
+### Workspace instructions
+
+Put project rules such as test commands or editing conventions in a UTF-8 `AGENTS.md` at the workspace root. In the CLI, the root is the working directory from which you launch Inquiry Loop. The web server uses its configured workspace. Code mode reads the file at the start of each request, including after resuming a session and when using a development image. Edits apply on the next request.
+
+Inquiry Loop includes the file in the model's instructions. Its built-in rules, tool permissions, and explicit user requests still apply. Keep secrets out of the file, since the configured model provider receives it. Chat and Research do not load these rules. Nested instruction files are outside this scope.
+
+Use `/status` to check whether the current root file is ready. An absent or empty file adds no rules. Unreadable files, links, non-regular files, invalid UTF-8, and files over 16 KiB are skipped with a notice in Code mode.
 
 ## Research mode
 
@@ -468,7 +476,7 @@ Start with `python3 agent.py --llm=strata -i` or switch from another backend wit
 
 ### OpenAI models and reasoning effort
 
-Choose `gpt-6.2-sol`, `gpt-6.2-astra`, or `gpt-6.3-astra` with `--model` at startup or with `/model openai MODEL_ID` during a session. The CLI and web app use the OpenAI Responses API for these models in Chat, Code, and Research. The default `gpt-4o-mini` uses Chat Completions. Set `AGENT_MODEL` in `.env` to change the startup default. [OpenAI model guide](https://developers.openai.com/api/docs/guides/latest-model)
+Choose `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`, or `gpt-6.3-astra` with `--model` at startup or with `/model openai MODEL_ID` during a session. The CLI and web app use the OpenAI Responses API for these models in Chat, Code, and Research. GPT-6 Luna supports medium reasoning effort on Responses; the default `gpt-4o-mini` uses Chat Completions. Set `AGENT_MODEL` in `.env` to change the startup default. [OpenAI model guide](https://developers.openai.com/api/docs/guides/latest-model)
 
 ```bash
 OPENAI_REASONING_EFFORT=medium python3 agent.py --llm=openai --model gpt-6.2-sol --interactive
@@ -480,7 +488,7 @@ The Responses adapter sends requests with `store=false`. Tracing stores replayab
 
 ### Local GGUF models with llama.cpp
 
-Install the [unified llama CLI](https://llama.app/docs/installation) or use a [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases) for your platform. Inquiry Loop looks for `llama-server` and then `llama` on your PATH. You can set `LLAMA_SERVER` to an explicit executable path, such as `LLAMA_SERVER=~/.local/bin/llama` in `.env`. Inquiry Loop invokes `llama serve` for the unified CLI, binds to loopback, and stops the server when the session exits. For general agent tasks, choose a GGUF with a [tool-aware Jinja chat template](https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md).
+Install the [unified llama CLI](https://llama.app/docs/installation) or use a [llama.cpp release](https://github.com/ggml-org/llama.cpp/releases) for your platform. Inquiry Loop looks for `llama-server` and then `llama` on your PATH. You can set `LLAMA_SERVER` to an explicit executable path, such as `LLAMA_SERVER=~/.local/bin/llama` in `.env`. When that unified executable resolves to a build containing a sibling `llama-server`, Inquiry Loop uses the standalone server; this avoids sending private model loads to the unified CLI's shared router service. If there is no sibling server, it invokes `llama serve`. The server binds to loopback and Inquiry Loop stops its private process when the session exits. For general agent tasks, choose a GGUF with a [tool-aware Jinja chat template](https://github.com/ggml-org/llama.cpp/blob/master/docs/function-calling.md).
 
 ```bash
 python3 agent.py --llm=llama --model-path /path/to/model.gguf "List the files here"
@@ -495,6 +503,14 @@ Set `LLAMA_MODEL_PATH` in `.env` to omit `--model-path`. Saved sessions use the 
 With the default policy, when a llama.cpp request runs out of context, Inquiry Loop retries with fewer complete prior conversation turns. It keeps the current request and its tool results together and reports how many turns it omitted. The full history stays in the saved session. If the current task alone exceeds the window, narrow the task or increase `LLAMA_CONTEXT_SIZE`.
 
 Set `LLAMA_REASONING_BUDGET=1024` in `.env` to cap thinking per completion on compatible models such as Gemma 4. Thinking uses part of `LLAMA_MAX_TOKENS`, so leave room for the answer. Set `0` to end thinking immediately or `-1` for unrestricted thinking within the overall output limit. Leaving the setting unset uses the server default. This requires a llama.cpp build with `--reasoning-budget`. Restart Inquiry Loop after changing `.env`. The run trace records the configured budget.
+
+For llama.cpp options Inquiry Loop does not expose separately, set `LLAMA_ARGS` in `.env`. Arguments are split using shell-style quoting and passed directly to the private server, without a shell. For example:
+
+```dotenv
+LLAMA_ARGS="-cmoe --moe-cache-fit --moe-cache-mib 2048"
+```
+
+This supports flags such as `--moe-cache-fit`, `-cmoe`, and valued options such as `--moe-cache-mib 4096`. Clear the value to remove extra flags, and restart Inquiry Loop after changes. The selected llama.cpp executable must support each option. Inquiry Loop appends its managed model, alias, host, port, context and other server settings after `LLAMA_ARGS`.
 
 The llama.cpp equivalents of `MLX_MODEL`, `MLX_MAX_TOKENS`, and `MLX_MAX_CONTEXT_TOKENS` are `LLAMA_MODEL_PATH`, `LLAMA_MAX_TOKENS`, and `LLAMA_CONTEXT_SIZE`. For the Qwen3 30B Instruct-2507 model above, download the [Q4_K_M GGUF](https://huggingface.co/bartowski/Qwen_Qwen3-30B-A3B-Instruct-2507-GGUF/blob/main/Qwen_Qwen3-30B-A3B-Instruct-2507-Q4_K_M.gguf) to the same Hugging Face cache as the MLX weights.
 

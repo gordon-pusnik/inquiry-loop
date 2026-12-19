@@ -60,7 +60,7 @@ class StrataTests(unittest.TestCase):
             APIStatusError=APIStatusError,
         )
         self.httpx = SimpleNamespace(Client=Mock())
-        self.dotenv = SimpleNamespace(load_dotenv=Mock())
+        self.dotenv = SimpleNamespace(load_dotenv=Mock(), dotenv_values=Mock(return_value={}))
         env = patch.dict(os.environ, {}, clear=True)
         env.start()
         self.addCleanup(env.stop)
