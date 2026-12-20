@@ -38,6 +38,14 @@ class OverviewTests(unittest.TestCase):
         self.assertIn("— °C", screen)
         self.assertIn("— W", screen)
 
+    def test_tool_call_status_is_not_clipped(self):
+        item = self.sample({}, {})
+        item["requests"] = [{"time": 120, "finish": "tool_calls", "prompt_tokens": 23159,
+                             "output_tokens": 21, "duration_s": 76.8, "cached_tokens": 0}]
+        screen = "\n".join(overview(item, {}, 124, 24, monitor.clock_time))
+        self.assertIn("tool_call", screen)
+        self.assertNotIn("tool_cal ", screen)
+
     def test_rolling_history_is_bounded_and_resets_on_switch_and_exit(self):
         item = self.sample({}, {})
         cache = {}

@@ -4,7 +4,7 @@ import math
 import os
 import time
 
-from inquiry_loop.backends.strata_eng import LocalChatModel, _base_url, _client, _model_ids, _model_rows, _request
+from inquiry_loop.backends.strata_eng import LocalChatModel, _advertises_images, _base_url, _client, _model_ids, _model_rows, _request
 from inquiry_loop.paths import ENV_FILE
 from inquiry_loop.response_types import ModelTokenLimitError
 
@@ -78,6 +78,7 @@ class MoeModel(LocalChatModel):
             if self.model not in names:
                 raise ValueError("Select a served MoE Engine model with /models moe.")
             selected = next(row for row in rows if getattr(row, "id", None) == self.model)
+            self.supports_user_images = _advertises_images(selected)
             context = getattr(selected, "context_length", None)
             self.max_context_tokens = context if type(context) is int and context > 0 else None
         except Exception:

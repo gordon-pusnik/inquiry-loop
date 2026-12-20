@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import closing
 import json
+import logging
 import math
 import os
 from urllib.parse import urlsplit, urlunsplit
@@ -14,6 +15,7 @@ from inquiry_loop.response_types import EmptyModelResponse, ModelResponse, Model
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
 _INSTALL_HELP = "Install the Strata client dependencies with python3 -m pip install -r requirements.txt."
+_LOGGER = logging.getLogger(__name__)
 
 
 def _base_url(value, label="Strata"):
@@ -75,11 +77,18 @@ def _request(operation, *, max_tokens=None, label="Strata", prefix="STRATA"):
         elif exc.status_code == 404:
             message = f"{label} endpoint or model was not found. Check the API base URL and model ID on the server."
         else:
-            # Include the server's diagnostic (e.g. context overflow) but
-            # avoid SDK request headers, which may contain credentials.
+            # Include a compact server diagnostic, but never log the request,
+            # response body, headers, or SDK exception repr.
             body = exc.body if isinstance(exc.body, dict) else {}
+            if isinstance(exc.body, str):
+                try:
+                    body = json.loads(exc.body)
+                except (ValueError, TypeError):
+                    body = {}
             error = body.get("error", body)
             detail = error.get("message", "") if isinstance(error, dict) else ""
+            code = error.get("code") if isinstance(error, dict) else None
+            error_type = error.get("type") if isinstance(error, dict) else None
             if (exc.status_code == 400 and max_tokens is not None and isinstance(error, dict)
                     and (error.get("code") == "context_length_exceeded"
                          or error.get("type") == "exceed_context_size_error" or detail == "context overflow")):
@@ -87,7 +96,19 @@ def _request(operation, *, max_tokens=None, label="Strata", prefix="STRATA"):
                     f"{label} context overflow. Shorten the prompt or read a smaller file range.",
                     cause="context", prompt_tokens=error.get("n_prompt_tokens"),
                     context_size=error.get("n_ctx"), max_tokens=max_tokens) from None
-            message = f"{label} returned HTTP {exc.status_code}. {str(detail)[:500]}".strip()
+            safe_code = code if isinstance(code, str) and len(code) <= 80 else None
+            safe_type = error_type if isinstance(error_type, str) and len(error_type) <= 80 else None
+            diagnostic = safe_code or safe_type
+            safe_detail = ("".join(char for char in detail if char.isprintable())[:300]
+                           if isinstance(detail, str) else "")
+            message = f"{label} returned HTTP {exc.status_code}"
+            if diagnostic:
+                message += f" ({diagnostic})"
+            if safe_detail:
+                message += f". {safe_detail}"
+            _LOGGER.warning("%s request failed: HTTP %s%s%s", label, exc.status_code,
+                            f" ({diagnostic})" if diagnostic else "",
+                            f": {safe_detail}" if safe_detail else "")
         raise RuntimeError(message) from exc
     except openai.APIError as exc:
         raise RuntimeError(f"{label} returned an invalid API response.") from exc

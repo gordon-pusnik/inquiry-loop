@@ -213,6 +213,19 @@ class StrataTests(unittest.TestCase):
                 model.respond([])
             self.client.chat.completions.create.assert_called_once()
 
+    def test_http_error_logs_server_code_and_detail_without_request_content(self):
+        model = self.make_model(model="gyro-s")
+        error = APIStatusError(502)
+        error.body = {"error": {"message": "Gemma returned an incomplete tool call.",
+                                 "code": "invalid_tool_call", "type": "server_error"}}
+        self.client.chat.completions.create.side_effect = error
+        with self.assertLogs("inquiry_loop.backends.strata_eng", level="WARNING") as captured:
+            with self.assertRaisesRegex(RuntimeError, "HTTP 502 \\(invalid_tool_call\\).*incomplete tool call"):
+                model.respond([{"role": "user", "content": "private prompt text"}])
+        self.assertIn("HTTP 502 (invalid_tool_call)", captured.output[0])
+        self.assertIn("incomplete tool call", captured.output[0])
+        self.assertNotIn("private prompt text", captured.output[0])
+
     def test_discovery_connection_and_timeout_failures(self):
         for error, message in ((APIConnectionError("offline"), "Cannot connect"),
                                (APITimeoutError("slow"), "timed out")):

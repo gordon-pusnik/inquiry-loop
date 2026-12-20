@@ -568,3 +568,6 @@ tool calls. Explicit
 key. MOE_API_KEY is only needed behind a proxy that requires authentication.
 The Strata key and OpenAI key are never forwarded. Traced sessions include
 the backend, model ID and endpoint. Model switching does not stop the server.
+HTTP errors from Strata and MoE include the server's error code and message
+when provided, and emit a warning to the Inquiry Loop process log. The warning
+omits request content, headers and the full response body.

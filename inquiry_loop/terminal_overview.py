@@ -197,13 +197,16 @@ def overview(item, history, width, height, clock, color=False):
     if requests:
         right = width - left - 3 if split else width
         table.append(paint("Recent requests"[:right]))
-        table.append(paint("Time       Status    Prompt  Output   Tok/s  Duration   Reused"[:right], "dim"))
+        table.append(paint("Time       Status     Prompt  Output   Tok/s  Duration   Reused"[:right], "dim"))
         for row in requests:
             stamp = clock(row["time"]) if "time" in row else "—"
             speed = rate(row)
             speed = f"{speed:.1f}" if speed is not None else "—"
             duration = f"{row['duration_s']:.1f}s" if "duration_s" in row else "—"
-            text = (f"{stamp:<10} {label(row.get('finish'))[:8]:8} {row.get('prompt_tokens', '—'):>7} "
+            status = label(row.get("finish"))
+            if status == "tool_calls":
+                status = "tool_call"
+            text = (f"{stamp:<10} {status[:9]:9} {row.get('prompt_tokens', '—'):>7} "
                     f"{row.get('output_tokens', '—'):>7} {speed:>7} {duration:>9} {row.get('cached_tokens', '—'):>8}")
             table.append(text[:right])
     if split:
