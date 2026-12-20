@@ -1,5 +1,6 @@
 """Manual and threshold-based prompt compaction without inference or backend limit changes."""
 import json
+import math
 import os
 
 from inquiry_loop.prompt_usage import _completed_turns, _text_length, compact_observations, compaction_enabled
@@ -27,17 +28,52 @@ def estimate_prompt(prompt, model, allow_tools):
     return size
 
 
-def _tighten(messages, prompt, keep, excess, selection):
-    turns = _completed_turns(messages, False)
-    if len(turns) <= keep:
+def observe_prompt(samples, prompt, model, allow_tools, stats):
+    """Compare the submitted prompt with its own count, never a previous correction."""
+    if os.getenv("INQUIRY_AUTO_COMPACT", "").lower() != "true" or not compaction_enabled():
         return
-    # Both passes start from the unmodified transcript. Never excerpt an excerpt.
-    stop = turns[len(turns) - keep - 1][1]
-    for cap in (512, 256):
-        trial = compact_observations(messages, tighter=cap)
-        for index in range(turns[0][0], stop):
-            if trial[index] is prompt[index]:
+    if not isinstance(stats, dict) or stats.get("history_turns_omitted"):
+        return
+    actual = stats.get("prompt_tokens")
+    if type(actual) is not int or actual <= 0:
+        return
+    raw = estimate_prompt(prompt, model, allow_tools)
+    # Avoid extrapolating an unusually dense prompt (e.g. an image) without bound.
+    if raw:
+        samples[id(model), allow_tools] = min(2 * raw, max(raw, actual)) / raw
+
+
+def _read_note(note, candidate):
+    """Keep the working note and whichever excerpt is shorter."""
+    if not note or len(note) <= _text_length(candidate):
+        return note
+    data = json.loads(candidate["content"])
+    data["working_note_at_read_time_unverified"] = json.loads(note)["working_note_at_read_time_unverified"]
+    shorter = json.dumps(data)
+    return shorter if len(shorter) < len(note) else note
+
+
+def _tighten(messages, prompt, keep, excess, selection, working_notes, read_cap, keep_reads):
+    turns = _completed_turns(messages, False)
+    # Exhaust older history first. Only then excerpt earlier reads from this task.
+    passes = []
+    if len(turns) > keep:
+        history = range(turns[0][0], turns[len(turns) - keep - 1][1])
+        passes.extend([(512, history), (256, history)])
+    current = next((i for i in range(len(messages) - 1, -1, -1)
+                    if messages[i]["role"] == "user"), len(messages))
+    if read_cap:
+        passes.append((None, range(current + 1, len(messages))))
+    for cap, indices in passes:
+        trial = compact_observations(messages, tighter=cap, active_start=indices.start if cap is None else None,
+                                     keep_reads=keep_reads, active_chars=read_cap)
+        for index in indices:
+            if cap is None and (messages[index]["role"] != "tool" or prompt[index] is not messages[index]):
                 continue
+            if trial[index] is prompt[index] or (cap is None and trial[index] is messages[index]):
+                continue
+            if cap is None and working_notes and (note := working_notes.get(id(messages[index]))):
+                trial[index] = {**trial[index], "content": _read_note(note, trial[index])}
             saved = _message_cost(prompt[index]) - _message_cost(trial[index])
             if saved > 0:
                 prompt[index] = trial[index]
@@ -93,7 +129,8 @@ def manual_plan(history, through):
                           "Full history retained. Use /compact off to undo manual compaction.")
 
 
-def prepare_prompt(messages, model, *, allow_tools, continuation, selection, manual_keep=None, summaries=None):
+def prepare_prompt(messages, model, *, allow_tools, continuation, selection, manual_keep=None, summaries=None,
+                   samples=None, working_notes=None, read_cap=None):
     """Tighten older excerpts in stages. Reuse the same selection for an answer continuation."""
     prompt = manual_prompt(messages, manual_keep, continuation=continuation)
     if summaries:
@@ -119,7 +156,30 @@ def prepare_prompt(messages, model, *, allow_tools, continuation, selection, man
     except ValueError:
         return prompt, {"skipped": "require 0 < target < threshold and nonnegative recent turns"}
 
-    before = estimate_prompt(prompt, model, allow_tools)
+    end = len(messages) - 2 if continuation else len(messages)
+    current = next((i for i in range(end - 1, -1, -1) if messages[i]["role"] == "user"), end)
+    reads = sum(1 for message in messages[current:end] for call in message.get("tool_calls") or []
+                if isinstance(call, dict) and isinstance(call.get("function"), dict)
+                and call["function"].get("name") == "read_file")
+    keep_reads, preview = 1, 0
+    if reads > 1:
+        try:
+            keep_reads = int(os.getenv("INQUIRY_ACTIVE_KEEP_READS", "1"))
+            base = int(os.getenv("INQUIRY_OBSERVATION_PREVIEW_CHARS", "1024"))
+            preview = int(os.getenv("INQUIRY_ACTIVE_PREVIEW_CHARS", str(base)))
+            if keep_reads < 1 or preview < 0 or preview == 1:
+                raise ValueError
+            if reads > keep_reads and base >= 2 and preview:
+                threshold = float(os.getenv("INQUIRY_ACTIVE_COMPACT_THRESHOLD", str(threshold)))
+                target = float(os.getenv("INQUIRY_ACTIVE_COMPACT_TARGET", str(target)))
+                if not 0 < target < threshold <= 1:
+                    raise ValueError
+            else:
+                preview = 0
+        except ValueError:
+            return prompt, {"skipped": "check INQUIRY_ACTIVE_* settings and observation preview size"}
+    scale = (samples or {}).get((id(model), allow_tools), 1)
+    before = math.ceil(estimate_prompt(prompt, model, allow_tools) * scale)
     goal = int(limit * target)
     if continuation:
         # Exclude the two synthetic continuation messages from the original offsets.
@@ -131,11 +191,15 @@ def prepare_prompt(messages, model, *, allow_tools, continuation, selection, man
                 prompt[index] = excerpt
     else:
         selection.clear()
-        if before / limit < threshold:
+        if not read_cap and before / limit < threshold:
             return prompt, None
-        _tighten(messages, prompt, keep, before - goal, selection)
-    after = estimate_prompt(prompt, model, allow_tools)
+        excess = math.inf if read_cap else (before - goal) / scale
+        _tighten(messages, prompt, keep, excess, selection, working_notes,
+                 min(preview, read_cap) if read_cap else preview, keep_reads)
+    after = math.ceil(estimate_prompt(prompt, model, allow_tools) * scale)
     return prompt, {"estimated_before": before, "estimated_after": after, "target": goal,
+                    "estimate_scale": scale, "threshold": threshold,
+                    "retry_preview_chars": min(preview, read_cap) if read_cap else None,
                     "limit": limit, "target_met": after <= goal}
 
 
@@ -143,5 +207,7 @@ def describe_preflight(report):
     if "skipped" in report:
         return "Auto-compaction skipped (" + report["skipped"] + ")"
     status = "target met" if report["target_met"] else "above target"
+    scale = report.get("estimate_scale", 1)
+    note = f" · calibrated ×{scale:.2f}" if scale > 1 else ""
     return (f"Auto-compaction · estimated prompt {report['estimated_before']:,} → "
-            f"{report['estimated_after']:,} tokens · {status} ({report['target']:,})")
+            f"{report['estimated_after']:,} tokens · {status} ({report['target']:,}){note}")

@@ -10,7 +10,7 @@ import os
 from urllib.parse import urlsplit, urlunsplit
 
 from inquiry_loop.paths import ENV_FILE
-from inquiry_loop.response_types import EmptyModelResponse, ModelResponse, ModelTokenLimitError, reasoning_usage
+from inquiry_loop.response_types import EmptyModelResponse, InvalidToolCallError, ModelResponse, ModelTokenLimitError, reasoning_usage
 
 
 DEFAULT_BASE_URL = "http://127.0.0.1:8080/v1"
@@ -109,6 +109,8 @@ def _request(operation, *, max_tokens=None, label="Strata", prefix="STRATA"):
             _LOGGER.warning("%s request failed: HTTP %s%s%s", label, exc.status_code,
                             f" ({diagnostic})" if diagnostic else "",
                             f": {safe_detail}" if safe_detail else "")
+            if exc.status_code == 502 and code == "invalid_tool_call" and max_tokens is not None:
+                raise InvalidToolCallError(message) from exc
         raise RuntimeError(message) from exc
     except openai.APIError as exc:
         raise RuntimeError(f"{label} returned an invalid API response.") from exc

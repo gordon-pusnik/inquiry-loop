@@ -7,7 +7,7 @@ import shlex
 import stat
 
 from inquiry_loop import agent
-from inquiry_loop.development import DevelopmentRunner
+from inquiry_loop.development import PROGRAMS, DevelopmentRunner
 from inquiry_loop.response_types import RunContext
 from inquiry_loop.workspace_files import database_path, deletion_tool, protected, session_file
 
@@ -76,6 +76,12 @@ def workspace_tools(root, *, db=None):
         if not argv:
             raise ValueError("Enter a supported command.")
         name, *args = argv
+        if name in PROGRAMS or name == "python" or name.startswith("./"):
+            if "run_workspace" in tools:
+                raise ValueError(
+                    "run_shell cannot execute workspace code. Use run_workspace with program and separate args. "
+                    'For Python use {"program":"python3","args":["path/script.py"]}.')
+            raise ValueError("run_shell cannot execute workspace code. Development tools are disabled.")
         environment = {"PATH": os.defpath, "LANG": "en_US.UTF-8"}
         if name == "git":
             git_dir = root / ".git"
@@ -162,7 +168,7 @@ def workspace_tools(root, *, db=None):
             raise ValueError("Use the supported workspace commands or file tools.")
         return agent.run_shell(shlex.join([name, *args]), cwd=root, env=environment)
 
-    return {
+    tools = {
         "list_dir": lambda path=".": invoke("list_dir", path),
         "read_file": lambda path, offset=0, limit=agent.FILE_PREVIEW_LIMIT:
             invoke("read_file", path, offset=offset, limit=limit),
@@ -176,3 +182,4 @@ def workspace_tools(root, *, db=None):
         "run_shell": run_shell,
         "search_web": agent.search_web,
     }
+    return tools

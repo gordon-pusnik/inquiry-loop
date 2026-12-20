@@ -113,6 +113,10 @@ class RequestMetrics:
                  f"recoveries {self.recoveries}", f"older turns omitted {self.history_turns_omitted}"]
         if self.summary_status:
             parts.append(f"History summaries · {self.summary_status}")
+        notes = [a for a in self.attempts if a.get("working_note")]
+        if notes:
+            generated = sum(bool(a.get("working_note_generated")) for a in notes)
+            parts.append(f"Working notes · {generated} generated, {len(notes) - generated} fallback")
         if "context_usage" in last:
             parts.append(last["context_usage"])
         preflight = last.get("auto_compaction")
@@ -130,6 +134,12 @@ class RequestMetrics:
                              f"writes compacted {last['writes_compacted']} · "
                              f"older observations compacted {last['older_observations_compacted']} "
                              f"(~{last['estimated_observation_tokens_saved']:,} tokens saved)")
+            if last.get("active_reads_compacted"):
+                parts.append(f"active reads compacted {last['active_reads_compacted']} "
+                             f"(~{last['estimated_active_tokens_saved']:,} tokens saved, "
+                             f"{last['working_notes_used']} working notes used)")
+            if preflight and preflight.get("retry_preview_chars"):
+                parts.append(f"overflow preview cap {preflight['retry_preview_chars']} characters")
             if last["history_turns_compacted"]:
                 parts.append(f"history turns compacted {last['history_turns_compacted']} "
                              f"(~{last['estimated_history_tokens_saved']:,} tokens saved)")

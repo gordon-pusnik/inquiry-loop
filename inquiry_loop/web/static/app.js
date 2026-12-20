@@ -382,12 +382,16 @@ function showEvent({kind, payload}) {
   } else if (kind === "research_followup") {
     activity("research followup", payload).classList.add("tool-call");
   } else if (kind === "tool_recovery") {
-    note("Discarded the interrupted tool batch. Requesting one smaller operation.");
+    if (payload.cause !== "invalid_tool_call") {
+      note("Discarded the interrupted tool batch. Requesting one smaller operation.");
+    }
   } else if (kind === "answer_recovery") {
     note(payload.action === "continue" ? "Continuing the interrupted answer with tools disabled."
                                         : "Requesting a shorter answer with tools disabled.");
   } else if (kind === "context_retry") {
-    note("Context limit reached. Retrying without older conversation turns. Saved history is unchanged.");
+    if (!payload.read_preview_chars) {
+      note("Context limit reached. Retrying without older conversation turns. Saved history is unchanged.");
+    }
   } else if (kind === "model_token_limit") {
     lastLimitSummary = payload.summary;
     const {prompt_tokens, completion_tokens, max_tokens, context_size} = payload;

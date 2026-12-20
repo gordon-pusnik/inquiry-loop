@@ -366,10 +366,18 @@ class SessionRunner:
                 prompt = attempt.get("prompt_tokens")
                 generated = attempt.get("completion_tokens")
                 reason = attempt.get("cause")
-                if prompt is not None or generated is not None or reason or attempt.get("history_summary"):
+                if prompt is not None or generated is not None or reason or attempt.get("history_summary") or attempt.get("working_note") or attempt.get("active_reads_compacted"):
                     lines.append(f"  Attempt {index} · prompt {prompt if prompt is not None else 'unknown'}"
                                  f" · generated {generated if generated is not None else 'unknown'}"
                                  + (f" · reasoning {attempt['reasoning_tokens']}" if "reasoning_tokens" in attempt else "")
                                  + (" · history summary" if attempt.get("history_summary") else "")
                                  + (f" · limit {reason}" if reason else ""))
+                    if attempt.get("working_note"):
+                        lines[-1] += " · working note " + ("generated" if attempt.get("working_note_generated") else "fallback")
+                    if attempt.get("active_reads_compacted"):
+                        lines[-1] += (f" · active reads compacted {attempt['active_reads_compacted']}"
+                                      f" (~{attempt['estimated_active_tokens_saved']:,} tokens saved,"
+                                      f" {attempt['working_notes_used']} working notes used)")
+                    if cap := attempt.get("auto_compaction", {}).get("retry_preview_chars"):
+                        lines[-1] += f" · overflow preview cap {cap} characters"
         return '\n'.join(lines)

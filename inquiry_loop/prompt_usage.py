@@ -65,7 +65,7 @@ def _write_receipt(arguments, result):
     return receipt if len(receipt) < len(arguments) else None
 
 
-def _older_observation(name, text, keep):
+def _older_observation(name, text, keep, *, active=False):
     """Keep structured metadata and both ends of a large, successful local result."""
     if not isinstance(text, str) or len(text) <= 2 * keep:
         return None
@@ -100,6 +100,8 @@ def _older_observation(name, text, keep):
     del data[field]
     data["partial_preview"] = {"field": field, "first": value[:first], "last": value[-last:],
                                "omitted_" + unit: len(value) - first - last}
+    if active:
+        data["partial_preview"]["note"] = "Earlier read shortened. Use read_file for omitted details if needed."
     preview = json.dumps(data)
     return preview if len(preview) < len(text) else None
 
@@ -114,7 +116,8 @@ def _completed_turns(messages, continuation):
     return list(zip(starts[:count], starts[1:count + 1]))
 
 
-def compact_observations(messages, *, continuation=False, tighter=None, manual=False):
+def compact_observations(messages, *, continuation=False, tighter=None, manual=False,
+                         active_start=None, keep_reads=1, active_chars=None):
     """Shorten completed answers and tool exchanges in a prompt-only copy."""
     if not manual and not compaction_enabled():
         return messages
@@ -127,6 +130,7 @@ def compact_observations(messages, *, continuation=False, tighter=None, manual=F
         keep = 0
     turns = _completed_turns(messages, continuation)
     historical = range(turns[0][0], turns[-1][1]) if turns and keep >= 2 else range(0)
+    recent_reads = 0
     candidates = {}
     latest = {}
     prompt = list(messages)
@@ -156,7 +160,11 @@ def compact_observations(messages, *, continuation=False, tighter=None, manual=F
                 compact_call = {**call, "function": {**function, "arguments": receipt}}
                 prompt[index - 1] = {**action, "tool_calls": [compact_call]}
             continue
-        if (index in historical and name in ("read_file", "list_dir", "search_file", "run_shell", "run_workspace")
+        eligible = index in historical and name in ("read_file", "list_dir", "search_file", "run_shell", "run_workspace")
+        if active_start is not None and index >= active_start and name == "read_file" and keep >= 2:
+            recent_reads += 1
+            eligible = recent_reads > keep_reads
+        if (eligible
                 and not action.get("_replay_items") and call["id"] not in replay_ids
                 and call.get("type", "function") == "function"):
             candidates[index] = name
@@ -179,8 +187,11 @@ def compact_observations(messages, *, continuation=False, tighter=None, manual=F
             candidates.pop(latest[key], None)
     for index, name in candidates.items():
         result = messages[index]
+        active = active_start is not None and index >= active_start
         chars = min(keep, tighter // 2) if tighter else keep
-        if preview := _older_observation(name, result.get("content"), chars):
+        if active and active_chars is not None:
+            chars = active_chars
+        if preview := _older_observation(name, result.get("content"), chars, active=active):
             prompt[index] = {**result, "content": preview}
     return prompt
 
@@ -204,6 +215,7 @@ def prompt_estimates(original, prompt, omitted=0, *, continuation=False):
     current = next((i for i in range(end - 1, -1, -1) if prompt[i].get("role") == "user"), end)
     lengths = dict(instructions=0, history=0, current_request=0, tool_arguments=0, observations=0)
     saved = duplicates = writes = previews = preview_saved = 0
+    active = active_saved = notes = 0
     answers = history_saved = 0
     by_tool = {}
     for index, (before, message) in enumerate(zip(original, prompt)):
@@ -244,12 +256,18 @@ def prompt_estimates(original, prompt, omitted=0, *, continuation=False):
             saved += reduction
             if message["content"] == _RECEIPT:
                 duplicates += 1
+            elif index > current:
+                active += 1
+                active_saved += reduction
+                notes += int("working_note_at_read_time_unverified" in json.loads(message["content"]))
             else:
                 previews += 1
                 preview_saved += reduction
     return {"compaction_enabled": compaction_enabled() or bool(saved or history_saved),
             "estimated_tokens": {key: (value + 3) // 4 for key, value in lengths.items()},
             "estimated_arguments_by_tool": {key: (value + 3) // 4 for key, value in by_tool.items()},
+            "active_reads_compacted": active, "estimated_active_tokens_saved": active_saved // 4,
+            "working_notes_used": notes,
             "writes_compacted": writes, "older_observations_compacted": previews,
             "estimated_observation_tokens_saved": preview_saved // 4,
             "history_turns_compacted": answers, "estimated_history_tokens_saved": history_saved // 4,

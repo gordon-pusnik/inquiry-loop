@@ -15,11 +15,23 @@ from inquiry_loop.response_types import ModelTokenLimitError
 
 
 class MoeTests(unittest.TestCase):
+    def test_malformed_tool_rejection_is_distinct_from_other_gateway_errors(self):
+        from inquiry_loop.response_types import InvalidToolCallError
+        model = engine.create_model("moe")
+        self.addCleanup(model.close)
+        for code in ("invalid_tool_call", "other_error"):
+            error = httpx.Response(502, json={"error":{"code":code, "message":"Rejected"}})
+            with patch.object(self, "respond", return_value=error), self.assertLogs(level="WARNING"):
+                with self.assertRaises(RuntimeError) as caught:
+                    model.respond([{"role":"user","content":"fix"}])
+                self.assertEqual(isinstance(caught.exception, InvalidToolCallError), code == "invalid_tool_call")
+
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {
             "STRATA_MODEL":"different", "STRATA_API_KEY":"not-for-moe",
             "STRATA_BASE_URL":"http://strata.invalid/v1","STRATA_THINKING":"true",
             "MOE_BASE_URL":"", "MOE_API_KEY":"", "MOE_MODEL":"", "MOE_TIMEOUT":"600",
+            "MOE_CONTEXT_SIZE":"",
             "MOE_MAX_TOKENS":"2048", "PYTHON_DOTENV_DISABLED":"1"}))
         original = moe_eng._client
         def client(url, timeout, key, http_client=None):
@@ -59,6 +71,16 @@ class MoeTests(unittest.TestCase):
         with self.assertRaises(ModelTokenLimitError) as cm:
             model.respond([{"role":"user","content":"overflow"}])
         self.assertEqual(cm.exception.token_usage["context_size"],32768)
+
+    def test_context_size_override_and_validation(self):
+        with patch.dict(os.environ, {"MOE_CONTEXT_SIZE":"16384"}):
+            model = moe_eng.MoeModel(tool_schemas=[])
+            self.addCleanup(model.close)
+            self.assertEqual(model.max_context_tokens, 16384)
+        for value in ("0", "-1", "many"):
+            with self.subTest(value=value), patch.dict(os.environ, {"MOE_CONTEXT_SIZE":value}):
+                with self.assertRaisesRegex(ValueError, "MOE_CONTEXT_SIZE must be a positive integer"):
+                    moe_eng.MoeModel(tool_schemas=[])
 
     def test_web_selection_and_dashboard(self):
         try:

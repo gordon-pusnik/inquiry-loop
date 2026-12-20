@@ -71,6 +71,29 @@ class FileReviewTests(unittest.TestCase):
         model = ScriptModel([call('read_file', path=self.path, limit=7), call('read_file', path=self.path, offset=7), ([], 'Assessment')])
         self.assertEqual(agent.run_agent('Review source', model, verbose=False), 'Assessment')
 
+    def test_modified_after_full_inspection_survives_repeated_edits(self):
+        model = ScriptModel([call('read_file', path=self.path, limit=7),
+                             call('read_file', path=self.path, offset=7),
+                             call('write_file', path=self.path, content='first edit'),
+                             call('write_file', path=self.path, content='second edit'),
+                             call('read_file', path=self.path, offset=4), ([], 'Done')])
+        answer = agent.run_agent('Edit', model, verbose=False)
+        self.assertIn('Modified after inspection', answer)
+        self.assertNotIn('File inspection was partial', answer)
+
+    def test_partial_inspection_before_edit_stays_partial(self):
+        model = ScriptModel([call('read_file', path=self.path, limit=7),
+                             call('write_file', path=self.path, content='changed'), ([], 'Done')])
+        answer = agent.run_agent('Edit', model, verbose=False)
+        self.assertIn('File inspection was partial', answer)
+        self.assertNotIn('Modified after inspection', answer)
+
+    def test_full_reread_clears_modified_notice(self):
+        model = ScriptModel([call('read_file', path=self.path),
+                             call('write_file', path=self.path, content='changed'),
+                             call('read_file', path=self.path), ([], 'Done')])
+        self.assertEqual(agent.run_agent('Edit', model, verbose=False), 'Done')
+
     def test_eof_with_unread_gap_is_partial(self):
         model = ScriptModel([call('read_file', path=self.path, offset=10), ([], 'Assessment')])
         self.assertIn('File inspection was partial', agent.run_agent('Review', model, verbose=False))

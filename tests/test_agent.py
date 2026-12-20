@@ -92,6 +92,47 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), b"Heading\r\nNew\r\nLines\r\nFooter\r\n")
             self.assertEqual(result["bytes_written"], len(path.read_bytes()))
 
+    def test_failed_edits_preserve_final_explanation_and_error_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core.py"
+            path.write_text("3 → 3.0")
+            def operation(index, name, **args):
+                return ([{"id": str(index), "function": {"name": name,
+                         "arguments": json.dumps(dict(path=str(path), **args))}}], "")
+            model = Mock()
+            model.respond.side_effect = [
+                operation(0, "read_file"),
+                *(operation(i, "write_file", old_text="3", content="3") for i in range(1, 4)),
+                ([], "Edit failed.")]
+            context = agent.RunContext()
+            writer = Mock(wraps=agent.write_file)
+            result = agent.run_agent("Fix it", model, context=context, verbose=False,
+                                     tools={**agent.TOOLS, "write_file": writer})
+            writer.assert_called_once()
+            retry = model.respond.call_args_list[2].args[0]
+            self.assertIn("Rejected unchanged", retry[0]["content"])
+            self.assertFalse(any(m.get("tool_call_id") == "1" for m in retry))
+            self.assertTrue(any(m.get("tool_call_id") == "1" for m in context.messages))
+            self.assertEqual(context.status, agent.RunStatus.TOOL_ERROR_LIMIT)
+            self.assertEqual(result, "Edit failed.")
+            self.assertIn("3 → 3.0", next(m["content"] for m in context.messages if m["role"] == "tool"))
+            self.assertEqual(path.read_text(), "3 → 3.0")
+
+    def test_targeted_edit_rejects_unchanged_or_escaped_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "core.py"
+            source = 'print(f"3 is 3.0 → {3 is 3.0}")  # False — identity\n'
+            path.write_text(source)
+            escaped = json.dumps(source)[1:-1]
+            for old in (source, escaped):
+                with self.assertRaisesRegex(ValueError, "identical"):
+                    agent.write_file(path, old, old_text=old)
+            with self.assertRaisesRegex(ValueError, "not found"):
+                agent.write_file(path, "other", old_text=escaped)
+            self.assertEqual(path.read_text(), source)
+            agent.write_file(path, "{a is b}", old_text="{3 is 3.0}")
+            self.assertEqual(path.read_text(), source.replace("{3 is 3.0}", "{a is b}"))
+
     def test_write_file_rejects_missing_or_repeated_excerpt_without_mutation(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "draft.txt"

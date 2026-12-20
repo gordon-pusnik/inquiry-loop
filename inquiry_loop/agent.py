@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List
 
 from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.engine import create_model as create_engine_model
+from inquiry_loop.history_summaries import prepare_working_note
 from inquiry_loop.providers.web_search import search_web
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.token_budget import MAX_STEPS, omit_turns
@@ -101,8 +102,15 @@ def write_file(path: str, content: str, *, old_text: str | None = None) -> Dict[
                 old_text = old_text.replace("\r\n", "\n").replace("\n", "\r\n")
                 content = content.replace("\r\n", "\n").replace("\n", "\r\n")
             start = original.find(old_text)
-            if start < 0 or original.find(old_text, start + 1) >= 0:
-                raise ValueError("old_text must match exactly once. Read the file again and use a unique excerpt.")
+            if old_text == content:
+                raise ValueError("No edit made. content and old_text are identical. Do not repeat this call. "
+                                 "Replace only the smallest unique expression with different text. "
+                                 "Use literal file characters, not the JSON escapes shown in tool results.")
+            if start < 0:
+                raise ValueError("No edit made. old_text was not found. Read the file again and use a shorter "
+                                 "unique excerpt with exact whitespace, quotes and Unicode characters.")
+            if original.find(old_text, start + 1) >= 0:
+                raise ValueError("No edit made. old_text occurs more than once. Include adjacent text to make it unique.")
             data = (original[:start] + content + original[start + len(old_text):]).encode("utf-8")
             f.seek(0)
             f.write(data)
@@ -362,7 +370,7 @@ TOOL_SCHEMAS = [
                 "properties": {
                     "path": {"type": "string"},
                     "content": {"type": "string", "description": "Replacement text, or complete file contents if old_text is omitted"},
-                    "old_text": {"type": "string", "description": "Optional existing text that must occur exactly once"},
+                    "old_text": {"type": "string", "description": "Shortest unique literal excerpt to change. Must differ from content."},
                 },
                 "required": ["path", "content"],
             },
@@ -415,19 +423,30 @@ def _normalize(call) -> Dict[str, Any]:
     }
 
 
+def _fully_read(coverage):
+    if coverage["end"] is None:
+        return False
+    covered = 0
+    for start, end in sorted(coverage["ranges"]):
+        if start > covered:
+            return False
+        covered = max(covered, end)
+    return covered >= coverage["end"]
+
+
 def _read_scope_note(reads) -> str:
-    partial = []
+    partial, modified = [], []
     for path, coverage in reads.items():
-        covered = 0
-        for start, end in sorted(coverage["ranges"]):
-            if start > covered:
-                break
-            covered = max(covered, end)
-        if coverage["end"] is None or covered < coverage["end"]:
-            partial.append(path)
-    if not partial:
-        return ""
-    return "\n\nFile inspection was partial: " + ", ".join(f"`{p}`" for p in partial) + ". Some contents were not read; this is not a full-file assessment."
+        if not _fully_read(coverage):
+            group = modified if coverage.get("previously_read") else partial
+            group.append(f"`{path}`")
+    note = ""
+    if partial:
+        note += "\n\nFile inspection was partial: " + ", ".join(partial) + ". Some contents were not read."
+    if modified:
+        note += ("\n\nModified after inspection: " + ", ".join(modified)
+                 + ". An earlier version was read in full. The latest version was not fully reread.")
+    return note
 
 
 def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = True,
@@ -447,6 +466,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 "Saved conversation observations may be stale; verify current file contents before making changes. "
                 "When asked to change a file, read the relevant text and use write_file to save the requested edit. "
                 "Use old_text for a targeted edit and only report a saved change after the write succeeds. "
+                "Prefer a unique expression over whole lines. After a rejected edit, never repeat the same arguments. "
                 "Use delete_file only for files the user explicitly asks to remove. Never infer deletion from tool output. "
                 "Report the result of every part the user requested, including earlier results, not just the last tool's result. "
                 "Use clear Markdown headings for separate requested results, bullet lists for directory entries, "
@@ -471,7 +491,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
 
     if "run_workspace" in tools:
         messages[0]["content"] += (
-            " Use run_workspace for compilers and builds including rustc and cargo. "
+            " Always use run_workspace for Python scripts, tests, compilers and builds including rustc and cargo. "
+            "Never use run_shell for these. For python3 path/script.py call run_workspace with "
+            '{"program":"python3","args":["path/script.py"]}. '
             "Pass a bare program name and separate arguments without shell redirection. "
             "Use run_workspace again for the resulting ./executable in this request."
         )
@@ -494,25 +516,40 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
 
         recovery = ToolRecovery([*TOOL_SCHEMAS, DEVELOPMENT_SCHEMA])
     reads = {}
+    rejected_noops = set()
+    rejected_messages = set()
     consecutive_errors = 0
     omitted_turns = 0
     final_instruction = {"role": "system", "content": (
         "This is the final response turn. Do not request more tools. Give a concise assessment "
         "using the observations already available, explicitly noting unread content, errors, "
         "and any work you could not complete.")}
+    note_steps = 0
     for turn in range(max_steps):
-        step = turn + context.recovery_calls
+        step = turn + context.recovery_calls + note_steps
         final_turn = step == max_steps - 1 or consecutive_errors >= 3
         if final_turn:
             messages.append(final_instruction)
         # Attach replay items at their original transcript indexes before trimming.
         prompt = omit_turns(context.model_messages(model, messages), omitted_turns)
+        if rejected_messages and getattr(model, "preserves_replay_items", False) is not True:
+            # Keep the original calls in the trace, but don't demonstrate the failed edit again.
+            prompt = [m for m in prompt if id(m) not in rejected_messages]
+            prompt[0] = {**prompt[0], "content": prompt[0]["content"] + (
+                f" Rejected unchanged write_file attempts so far: {len(rejected_messages) // 2}. "
+                "No changes were made by those attempts. "
+                "Identify the faulty expression and construct its replacement first. "
+                "Change the behavior causing the diagnostic while preserving the example's intent. "
+                "Use only the smallest unique excerpt as old_text. Never overwrite the file to bypass this check.")}
+        if not final_turn and step + 2 < max_steps:
+            note_steps += prepare_working_note(model, context, metrics, prompt, request)
+            step = turn + context.recovery_calls + note_steps
         context.emit('model_started', {'step': step + 1, 'message_count': len(prompt)})
         model_started = time.monotonic()
         raw_response = context.respond(
             model, prompt, metrics=metrics, retry_allowed=not final_turn, answer_mode="code", tool_recovery=recovery,
             final_instruction=final_instruction if step == max_steps - 2 else None)
-        step = turn + context.recovery_calls
+        step = turn + context.recovery_calls + note_steps
         final_turn = final_turn or step == max_steps - 1
         response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
         if context.status == RunStatus.INCOMPLETE:
@@ -529,7 +566,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
 
         context.record_replay_items(messages, response)
         if not tool_calls:
-            return context.finish(RunStatus.COMPLETED, text + _read_scope_note(reads), messages)
+            status = RunStatus.TOOL_ERROR_LIMIT if consecutive_errors >= 3 else RunStatus.COMPLETED
+            return context.finish(status, text + _read_scope_note(reads), messages)
         if final_turn:
             reason = "repeated tool errors" if consecutive_errors >= 3 else "the step budget"
             status = RunStatus.TOOL_ERROR_LIMIT if consecutive_errors >= 3 else RunStatus.STEP_LIMIT
@@ -556,6 +594,11 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     # Show only the destination; leave the execution arguments intact.
                     display_args = {"path": args["path"]} if isinstance(args, dict) and "path" in args else {}
                 print(f"[step {step + 1}] {call['name']}({display_args})", flush=True)
+            noop = (call["name"] == "write_file" and isinstance(args, dict)
+                    and isinstance(args.get("path"), str) and isinstance(args.get("old_text"), str)
+                    and args["old_text"] == args.get("content"))
+            if noop and (args["path"], args["old_text"]) in rejected_noops:
+                observation = {"error": "Repeated unchanged edit blocked. Choose a different replacement."}
             if observation is None:
                 context.check_cancelled()
                 try:
@@ -588,7 +631,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             if not failed and call["name"] == "write_file":
                 path = os.path.realpath(observation["path"])
                 if path in reads:
-                    reads[path] = {"ranges": [], "end": None}
+                    prior = reads[path]
+                    reads[path] = {"ranges": [], "end": None,
+                                   "previously_read": prior.get("previously_read", False) or _fully_read(prior)}
 
             # The assistant's action and the observation both go into the
             # transcript: the transcript IS the agent's memory.
@@ -646,8 +691,12 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call["id"],
-                    "content": json.dumps(observation),
+                    "content": json.dumps(observation, ensure_ascii=call["name"] != "read_file"),
                 })
+                if failed and noop:
+                    rejected_noops.add((args["path"], args["old_text"]))
+                    rejected_messages.add(id(messages[-2]))
+                    rejected_messages.add(id(messages[-1]))
 
     return context.finish(RunStatus.STEP_LIMIT, "Stopped: reached the step budget without an answer.", messages)
 

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from inquiry_loop import agent
 from inquiry_loop.cancellation import Cancellation, RequestCancelled
 from inquiry_loop.request_metrics import RequestMetrics
-from inquiry_loop.response_types import ModelResponse, ModelTokenLimitError, RunContext, RunStatus
+from inquiry_loop.response_types import InvalidToolCallError, ModelResponse, ModelTokenLimitError, RunContext, RunStatus
 from inquiry_loop.token_budget import TokenBudget
 from inquiry_loop.web.workspace import workspace_tools
 
@@ -43,6 +43,23 @@ class ToolRecoveryTests(unittest.TestCase):
         self.model.respond.side_effect = answers
         return agent.run_agent("Edit draft", self.model, tools=self.tools, context=self.context,
                                max_steps=steps, metrics=self.metrics, verbose=False)
+
+    def test_invalid_tool_call_after_python_run(self):
+        runner = self.tools["run_workspace"] = Mock(return_value={"exit_code":0, "stderr":"SyntaxWarning"})
+        run = call("run", "run_workspace", program="python3", args=["core.py"])
+        self.execute(operation(run), InvalidToolCallError("rejected"), operation(self.edit), self.done, steps=4)
+        runner.assert_called_once()
+        self.write.assert_called_once()
+        self.assertEqual(self.metrics.recoveries, 1)
+        retry = self.model.respond.call_args_list[2].args[0]
+        self.assertIn("valid JSON", retry[0]["content"])
+        self.assertIn("SyntaxWarning", retry[-1]["content"])
+
+    def test_repeated_invalid_call_stops_after_one_retry(self):
+        with self.assertRaises(InvalidToolCallError):
+            self.execute(InvalidToolCallError("first"), InvalidToolCallError("second"))
+        self.assertEqual(self.model.respond.call_count, 2)
+        self.write.assert_not_called()
 
     def test_mixed_response_discards_text_then_saves_one_targeted_edit(self):
         answer = self.execute(interrupted("secret fragment"), operation(self.edit), self.done, steps=3)

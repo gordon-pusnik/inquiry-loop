@@ -79,12 +79,19 @@ class ToolRecovery:
         if self.completed:
             self.active = True
 
-    def prompt(self, messages, *, long_response=False):
+    def prompt(self, messages, *, long_response=False, malformed=False):
         self.check_outcome()
         self.active = True
         # Replace only the working system message. Preserve tool pairs and native replay items.
         system = messages[0]
         instruction = _LONG_RESPONSE_INSTRUCTION if long_response else _INSTRUCTION
+        if malformed:
+            instruction = (
+                "The server rejected the previous tool call. Nothing from that batch ran. "
+                "Use the existing results. Do not repeat completed commands, writes or deletions. "
+                "Return one declared tool with a valid JSON argument object and properly escaped strings. "
+                "Prefer a short targeted write_file edit with old_text. Otherwise answer from the evidence."
+            )
         return [{**system, "content": system["content"] + "\n" + instruction}, *messages[1:]]
 
     def validate(self, response, tools):

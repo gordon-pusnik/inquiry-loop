@@ -80,7 +80,18 @@ class MoeModel(LocalChatModel):
             selected = next(row for row in rows if getattr(row, "id", None) == self.model)
             self.supports_user_images = _advertises_images(selected)
             context = getattr(selected, "context_length", None)
-            self.max_context_tokens = context if type(context) is int and context > 0 else None
+            advertised_context = context if type(context) is int and context > 0 else None
+            configured_context = os.getenv("MOE_CONTEXT_SIZE")
+            if configured_context is not None and configured_context.strip():
+                try:
+                    configured_context = int(configured_context)
+                except ValueError as exc:
+                    raise ValueError("MOE_CONTEXT_SIZE must be a positive integer.") from exc
+                if configured_context < 1:
+                    raise ValueError("MOE_CONTEXT_SIZE must be a positive integer.")
+                self.max_context_tokens = configured_context
+            else:
+                self.max_context_tokens = advertised_context
         except Exception:
             self.close()
             raise

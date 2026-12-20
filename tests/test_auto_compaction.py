@@ -30,6 +30,172 @@ def prepare(messages, **options):
             INQUIRY_COMPACT_KEEP_TURNS="1", INQUIRY_HISTORY_PREVIEW_CHARS="1024",
             INQUIRY_OBSERVATION_PREVIEW_CHARS="1024")
 class AutoCompactionTests(unittest.TestCase):
+    @patch.dict(os.environ, INQUIRY_CONTEXT_LIMIT="8000", INQUIRY_ACTIVE_COMPACT_THRESHOLD="0.55",
+                INQUIRY_ACTIVE_COMPACT_TARGET="0.40", INQUIRY_ACTIVE_KEEP_READS="2",
+                INQUIRY_ACTIVE_PREVIEW_CHARS="300")
+    def test_active_settings_and_statistics(self):
+        messages = transcript(0)
+        for path in ("a", "b", "c"):
+            messages.extend([
+                {"role":"assistant", "tool_calls":[{"id":path, "function":{
+                    "name":"read_file", "arguments":json.dumps({"path":path})}}]},
+                {"role":"tool", "tool_call_id":path,
+                 "content":json.dumps({"path":path, "content":path * 5000})}])
+        prompt, info = prepare(messages)
+        self.assertEqual(info["target"], 3200)
+        self.assertEqual(info["threshold"], 0.55)
+        self.assertEqual(prompt[-4:], messages[-4:])
+        self.assertEqual(len(json.loads(prompt[3]["content"])["partial_preview"]["first"]), 150)
+        metrics = RequestMetrics()
+        metrics.record_attempt(SimpleNamespace(), {}, messages, prompt, preflight=info)
+        stats = metrics.attempts[-1]
+        self.assertEqual(stats["active_reads_compacted"], 1)
+        self.assertEqual(stats["older_observations_compacted"], 0)
+        self.assertEqual(stats["estimated_active_tokens_saved"], stats["estimated_tokens_saved"])
+        self.assertIn("active reads compacted 1", metrics.token_summary())
+        self.assertNotIn("aaaaa", str(metrics.as_dict()))
+        with patch.dict(os.environ, INQUIRY_ACTIVE_PREVIEW_CHARS="0"):
+            self.assertEqual(prepare(messages)[0], messages)
+            with patch.dict(os.environ, INQUIRY_CONTEXT_LIMIT="1400"):
+                history = transcript()
+                self.assertNotEqual(prepare(history + messages[2:])[0][:len(history)], history)
+        for key, value in (("KEEP_READS","0"), ("COMPACT_TARGET","0.7"), ("PREVIEW_CHARS","bad")):
+            with patch.dict(os.environ, {"INQUIRY_ACTIVE_" + key:value}):
+                self.assertIn("skipped", prepare(messages)[1])
+
+    def test_overflow_tightens_active_reads_with_one_retry(self):
+        messages = transcript(0)
+        for path in ("a", "b"):
+            messages.extend([
+                {"role":"assistant", "tool_calls":[{"id":path, "function":{
+                    "name":"read_file", "arguments":json.dumps({"path":path})}}]},
+                {"role":"tool", "tool_call_id":path,
+                 "content":json.dumps({"path":path, "content":path * 5000})}])
+        saved = copy.deepcopy(messages)
+        for window, cap in [(6000, 512), (1400, 128)]:
+            events = []
+            context = RunContext(budget=TokenBudget(), emit=lambda k, v: events.append((k,v)))
+            metrics = RequestMetrics(warn=Mock())
+            error = ModelTokenLimitError("overflow", cause="context", prompt_tokens=6200,
+                                         context_size=window, max_tokens=200)
+            model = SimpleNamespace(respond=Mock(side_effect=[error, ModelResponse([], "ok")]))
+            with patch.dict(os.environ, INQUIRY_CONTEXT_LIMIT=str(window)):
+                context.respond(model, messages, metrics=metrics)
+            first, retry = [c.args[0] for c in model.respond.call_args_list]
+            self.assertLess(estimate_prompt(retry, model, True), estimate_prompt(first, model, True))
+            self.assertEqual(len(json.loads(retry[3]["content"])["partial_preview"]["first"]), cap//2)
+            self.assertEqual(retry[-2:], saved[-2:])
+            self.assertEqual(messages, saved)
+            self.assertEqual((metrics.recoveries, context.recovery_calls), (1,1))
+            self.assertEqual(events[0][1]["read_preview_chars"], cap)
+            self.assertEqual(context.prepare_prompt(model, messages, True, False, {})[0], retry)
+
+        for settings, batch in [({"INQUIRY_AUTO_COMPACT":"false"}, messages),
+                                ({"INQUIRY_OBSERVATION_PREVIEW_CHARS":"0"}, messages),
+                                ({}, messages[:-2])]:
+            model = SimpleNamespace(respond=Mock(side_effect=error))
+            with patch.dict(os.environ, settings), self.assertRaises(ModelTokenLimitError):
+                RunContext(budget=TokenBudget()).respond(model, batch)
+            self.assertEqual(model.respond.call_count, 1)
+
+    @patch.dict(os.environ, INQUIRY_MODEL_SUMMARIES="true", INQUIRY_SUMMARY_MAX_TOKENS="128")
+    def test_working_note_is_scoped_to_compacted_page_and_step_budget(self):
+        from inquiry_loop.agent import run_agent
+
+        def read(path):
+            return ModelResponse([{"id": path, "function": {"name": "read_file",
+                                  "arguments": json.dumps({"path": path})}}], "")
+
+        for steps, note in [(5, ModelResponse([], "Parser lacks validation.")),
+                            (5, read("unexpected")), (5, RuntimeError("offline")), (4, None)]:
+            with self.subTest(steps=steps, note=note):
+                responses = [read("a"), read("b")]
+                if note is not None:
+                    responses.append(note)
+                responses.extend([read("c"), ModelResponse([], "Done.")])
+                model = SimpleNamespace(respond=Mock(side_effect=responses))
+                reader = Mock(side_effect=lambda path: {"path":path, "content":path * 5000})
+                context = RunContext()
+                metrics = RequestMetrics(warn=Mock())
+                run_agent("Review parser", model, max_steps=steps, tools={"read_file":reader},
+                          metrics=metrics, context=context, verbose=False)
+                self.assertEqual(reader.call_count, 3)
+                self.assertEqual(model.respond.call_count, steps)
+                self.assertEqual(metrics.calls, steps)
+                if note is not None:
+                    self.assertIn("Working notes · 1 generated" if isinstance(note, ModelResponse) and not note.tool_calls
+                                  else "Working notes · 0 generated, 1 fallback", metrics.token_summary())
+                if note is not None:
+                    call = model.respond.call_args_list[2]
+                    self.assertEqual(call.kwargs, {"allow_tools":False, "output_limit":128})
+                    self.assertEqual(json.loads(call.args[0][1]["content"])["source"], "a"*5000)
+                for call in model.respond.call_args_list[-2:]:
+                    page = json.loads(next(m["content"] for m in call.args[0] if m["role"] == "tool"))
+                    self.assertIn("partial_preview", page)
+                    self.assertEqual("Parser lacks validation." in str(page),
+                                     isinstance(note, ModelResponse) and not note.tool_calls)
+                self.assertNotIn("Parser lacks validation.", str(context.messages))
+                self.assertIn("a"*5000, str(context.messages))
+
+    def test_active_reads_under_pressure(self):
+        messages = transcript(0)
+        for name in ("first", "second", "last"):
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{"id": name, "function": {
+                    "name": "read_file", "arguments": json.dumps({"path": name})}}]},
+                {"role": "tool", "tool_call_id": name, "content": json.dumps({
+                    "path": name, "offset": 100, "next_offset": 5100, "content": name[0] * 5000})}])
+        saved = copy.deepcopy(messages)
+        selection = {}
+        prompt, info = prepare_prompt(messages, None, allow_tools=True, continuation=False, selection=selection)
+        self.assertLess(info["estimated_after"], info["estimated_before"])
+        self.assertEqual(messages, saved)
+        self.assertEqual(prompt[-2:], messages[-2:])
+        for i in (3, 5):
+            preview = json.loads(prompt[i]["content"])
+            self.assertEqual(preview["next_offset"], 5100)
+            self.assertEqual(preview["partial_preview"]["omitted_characters"], 3976)
+            self.assertEqual(prompt[i]["tool_call_id"], messages[i]["tool_call_id"])
+        retry, _ = prepare_prompt(messages + [{"role":"assistant"}, {"role":"user"}], None,
+                                  allow_tools=False, continuation=True, selection=selection)
+        self.assertEqual(retry[:-2], prompt)
+        for settings in ({"INQUIRY_AUTO_COMPACT":"false"}, {"INQUIRY_CONTEXT_LIMIT":"32768"},
+                         {"INQUIRY_OBSERVATION_PREVIEW_CHARS":"0"}):
+            with patch.dict(os.environ, settings):
+                self.assertEqual(prepare(messages)[0], saved)
+        messages[2]["_replay_items"] = [{"type":"function_call", "call_id":"first"}]
+        messages[5]["content"] = json.dumps({"error":"failed", "content":"x"*5000, "path":"second"})
+        self.assertEqual(prepare(messages)[0], messages)
+
+    def test_actual_count_triggers_earlier_compaction_only_in_same_request(self):
+        messages = transcript(2)
+        raw = estimate_prompt(messages, None, True)
+        model = SimpleNamespace(respond=Mock(return_value=ModelResponse([], "ok", {"prompt_tokens": raw * 2})))
+        context = RunContext()
+        context.respond(model, messages)
+        self.assertEqual(model.respond.call_args.args[0], messages)
+        metrics = RequestMetrics()
+        context.respond(model, messages, metrics=metrics)
+        self.assertEqual(metrics.attempts[-1]["auto_compaction"]["estimated_before"], raw * 2)
+        self.assertNotEqual(model.respond.call_args.args[0], messages)
+        context.respond(model, messages, allow_tools=False)
+        self.assertEqual(model.respond.call_args.args[0], messages)
+        RunContext().respond(model, messages)
+        self.assertEqual(model.respond.call_args.args[0], messages)
+
+    def test_calibration_uses_raw_cost_and_ignores_unmatched_counts(self):
+        from inquiry_loop.auto_compaction import observe_prompt
+        messages = transcript(2)
+        raw = estimate_prompt(messages, None, True)
+        samples = {}
+        for count in (raw * 8, raw * 2, None, -1, True):
+            observe_prompt(samples, messages, None, True, {"prompt_tokens": count})
+            self.assertEqual(samples[id(None), True], 2)
+        observe_prompt(samples, messages, None, True, {"prompt_tokens": raw, "history_turns_omitted": 1})
+        self.assertEqual(samples[id(None), True], 2)
+        observe_prompt(samples, messages, None, True, {"prompt_tokens": raw // 2})
+        self.assertEqual(samples[id(None), True], 1)
+
     def test_pressure_reduces_only_older_answers_without_changing_source(self):
         messages = transcript()
         saved = copy.deepcopy(messages)

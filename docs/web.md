@@ -33,7 +33,7 @@ Separately, in Code mode, enable **Show tool calls** and expand a successful `re
 
 Build the [development image](cli.md#compile-and-run-workspace-code), set `INQUIRY_DEV_IMAGE=inquiry-loop-dev:local` in Inquiry Loop’s `.env`, and restart with `--workspace /path/to/project` to enable Python, C/C++, Rust, Cargo, Go, and Make in Code mode. Without a workspace the default stays disabled. Use `--dev-image NAME` to override the default or `--no-dev-image` to disable it for one launch. Check **Development tools** in the status panel or enter `/status` to see the configured image. Commands run in an offline scratch copy. **Stop** cancels the active command and cleans up its container. [Run Inquiry Loop tests from the browser](#run-inquiry-loop-tests-from-the-browser).
 
-- **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Browser Git supports inspection through `status`, `log`, `diff`, and `show`, with a limited set of options. To inspect specific files, use `git diff -- FILE` or `git diff HEAD -- FILE` and quote paths containing spaces. Code file access stays in the configured workspace and excludes application configuration, session storage, and Git metadata.
+- **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Targeted edits require one exact match and different replacement text. Code mode blocks repeated unchanged edits within the request. **File inspection was partial** means the agent did not read a complete version during this request. **Modified after inspection** means it read an earlier version in full and then edited the file. Reading the entire latest version clears the notice. Browser Git supports inspection through `status`, `log`, `diff`, and `show`, with a limited set of options. To inspect specific files, use `git diff -- FILE` or `git diff HEAD -- FILE` and quote paths containing spaces. Code file access stays in the configured workspace and excludes application configuration, session storage, and Git metadata.
 
   Code uses the same per-request step budget as the CLI. Set `INQUIRY_MAX_STEPS=24` in Inquiry Loop’s `.env` and restart the web server, or pass `--max-steps 24` for that launch. The final response counts toward this budget.
 
@@ -62,7 +62,7 @@ In Code mode, a [tool recovery notice](cli.md#interrupted-tool-calls) appears wh
 
 The activity area shows the latest attempt’s token counts, output cap, context size, utilization and remaining space when available. [Context monitoring](cli.md#context-monitoring) flags high usage at 80% by default, including before tool follow-ups. Set `INQUIRY_CONTEXT_LIMIT` to monitor a specific budget when the backend window is unknown. This setting does not change the server window or compact history. It also reports retries and omitted turns. A warning appears when a full response would exceed the remaining space. Token-limit notices identify an output or context limit when the backend provides enough evidence. Missing values appear as **unknown**. Notices remain visible with **Show tool calls** unchecked. Tracing saves the counts and classifications in a `model_token_limit` event without partial content.
 
-To compact [duplicate tool results](cli.md#duplicate-tool-results), [large completed writes](cli.md#completed-file-writes) and [older tool observations](cli.md#older-tool-observations), set `INQUIRY_CONTEXT_COMPACTION=true` and restart the server. Activity shows a [prompt breakdown](cli.md#prompt-breakdown) with separate estimates for prior history, the current request, tool arguments, observations and instructions. The summary ranks argument usage by tool even with compaction off. With compaction enabled, Activity reports the number of duplicates, writes and older observations compacted. The savings from older observations are included in the overall estimate. Only completed earlier requests qualify for historical previews. Set `INQUIRY_OBSERVATION_PREVIEW_CHARS=0` and restart to turn off just those previews. Original results remain visible with **Show tool calls** enabled and stay in saved history. Repeated high-usage warnings are grouped within a request, and an identical final token-limit summary appears once.
+To compact [duplicate tool results](cli.md#duplicate-tool-results), [large completed writes](cli.md#completed-file-writes) and [older tool observations](cli.md#older-tool-observations), set `INQUIRY_CONTEXT_COMPACTION=true` and restart the server. Activity shows a [prompt breakdown](cli.md#prompt-breakdown) with separate estimates for prior history, the current request, tool arguments, observations and instructions. The summary ranks argument usage by tool even with compaction off. With compaction enabled, Activity reports the number of duplicates, writes and older observations compacted. The savings from older observations are included in the overall estimate. With automatic compaction enabled, earlier file reads in the active request can also become previews under pressure. The newest read stays intact. With model summaries enabled, Activity announces when Code mode prepares a [working note](cli.md#automatic-context-compaction) for an earlier page. Each note uses one model step with tools disabled. The [active file read settings](cli.md#active-file-read-settings) control the trigger, target, protected reads and preview size. Activity reports active reads compacted, estimated savings and working note counts. On a [context overflow retry](cli.md#context-overflow-retry), Activity shows the tighter file preview limit when one is selected. Set `INQUIRY_OBSERVATION_PREVIEW_CHARS=0` and restart to turn off just those previews. Original results remain visible with **Show tool calls** enabled and stay in saved history. Repeated high-usage warnings are grouped within a request, and an identical final token-limit summary appears once.
 
 With the same compaction setting, [earlier conversation history](cli.md#earlier-conversation-history) can use labeled excerpts of long assistant replies in Chat and Code. The latest four completed turns of dialogue and all user messages are protected from excerpting by default. Activity shows **history turns compacted** and estimated savings when this happens. The full replies remain visible in the conversation. Set `INQUIRY_HISTORY_PREVIEW_CHARS=0` and restart to disable just answer excerpts.
 
@@ -104,6 +104,8 @@ python3 -m inquiry_loop.web --workspace . --dev-image inquiry-loop-dev:local
 
 The final `.` gives Docker access to both requirements files. The build needs network access to install the web and base dependencies, Git and Node.js. Rebuild after changing requirements. The offline runner does not use the web server's Python environment.
 
+Code mode directs Python scripts, tests and builds to `run_workspace`. The host `run_shell` tool rejects these commands and indicates whether development tools are available.
+
 Select a tool-capable model (not the scripted stub), switch to **Code**, enable **Show tool calls**, and send: “Use run_workspace to run `python3 -m unittest discover` from the workspace root and report the exit code and test summary.” Expand the tool result to see the summary on stderr. Avoid `-v` for the full suite: the runner stops commands that exceed 8,000 bytes on either output stream. If needed, run a single module such as `python3 -m unittest tests.test_web`.
 
 ## State and access
@@ -134,7 +136,11 @@ Run one web process on the inference Mac. Use its LAN address on every device, i
 
 All browsers share the model and workspace. Dashboard polling can continue during generation. A second command receives HTTP 409 until the first finishes. The dashboard has no separate admin or read-only login. Anyone with the password can also open chat and issue commands.
 
+When automatic compaction is enabled, Activity shows a calibration multiplier when earlier backend counts in the same request raise the prompt estimate. See [automatic context compaction](cli.md#automatic-context-compaction).
+
 ## MoE Engine
+
+If MoE rejects malformed tool arguments, Code mode can [request a corrected call](cli.md#context-overflow-retry). Activity announces the retry when recovery and step budgets permit it.
 
 For the M20.8 or M20.9 gateway, start `sh start_m209.sh` for M20.9 or `sh start_m208.sh` for M20.8 in moe-profiler
 with the other engine stopped. Use **List models** or `/models moe`.
@@ -152,8 +158,10 @@ For the single-model server, use the following setup.
 Start the standalone server in moe-profiler with `python3 server_m10.py --mac-sensors`.
 Select **MoE Engine** in the model library and use **Load default** or
 **List models**. You can also start with `python3 -m inquiry_loop.web --llm moe`.
-[Separate configuration and CLI commands](cli.md#moe-engine) use MOE_BASE_URL
-and MOE_MODEL. No Strata configuration changes are needed.
+[Separate configuration and CLI commands](cli.md#moe-engine) use MOE_BASE_URL,
+MOE_MODEL and the optional MOE_CONTEXT_SIZE client-side context budget. The
+override does not resize the separately running MoE server. No Strata
+configuration changes are needed.
 
 Open **Dashboard** to see live prompt progress, speed, context, resident
 experts by precision, GPU readings, RAM, disk activity, process and MLX

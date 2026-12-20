@@ -12,7 +12,7 @@ from inquiry_loop import agent, cli
 from inquiry_loop.cancellation import RequestCancelled
 from inquiry_loop.development import DevelopmentRunner, _workspace_archive, configured_image
 from inquiry_loop.response_types import ModelResponse
-from inquiry_loop.web.workspace import run_development_agent
+from inquiry_loop.web.workspace import run_development_agent, workspace_tools
 
 
 class DevelopmentTests(unittest.TestCase):
@@ -54,6 +54,18 @@ class DevelopmentTests(unittest.TestCase):
         self.assertEqual(runner.call_args.args[1], "rust:local")
         runner.return_value.run.assert_called_once_with(program="rustc", args=["--version"])
         self.assertIn("run_workspace", model.respond.call_args.args[0][0]["content"])
+
+    def test_python_execution_guidance_depends_on_available_tools(self):
+        tools = workspace_tools(self.root)
+        with patch.object(agent, "run_shell") as host:
+            with self.assertRaisesRegex(ValueError, "Development tools are disabled"):
+                tools["run_shell"]("python3 python/core/core.py")
+            tools["run_workspace"] = Mock()
+            for cmd in ("python3 python/core/core.py", "python3 -m unittest", "cargo test", "./hello"):
+                with self.assertRaisesRegex(ValueError, "Use run_workspace"):
+                    tools["run_shell"](cmd)
+            host.assert_not_called()
+            tools["run_workspace"].assert_not_called()
 
     def test_image_flags_override_environment(self):
         for flags, status in [(["--dev-image", "override"], "Enabled for Code (override)"),
@@ -126,6 +138,7 @@ class DevelopmentTests(unittest.TestCase):
                                                    image="dev-image", verbose=False), "Done.")
         self.assertEqual((self.root / "hello.py").read_text(), 'print("hello")\n')
         runner.run.assert_called_once_with(program="python3", args=["hello.py"])
+        self.assertIn("run_workspace for Python scripts, tests", model.respond.call_args.args[0][0]["content"])
         runner.close.assert_called_once()
         self.assertIn("hello", model.respond.call_args.args[0][-1]["content"])
         self.assertIn("error", agent.run_shell("python3 hello.py"))

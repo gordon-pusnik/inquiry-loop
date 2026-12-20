@@ -53,7 +53,7 @@ The call identifier and original tool result remain paired. Failed, ambiguous, s
 
 ### Older tool observations
 
-With `INQUIRY_CONTEXT_COMPACTION=true`, Code mode can shorten large results from **completed earlier requests** in a saved session. The current request keeps its unique observations through tool follow-ups and answer continuations. A fresh session has no older results to shorten.
+With `INQUIRY_CONTEXT_COMPACTION=true`, Code mode can shorten large results from **completed earlier requests** in a saved session. Ordinary compaction keeps unique observations from the current request. Automatic compaction can also shorten earlier file reads within that request.
 
 - File reads and successful shell or workspace commands retain the first and last 512 characters of file text or standard output by default when the field exceeds 2,048 characters. Paths, paging information, exit status and standard error stay available.
 - Directory listings and file searches larger than 2,048 serialized characters with more than four items keep the first two and last two items. A preview is used only when shorter than the original.
@@ -94,6 +94,8 @@ Each request can spend **one step** from `--max-steps` on a tool-free summary, l
 
 ### Automatic context compaction
 
+During a request, Inquiry Loop compares the backend's latest usable prompt count with the original text estimate for that same prompt. If the estimate was low, later steps use the observed ratio, capped at twice the text estimate. The CLI and web show this adjustment as `calibrated ×1.38`, for example. Each model and tool mode is tracked separately. Calibration resets with each new request. Calibration affects compaction planning only.
+
 To tighten older excerpts when a prompt approaches the monitoring limit, add these settings to `.env` and restart. The following example uses a 32,768-token monitoring budget for a smaller machine.
 
 ```dotenv
@@ -107,11 +109,36 @@ INQUIRY_COMPACT_KEEP_TURNS=4
 
 Before inference, the optional pass checks the prompt **after** ordinary compaction. In this example it starts at 26,215 estimated prompt tokens and aims for 16,384. It uses the smaller of a configured limit and a known backend window. You can raise the configured value on larger machines, or omit it for a backend that reports its window before inference. For Strata, set a monitoring limit when the window is unknown. This feature does not change the server window, output allowance or recovery settings.
 
-The pass works oldest first, stopping when the target is met. It tightens eligible answer excerpts to at most 512 and then 256 characters, and older text observations to 256 and then 128 characters. Smaller configured previews stay small. It respects disabled preview types. The newest four completed turns are protected from this extra pass by default. All user messages, active work, native replay items and call/result pairs remain intact. Answer continuations reuse the selected excerpts. The original session stays in SQLite. No extra model call is needed.
+The pass works oldest first, stopping when the target is met. It tightens eligible answer excerpts to at most 512 and then 256 characters, and older text observations to 256 and then 128 characters. Smaller configured previews stay small. It respects disabled preview types. The newest four completed turns are protected from this extra pass by default. If the estimate still exceeds the target, the pass shortens large, successful `read_file` results from the current request, oldest first. It keeps the newest read intact. Previews retain the path, page offsets, beginning and end, and tell the model how to reread omitted details. Set `INQUIRY_OBSERVATION_PREVIEW_CHARS=0` to disable observation previews. All user messages, native replay items and call/result pairs remain intact. Answer continuations reuse the selected excerpts. The original session stays in SQLite. The preview pass itself runs locally.
+
+With `INQUIRY_MODEL_SUMMARIES=true`, Code mode can also prepare a short working note for an earlier file page selected for compaction. It sends the task excerpt and one page to the active model with tools disabled. Each note uses one model step, at most one per Code iteration, leaving room for the ordinary response and a final answer. The output cap is `INQUIRY_SUMMARY_MAX_TOKENS` (default 192). Notes reuse space in the preview, stay in memory for this request only and describe the file at read time. They may miss details or become stale after edits. Failed or oversized notes fall back to ordinary previews. Disable model summaries to use previews alone.
 
 The CLI and web Activity show estimated prompt size before and after this pass. Planning uses roughly three characters per token plus six tokens per message and available tool schemas. This allows more room for code than the four-character text breakdown below. It excludes image bytes, opaque replay data and future output. The backend’s reported counts can differ. The combined text savings already include the shortened excerpts.
 
 **Above target** means the pass ran out of eligible reductions. The request proceeds with the existing backend limits and recovery policy. If the window is unknown or settings are invalid, the app reports why the extra pass was skipped. Use `0 < INQUIRY_COMPACT_TARGET < INQUIRY_COMPACT_THRESHOLD <= 1` and a nonnegative integer for recent turns. Set `INQUIRY_AUTO_COMPACT=false` to keep ordinary compaction alone.
+
+### Active file read settings
+
+These optional overrides apply to automatic compaction once a request has more file reads than the protected count. Restart after editing `.env`. The planner still tries older history first. The general high usage warning keeps its own threshold.
+
+| Setting | Default | Effect |
+|---|---|---|
+| `INQUIRY_ACTIVE_COMPACT_THRESHOLD` | General threshold (0.80) | Fraction of the monitoring limit that triggers compaction for these requests |
+| `INQUIRY_ACTIVE_COMPACT_TARGET` | General target (0.50) | Fraction to aim for after compaction |
+| `INQUIRY_ACTIVE_KEEP_READS` | 1 | Number of newest reads protected from previews, at least one |
+| `INQUIRY_ACTIVE_PREVIEW_CHARS` | Observation preview length (1024) | Characters retained across both ends of each older page, at least two or zero to disable active previews only |
+
+Use a positive target below the threshold and a threshold no higher than 1. Invalid overrides skip the extra pass for affected requests. The global observation preview setting of zero disables all file previews. Short previews leave less room for working notes.
+
+The token summary separates active reads from historical observations. Savings are estimates for the latest prompt and are included once in the combined total. Working notes generated and fallbacks count attempts across the request. Notes used counts only those included in the latest prompt. After a tighter retry, the summary shows the preview cap. Saved session statistics retain these counts per attempt without copying file contents into metrics.
+
+### Context overflow retry
+
+Code mode also uses the shared recovery allowance when MoE or Strata rejects a generated tool call with HTTP 502 and code `invalid_tool_call`. With recovery enabled and room for a final answer, the agent requests one corrected operation using the existing observations. The rejected batch never runs. Other gateway errors do not trigger this retry.
+
+With automatic compaction and token recovery enabled, a confirmed context rejection before generation can trigger a tighter retry even with no previous turns to remove. Inquiry Loop first applies eligible history omissions. It then compares earlier file previews capped at 512, 256 and 128 characters locally, keeping the newest read, working notes and tool pairings. It picks the first reduction estimated to fit the prompt and reply, or the smallest available if none is predicted to fit. Counts are approximate, so a retry can still fail.
+
+The selected cap stays in effect for the rest of that request. The retry uses the existing shared recovery allowance and step budget. The app skips a file retry if the prompt cannot shrink. Set `INQUIRY_RECOVERY_CALLS=0` to disable shared retries or `INQUIRY_OBSERVATION_PREVIEW_CHARS=0` to disable file previews.
 
 ### Manual context compaction
 
@@ -200,9 +227,9 @@ These tools are available in Code mode, not Chat or Research:
 
 For images, `max_dimension` defaults to 1,024 pixels (range 64–4,096). With Pillow installed, larger images are resized proportionally. The tool returns metadata and base64 data; [backend support](limitations.md#image-input-by-backend) determines whether the agent forwards the image or just metadata to the model.
 
-Text file reads return a continuation offset for large files. The CLI reports partial inspection when the recorded reads leave gaps. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default Code budget is 16 model responses per request. The last response is reserved for the answer, which leaves up to 15 tool-enabled turns. Set `INQUIRY_MAX_STEPS=24` in Inquiry Loop’s `.env` and restart to allow up to 23 tool-enabled turns. Summary generation and recovery can use part of that budget. Use `--max-steps 24` for a one-launch override. The flag takes precedence over the exported environment variable, and the exported variable takes precedence over `.env`.
+Text file reads return a continuation offset for large files. **File inspection was partial** means the agent did not read a complete version during this request. **Modified after inspection** means it read an earlier version in full and then edited the file. Reading the entire latest version clears the notice. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default Code budget is 16 model responses per request. The last response is reserved for the answer, which leaves up to 15 tool-enabled turns. Set `INQUIRY_MAX_STEPS=24` in Inquiry Loop’s `.env` and restart to allow up to 23 tool-enabled turns. Summary generation and recovery can use part of that budget. Use `--max-steps 24` for a one-launch override. The flag takes precedence over the exported environment variable, and the exported variable takes precedence over `.env`.
 
-In `/code` mode, ask the agent to edit a file and save it. The `write_file` tool can replace one exact excerpt by supplying `old_text` and the replacement `content`. An absent or repeated excerpt leaves the file untouched. With only `path` and `content`, the tool saves a complete UTF-8 file.
+In `/code` mode, ask the agent to edit a file and save it. The `write_file` tool can replace one exact excerpt by supplying `old_text` and the replacement `content`. Missing or ambiguous excerpts and unchanged replacements leave the file untouched. The error identifies which condition occurred. Code mode blocks a repeated unchanged edit to the same path during the request. Follow-up prompts replace failed unchanged edits with correction guidance, except when a provider requires native replay. The original attempts remain in the trace. After three consecutive tool errors, the final explanation is retained and the run shows the tool error limit status. Prefer a short unique expression and use literal file text after JSON decoding. With only `path` and `content`, the tool saves a complete UTF-8 file.
 
 To remove a file in Code mode, ask `Delete tmp/old draft.txt`. The agent is instructed to use `delete_file` only on explicit requests. **Deletion is permanent and runs without a separate confirmation.** Each call takes one literal path relative to the CLI working directory or the web workspace. Even with `--dev-image`, deletion affects the host file and the next development command refreshes its copy.
 
@@ -415,6 +442,8 @@ INQUIRY_DEV_IMAGE=inquiry-loop-dev:local
 
 The CLI and web server check command-line options first, then the exported environment variable, then the checkout’s `.env`. A blank value disables the default. Use `--dev-image NAME` to select another image or `--no-dev-image` to disable development tools for one launch. The web server only applies the default with `--workspace`. The `/status` command reports the configuration. Docker starts the container on the first development command.
 
+For Python scripts and tests, use `run_workspace` with `program="python3"` and separate arguments such as `args=["python/core/core.py"]`. If the agent tries `run_shell`, the command is rejected and the error identifies the available execution tool.
+
 For Rust, try asking “Use run_workspace to run rustc --version and cargo --version.” The host `run_shell` tool does not accept either program.
 
 In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `go`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS. The runner uses an offline scratch copy and retains build outputs for the current request. Use `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Go and Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
@@ -557,8 +586,13 @@ MoE Engine has separate settings. MOE_BASE_URL defaults to
 http://127.0.0.1:8091/v1. Set MOE_MODEL to override single-model discovery.
 MOE_TIMEOUT defaults to 600 seconds and MOE_MAX_TOKENS to 8192. The CLI
 and web app share this per-reply ceiling. To change it, set MOE_MAX_TOKENS
-in .env and restart Inquiry Loop. The prompt and reply share the model's
-context window. If the engine rejects the requested reservation before
+in .env and restart Inquiry Loop. By default, context size comes from the
+selected model's `context_length` in the MoE server's model listing. Set
+MOE_CONTEXT_SIZE to a positive integer to override the context budget Inquiry
+Loop uses for monitoring and request planning. This client setting does not
+resize the separately running MoE server; keep it at or below the server's
+actual context size. The prompt and reply share the model's context window.
+If the engine rejects the requested reservation before
 generation and reports exact token counts, the client tries once more
 with the remaining space. For a 32,768-token window and a 25,364-token
 prompt, that allows up to 7,404 reply tokens. This adjustment keeps the

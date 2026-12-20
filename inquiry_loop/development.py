@@ -17,7 +17,7 @@ DEVELOPMENT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "run_workspace",
-        "description": "Run python3, gcc, g++, rustc, cargo, go, make, or a built executable such as ./hello "
+        "description": "Run Python scripts and tests with python3, or use cc, c++, gcc, g++, rustc, cargo, go, make, or a built executable such as ./hello "
                        "inside an offline workspace copy. Pass arguments individually. Build outputs remain "
                        "available inside this request. Use write_file to save source edits.",
         "parameters": {

@@ -6,7 +6,7 @@ import time
 from typing import Callable
 
 from inquiry_loop.answer_recovery import AnswerRecovery
-from inquiry_loop.auto_compaction import prepare_prompt
+from inquiry_loop.auto_compaction import estimate_prompt, observe_prompt, prepare_prompt
 from inquiry_loop.cancellation import Cancellation
 from inquiry_loop.token_budget import TokenBudget, configured_budget, prior_turns, omit_turns
 
@@ -38,6 +38,10 @@ def reasoning_usage(usage):
 
 class EmptyModelResponse(ValueError):
     """The backend completed without returning usable answer text."""
+
+
+class InvalidToolCallError(RuntimeError):
+    """The provider rejected the generated tool batch before dispatch."""
 
 
 class ModelTokenLimitError(ValueError):
@@ -159,6 +163,42 @@ class RunContext:
     manual_keep: int | None = None
     summaries: dict[int, str] = field(default_factory=dict, repr=False)
     _prompt_summaries: dict[int, str] = field(default_factory=dict, init=False, repr=False)
+    _prompt_samples: dict = field(default_factory=dict, init=False, repr=False)
+
+    working_notes: dict[int, str | None] = field(default_factory=dict, init=False, repr=False)
+
+    _read_cap: int | None = field(default=None, init=False, repr=False)
+
+    def prepare_prompt(self, model, messages, allow_tools, continuation, selection, *, read_cap=None):
+        return prepare_prompt(messages, model, allow_tools=allow_tools, samples=self._prompt_samples,
+                              continuation=continuation, selection=selection, manual_keep=self.manual_keep,
+                              summaries=self._prompt_summaries, working_notes=self.working_notes,
+                              read_cap=read_cap or self._read_cap)
+
+    def _overflow_cap(self, model, messages, prompt, allow_tools, counts):
+        """Plan increasingly short previews locally before spending one retry."""
+        baseline = estimate_prompt(prompt, model, allow_tools)
+        actual = counts.get("prompt_tokens")
+        window = counts.get("context_size") or getattr(model, "max_context_tokens", None)
+        reserve = counts.get("max_tokens") or 0
+        chosen = None
+        best = baseline
+        for cap in (512, 256, 128):
+            selection = {}
+            trial, report = self.prepare_prompt(model, messages, allow_tools, False, selection, read_cap=cap)
+            if not report or "skipped" in report:
+                break
+            if not any(original["role"] == "tool" for original, _ in selection.values()):
+                continue
+            size = estimate_prompt(trial, model, allow_tools)
+            if size >= best:
+                continue
+            best, chosen = size, report["retry_preview_chars"]
+            if actual and type(window) is int and baseline:
+                predicted = max(report["estimated_after"], actual * size / baseline)
+                if predicted + reserve + self.budget.margin <= window:
+                    break
+        return chosen
 
     def check_cancelled(self):
         if self.cancellation is not None:
@@ -237,15 +277,15 @@ class RunContext:
         previously_trimmed = 0
         while True:
             self.check_cancelled()
-            prompt, preflight = prepare_prompt(messages, model, allow_tools=options.get("allow_tools", True),
-                                                continuation=continuation, selection=selection,
-                                                manual_keep=self.manual_keep, summaries=self._prompt_summaries)
+            allow_tools = options.get("allow_tools", True)
+            prompt, preflight = self.prepare_prompt(model, messages, allow_tools, continuation, selection)
             if preflight and metrics is not None:
                 metrics.notify_preflight(preflight)
             self.check_cancelled()
             try:
                 response = model.respond(prompt, **options)
             except ModelTokenLimitError as exc:
+                observe_prompt(self._prompt_samples, prompt, model, allow_tools, exc.diagnostic())
                 diagnostic = {**exc.diagnostic(), **omitted}
                 if metrics is not None:
                     metrics.record_attempt(model, diagnostic, messages, prompt,
@@ -260,6 +300,15 @@ class RunContext:
                              and (deadline is None or time.monotonic() < deadline))
                 # Local tokenizers have already tried the shortest safe prompt.
                 turns = prior_turns(messages) if can_retry and exc.cause == "context" and not exc.budget_stats else 0
+                read_cap = None
+                if (can_retry and exc.cause == "context" and not exc.length_stop
+                        and exc.response_kind == "unknown" and not exc.token_usage["completion_tokens"]):
+                    # Compare against the same history prefix even if the backend trimmed it internally.
+                    removed = turns or exc.budget_stats.get("history_turns_omitted", 0)
+                    read_cap = self._overflow_cap(model, omit_turns(messages, removed),
+                                                  omit_turns(prompt, removed), allow_tools, exc.token_usage)
+                    if read_cap:
+                        turns = removed
                 # A replacement operation needs one more step afterwards for the final answer.
                 if (interrupted or long_code_response) and can_retry and final_instruction is None and (exc.length_stop or turns):
                     # Retry from the last valid transcript. Never copy any part of the failed batch.
@@ -269,10 +318,15 @@ class RunContext:
                     if "token_budget" in options:
                         options["token_budget"] = replace(self.budget, preserve_history=True)
                     event = "tool_recovery"
-                elif turns and not interrupted:
+                elif (turns or read_cap) and not interrupted:
                     if tool_recovery:
                         tool_recovery.guard_context_retry()
-                    compact = omit_turns(messages, turns)
+                    compact = list(omit_turns(messages, turns))
+                    if read_cap:
+                        self._read_cap = read_cap
+                        diagnostic["read_preview_chars"] = read_cap
+                        if metrics is not None and metrics.warn:
+                            metrics.warn(f"Context limit reached. Retrying with earlier file previews capped at {read_cap} characters.")
                     event = "context_retry"
                 else:
                     self.emit("model_token_limit", diagnostic)
@@ -281,24 +335,43 @@ class RunContext:
                     omitted = dict(history_turns_omitted=turns, history_messages_omitted=len(messages) - len(compact))
                 if final_instruction:
                     compact.append(final_instruction)
-                self.emit(event, {**diagnostic, **omitted})
-                self.check_cancelled()
-                if deadline is not None:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        self.emit("model_token_limit", diagnostic)
-                        raise
-                    options["retry_timeout"] = remaining
-                self.recovery_calls += 1
+                rejection = exc
+            except InvalidToolCallError as exc:
                 if metrics is not None:
-                    metrics.recoveries += 1
-                messages = compact
-                continue
+                    metrics.record_attempt(model, omitted, messages, prompt, preflight=preflight)
+                    metrics.attempts[-1]["invalid_tool_call"] = True
+                self.check_cancelled()
+                if (not tool_recovery or not allow_tools or not retry_allowed or final_instruction is not None
+                        or not self.budget or self.recovery_calls >= self.budget.retries
+                        or (deadline is not None and time.monotonic() >= deadline)):
+                    raise
+                compact = tool_recovery.prompt(messages, malformed=True)
+                event = "tool_recovery"
+                diagnostic = {"cause": "invalid_tool_call"}
+                rejection = exc
+                if metrics is not None and metrics.warn:
+                    metrics.warn("The model returned an invalid tool call. Requesting one corrected operation.")
             except Exception:
                 if metrics is not None:
                     metrics.record_attempt(model, omitted, preflight=preflight)
                 raise
-            break
+            else:
+                break
+            self.emit(event, {**diagnostic, **omitted})
+            self.check_cancelled()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    if isinstance(rejection, ModelTokenLimitError):
+                        self.emit("model_token_limit", diagnostic)
+                    raise rejection
+                options["retry_timeout"] = remaining
+            self.recovery_calls += 1
+            if metrics is not None:
+                metrics.recoveries += 1
+            messages = compact
+        stats = response.stats if isinstance(response, ModelResponse) else getattr(model, "last_stats", None)
+        observe_prompt(self._prompt_samples, prompt, model, allow_tools, stats)
         if omitted:
             response = ModelResponse.coerce(response, getattr(model, "last_stats", None))
             response = replace(response, stats={**response.stats, **omitted})
