@@ -160,6 +160,8 @@ class RunContext:
 
     budget: TokenBudget | None = field(default_factory=configured_budget)
     recovery_calls: int = field(default=0, init=False)
+    malformed_calls: int = field(default=0, init=False)
+
     manual_keep: int | None = None
     summaries: dict[int, str] = field(default_factory=dict, repr=False)
     _prompt_summaries: dict[int, str] = field(default_factory=dict, init=False, repr=False)
@@ -200,6 +202,10 @@ class RunContext:
                     break
         return chosen
 
+    @property
+    def token_retries_used(self):
+        return self.recovery_calls - self.malformed_calls
+
     def check_cancelled(self):
         if self.cancellation is not None:
             self.cancellation.check()
@@ -207,6 +213,7 @@ class RunContext:
     def respond(self, model, messages, *, metrics=None, retry_allowed=True, final_instruction=None,
                 answer_mode=None, tool_recovery=None, **options):
         selection = {}
+        before = self.recovery_calls
         timeout = getattr(model, "recovery_timeout", None)
         deadline = time.monotonic() + timeout if self.budget and type(timeout) in (int, float) else None
         try:
@@ -224,7 +231,7 @@ class RunContext:
                                             "No tool calls from that response were executed. "
                                             "Completed edits remain in the workspace; continue from the last verified step.")
                 raise
-            if (not retry_allowed or self.recovery_calls >= self.budget.retries
+            if (not retry_allowed or self.recovery_calls != before or self.token_retries_used >= self.budget.retries
                     or deadline is not None and time.monotonic() >= deadline):
                 return self._incomplete(recovery.prefix)
             prompt = recovery.prompt(messages, exc)
@@ -294,8 +301,14 @@ class RunContext:
                 self.check_cancelled()
                 long_code_response = (tool_recovery and exc.length_stop and exc.response_kind == "text"
                                       and AnswerRecovery.plan(exc, "code") is None)
+                # Some gateways discard the entire response on length stops.
+                # After a successful edit, keep tools available to finish the task.
+                if (tool_recovery and exc.cause == "output"
+                        and exc.response_kind == "unknown" and exc.regenerable
+                        and any(key[0] in ("write_file", "edit_lines") for key in tool_recovery.completed)):
+                    long_code_response = True
                 interrupted = tool_recovery and exc.response_kind in ("tool_call", "mixed")
-                can_retry = (self.budget and retry_allowed and self.recovery_calls < self.budget.retries
+                can_retry = (self.budget and retry_allowed and self.token_retries_used < self.budget.retries
                              and (interrupted or long_code_response or exc.cause == "context")
                              and (deadline is None or time.monotonic() < deadline))
                 # Local tokenizers have already tried the shortest safe prompt.
@@ -342,21 +355,69 @@ class RunContext:
                     metrics.attempts[-1]["invalid_tool_call"] = True
                 self.check_cancelled()
                 if (not tool_recovery or not allow_tools or not retry_allowed or final_instruction is not None
-                        or not self.budget or self.recovery_calls >= self.budget.retries
+                        or not self.budget or self.malformed_calls >= self.budget.malformed_limit
                         or (deadline is not None and time.monotonic() >= deadline)):
                     raise
                 compact = tool_recovery.prompt(messages, malformed=True)
                 event = "tool_recovery"
                 diagnostic = {"cause": "invalid_tool_call"}
                 rejection = exc
-                if metrics is not None and metrics.warn:
-                    metrics.warn("The model returned an invalid tool call. Requesting one corrected operation.")
             except Exception:
                 if metrics is not None:
                     metrics.record_attempt(model, omitted, preflight=preflight)
                 raise
             else:
                 break
+            if event == "tool_recovery":
+                if (isinstance(rejection, InvalidToolCallError)
+                        and getattr(model, "inspect_after_write", False) is True):
+                    compact[0] = {**compact[0], "content": compact[0]["content"] + (
+                        " Your previous operation could not be parsed. Start smaller. "
+                        "Use exactly one tool call with this JSON shape: "
+                        '{"name":"read_file","arguments":{"path":"example.py"}}. '
+                        "Choose the actual tool and path from the task. Use an object for arguments. "
+                        "For a write, handle one file and one short runnable test or function, "
+                        "at most 25 lines. Escape newlines and quotes in JSON strings. "
+                        "Continue other files on later turns. Do not repeat a large response.")}
+                    diagnostic["short_operation"] = True
+                names = getattr(model, "first_tool_retry_names", ())
+                after_write = (isinstance(rejection, ModelTokenLimitError)
+                               and getattr(model, "inspect_after_write", False) is True
+                               and any(key[0] in ("write_file", "edit_lines") for key in tool_recovery.completed))
+                if after_write:
+                    names = ("list_dir", "read_file", "search_file")
+                elif not isinstance(rejection, InvalidToolCallError) or tool_recovery.call_ids:
+                    names = ()
+                if isinstance(names, tuple) and names:
+                    subset = [s for s in model.tool_schemas if s["function"]["name"] in names]
+                    if subset:
+                        # Share the connection, never change a concurrent session's tool list.
+                        model = copy.copy(model)
+                        model.tool_schemas = subset
+                        tool_recovery.retry_names = {s["function"]["name"] for s in subset}
+                        diagnostic["inspection_only"] = True
+                        if after_write:
+                            compact[0] = {**compact[0], "content": compact[0]["content"] +
+                                " For this retry use one smaller operation: inspect the next unfinished file "
+                                "or list its directory. Do not generate code. After inspection, make one "
+                                "short edit at a time and verify the result."}
+                # Explicit limits disable thinking on opted-in adapters for this attempt only.
+                if getattr(model, "retry_tool_without_thinking", False) is True:
+                    if options.get("output_limit") is None:
+                        options["output_limit"] = model.max_tokens
+                    diagnostic["thinking_disabled"] = True
+                if metrics is not None and metrics.warn:
+                    mode = " with thinking disabled" if diagnostic.get("thinking_disabled") else ""
+                    if isinstance(rejection, InvalidToolCallError):
+                        reason = "The model returned an invalid tool call."
+                        action = "a read-only inspection" if diagnostic.get("inspection_only") else "one corrected operation"
+                        if diagnostic.get("short_operation"):
+                            action = "one short corrected operation"
+                    else:
+                        reason = "Output limit reached."
+                        action = "a read-only inspection" if diagnostic.get("inspection_only") else "one smaller operation"
+                    metrics.warn(f"{reason} Requesting {action}{mode}.")
+                    diagnostic["notice_sent"] = True
             self.emit(event, {**diagnostic, **omitted})
             self.check_cancelled()
             if deadline is not None:
@@ -369,6 +430,10 @@ class RunContext:
             self.recovery_calls += 1
             if metrics is not None:
                 metrics.recoveries += 1
+            if isinstance(rejection, InvalidToolCallError):
+                self.malformed_calls += 1
+            # Never chain retries on a single failed step, even with larger allowances.
+            retry_allowed = False
             messages = compact
         stats = response.stats if isinstance(response, ModelResponse) else getattr(model, "last_stats", None)
         observe_prompt(self._prompt_samples, prompt, model, allow_tools, stats)

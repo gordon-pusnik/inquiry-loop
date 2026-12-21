@@ -38,10 +38,20 @@ class TokenBudget:
     margin: int = 8
     preserve_history: bool = False
     continuation: bool = False
+    malformed_retries: int = 1
+
+    @property
+    def malformed_limit(self):
+        # Preserve zero as the existing all-retries-off setting.
+        return self.malformed_retries if self.retries else 0
 
     def __post_init__(self):
-        if self.retries not in (0, 1) or self.margin < 0:
-            raise ValueError("INQUIRY_RECOVERY_CALLS must be 0 or 1 and INQUIRY_TOKEN_MARGIN must be nonnegative.")
+        for name, value in (("INQUIRY_RECOVERY_CALLS", self.retries),
+                            ("INQUIRY_MALFORMED_TOOL_RETRIES", self.malformed_retries)):
+            if type(value) is not int or not 0 <= value <= 3:
+                raise ValueError(f"{name} must be an integer from 0 to 3.")
+        if self.margin < 0:
+            raise ValueError("INQUIRY_TOKEN_MARGIN must be nonnegative.")
 
 
 def load_recovery_settings():
@@ -53,7 +63,7 @@ def load_recovery_settings():
     from dotenv import dotenv_values
 
     settings = dotenv_values(ENV_FILE)
-    for key in ("INQUIRY_TOKEN_RECOVERY", "INQUIRY_RECOVERY_CALLS", "INQUIRY_TOKEN_MARGIN",
+    for key in ("INQUIRY_MALFORMED_TOOL_RETRIES", "INQUIRY_TOKEN_RECOVERY", "INQUIRY_RECOVERY_CALLS", "INQUIRY_TOKEN_MARGIN",
                 "INQUIRY_CONTEXT_LIMIT", "INQUIRY_COMPACT_THRESHOLD", "INQUIRY_CONTEXT_COMPACTION",
                 "INQUIRY_OBSERVATION_PREVIEW_CHARS", "INQUIRY_COMPACT_KEEP_TURNS",
                 "INQUIRY_HISTORY_PREVIEW_CHARS", "INQUIRY_AUTO_COMPACT", "INQUIRY_COMPACT_TARGET",
@@ -72,7 +82,8 @@ def recovery_status():
         return {"label": "Invalid settings", "detail": str(error)}
     if budget is None:
         return {"label": "Off", "detail": "Set INQUIRY_TOKEN_RECOVERY=true and restart."}
-    allowance = "Up to 1 retry per request" if budget.retries else "No retries"
+    allowance = (f"Retries per request: {budget.retries} token, {budget.malformed_limit} malformed tool"
+                 if budget.retries else "No retries")
     return {"label": "On" if budget.retries else "Budget only",
             "detail": f"{allowance} · {budget.margin}-token local margin"}
 
@@ -88,8 +99,11 @@ def configured_budget():
         margin = int(os.environ.get("INQUIRY_TOKEN_MARGIN", "8"))
     except ValueError:
         raise ValueError("INQUIRY_RECOVERY_CALLS and INQUIRY_TOKEN_MARGIN must be integers.") from None
-    return TokenBudget(retries, margin)
-
+    try:
+        limit = int(os.getenv("INQUIRY_MALFORMED_TOOL_RETRIES", "1"))
+    except ValueError:
+        raise ValueError("INQUIRY_MALFORMED_TOOL_RETRIES must be an integer.") from None
+    return TokenBudget(retries, margin, malformed_retries=limit)
 
 def monitoring_settings(size):
     """Use the same effective window and threshold before and after inference."""

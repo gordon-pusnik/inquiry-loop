@@ -1,4 +1,4 @@
-from contextlib import redirect_stdout
+from contextlib import chdir, redirect_stdout
 import io
 import json
 import os
@@ -12,6 +12,45 @@ from inquiry_loop import agent
 
 
 class ToolTests(unittest.TestCase):
+    def test_missing_directory_is_not_created_as_placeholder_file(self):
+        from inquiry_loop.web.workspace import workspace_tools
+
+        def call(i, name, **args):
+            return ([{"id": str(i), "function": {"name": name, "arguments": json.dumps(args)}}], "")
+
+        for web in (False, True):
+            with self.subTest(web=web), tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+                tools = workspace_tools(Path(tmp)) if web else None
+                model = Mock()
+                model.respond.side_effect = [
+                    call(1, "list_dir", path="sample/testing"),
+                    call(2, "list_dir", path="."),
+                    call(3, "write_file", path="./sample/testing", content="# Testing directory"),
+                    call(4, "run_shell", command="mkdir -p sample/testing"),
+                    call(5, "write_file", path="sample/testing/test_manager.py", content="pass"),
+                    ([], "Done")]
+                context = agent.RunContext()
+                agent.run_agent("Add tests", model, tools=tools, context=context, verbose=False)
+                self.assertEqual(Path("sample/testing/test_manager.py").read_text(), "pass")
+                self.assertFalse(Path("-p").exists())
+                self.assertIn("mkdir -p sample/testing", str(context.messages))
+                self.assertIn("was requested as a directory", str(context.messages))
+
+    def test_parent_file_error_cannot_be_reported_as_success(self):
+        with tempfile.TemporaryDirectory() as tmp, chdir(tmp):
+            Path("testing").write_text("preserve")
+            model = Mock()
+            args = json.dumps({"path": "testing/test_manager.py", "content": "pass"})
+            model.respond.side_effect = [
+                *[([{"id": str(i), "function": {"name": "write_file", "arguments": args}}], "")
+                  for i in range(3)], ([], "Tests created.")]
+            context = agent.RunContext()
+            answer = agent.run_agent("Add tests", model, context=context, verbose=False)
+            self.assertEqual(context.status, agent.RunStatus.TOOL_ERROR_LIMIT)
+            self.assertIn("A parent path is a file", answer)
+            self.assertEqual(model.respond.call_count, 3)
+            self.assertEqual(Path("testing").read_text(), "preserve")
+
     def test_shell_syntax_is_literal(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory) / "marker"
@@ -117,6 +156,54 @@ class ToolTests(unittest.TestCase):
             self.assertEqual(result, "Edit failed.")
             self.assertIn("3 → 3.0", next(m["content"] for m in context.messages if m["role"] == "tool"))
             self.assertEqual(path.read_text(), "3 → 3.0")
+
+    def test_full_write_checks_disk_without_touching_identical_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test_math.py"
+            for value in ("", "é\n"):
+                agent.write_file(path, value)
+                before = path.stat().st_mtime_ns
+                with self.assertRaises(agent.UnchangedFileError):
+                    agent.write_file(path, value)
+                self.assertEqual(path.stat().st_mtime_ns, before)
+                path.write_text("external change")
+                agent.write_file(path, value)
+                self.assertEqual(path.read_text(), value)
+
+    def test_full_write_loop_stops_after_tests_pass(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "test_math.py"
+            def action(index, name, **args):
+                return ([{"id":str(index), "function":{"name":name, "arguments":json.dumps(args)}}], "")
+            def save(i):
+                return action(i, "write_file", path=str(path), content="test case")
+            model = Mock()
+            model.respond.side_effect = [save(1), action(2, "run_workspace", program="python3", args=["test_math.py"]),
+                                         save(3), save(4), save(5), ([], "Tests passed.")]
+            context = agent.RunContext()
+            runner = Mock(return_value={"exit_code":0, "stderr":"Ran 2 tests. OK"})
+            result = agent.run_agent("Test", model, max_steps=50, context=context, verbose=False,
+                                     tools={**agent.TOOLS, "run_workspace":runner})
+            self.assertEqual(result, "Tests passed.")
+            self.assertEqual(context.status, agent.RunStatus.TOOL_ERROR_LIMIT)
+            self.assertEqual(model.respond.call_count, 6)
+            self.assertIn("last workspace command exited successfully", model.respond.call_args_list[3].args[0][0]["content"])
+            self.assertEqual(path.read_text(), "test case")
+            runner.assert_called_once()
+
+    def test_repeated_command_guard_resets_after_edit(self):
+        model = Mock()
+        command = ([{"id":"test", "function":{"name":"run_workspace",
+                    "arguments":json.dumps({"program":"python3","args":["demo.py"]})}}], "")
+        edit = ([{"id":"edit", "function":{"name":"write_file",
+                 "arguments":json.dumps({"path":"demo.py","content":"changed"})}}], "")
+        model.respond.side_effect = [command, command, command, edit, command, ([], "Done")]
+        runner = Mock(return_value={"exit_code":0, "stdout":"ok"})
+        tools = {"run_workspace":runner, "write_file":Mock(return_value={"path":"demo.py","bytes_written":7})}
+        context = agent.RunContext()
+        agent.run_agent("Test", model, tools=tools, context=context, verbose=False)
+        self.assertEqual(runner.call_count, 3)
+        self.assertIn("Blocked repeated operation", str(context.messages))
 
     def test_targeted_edit_rejects_unchanged_or_escaped_source(self):
         with tempfile.TemporaryDirectory() as directory:

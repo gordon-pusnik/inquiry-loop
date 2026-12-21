@@ -73,9 +73,10 @@ class WebTests(unittest.TestCase):
         with patch("inquiry_loop.paths.ENV_FILE", settings), patch.dict(os.environ, INQUIRY_TOKEN_MARGIN="16"):
             os.environ.pop("INQUIRY_TOKEN_RECOVERY", None)
             os.environ.pop("INQUIRY_RECOVERY_CALLS", None)
+            os.environ.pop("INQUIRY_MALFORMED_TOOL_RETRIES", None)
             state = self.state(self.open_client(db=None, backend="strata"))
             self.assertIsNone(state["backend"])
-            self.assertEqual(state["recovery"], {"label": "On", "detail": "Up to 1 retry per request · 16-token local margin"})
+            self.assertEqual(state["recovery"], {"label": "On", "detail": "Retries per request: 1 token, 1 malformed tool · 16-token local margin"})
 
     def state(self, client=None):
         return (client if client is not None else self.client).get("/api/state").json()["state"]

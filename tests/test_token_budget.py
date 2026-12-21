@@ -42,6 +42,14 @@ class TokenBudgetTests(unittest.TestCase):
             self.assertEqual(configured_budget().retries, 0)
             self.assertEqual(recovery_status()["label"], "Budget only")
             os.environ["INQUIRY_RECOVERY_CALLS"] = "2"
+            self.assertEqual(configured_budget().retries, 2)
+            os.environ["INQUIRY_MALFORMED_TOOL_RETRIES"] = "3"
+            self.assertEqual(configured_budget().malformed_limit, 3)
+            os.environ["INQUIRY_MALFORMED_TOOL_RETRIES"] = "4"
+            with self.assertRaisesRegex(ValueError, "MALFORMED"):
+                configured_budget()
+            os.environ["INQUIRY_MALFORMED_TOOL_RETRIES"] = "1"
+            os.environ["INQUIRY_RECOVERY_CALLS"] = "4"
             self.assertEqual(recovery_status()["label"], "Invalid settings")
             with self.assertRaises(ValueError):
                 configured_budget()

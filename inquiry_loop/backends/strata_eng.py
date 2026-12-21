@@ -187,14 +187,19 @@ class LocalChatModel:
             message = getattr(choice, "message", None)
             if getattr(message, "refusal", None):
                 raise ValueError("The model refused the request. No tool was executed.")
+            text = getattr(message, "content", None)
+            # Qwen's gateway skips tool parsing on length stops. Detect the
+            # envelope only. Never parse or replay its incomplete arguments.
+            raw_tool = allow_tools and bool(self.tool_schemas) and isinstance(text, str) and (
+                "<tool_call>" in text or "</tool_call>" in text)
             raise ModelTokenLimitError(
                 f"{self.label} stopped at a token limit (configured output cap {limit} tokens). "
                 "The partial response was discarded and no tool calls from it were executed. "
                 "Request a shorter answer or split the task into smaller steps.",
                 prompt_tokens=getattr(usage, "prompt_tokens", None),
                 completion_tokens=getattr(usage, "completion_tokens", None), max_tokens=limit,
-                text=getattr(message, "content", None), length_stop=True, **reasoning_usage(usage),
-                has_tools=getattr(message, "tool_calls", None) or getattr(message, "function_call", None))
+                text=text, length_stop=True, **reasoning_usage(usage),
+                has_tools=raw_tool or getattr(message, "tool_calls", None) or getattr(message, "function_call", None))
         if finish not in ("stop", "tool_calls"):
             raise ValueError(f"{self.label} did not complete normally (finish_reason={finish!r}).")
         message = getattr(choice, "message", None)

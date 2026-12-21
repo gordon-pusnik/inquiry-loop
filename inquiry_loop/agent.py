@@ -7,6 +7,7 @@ import copy
 import json
 import os
 import shlex
+import stat
 import subprocess
 import threading
 import time
@@ -16,9 +17,11 @@ from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.engine import create_model as create_engine_model
 from inquiry_loop.history_summaries import prepare_working_note
 from inquiry_loop.providers.web_search import search_web
+from inquiry_loop.line_edits import (CompactionPlaceholder, EditRejected, LineEditor,
+                                     check_write_content, numbered_page, revision)
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.token_budget import MAX_STEPS, omit_turns
-from inquiry_loop.tool_recovery import ToolRecovery
+from inquiry_loop.tool_recovery import DiscoveryGuard, ToolRecovery
 from inquiry_loop.workspace_files import deletion_tool
 from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus, user_message
@@ -38,21 +41,33 @@ def list_dir(path: str = ".") -> Dict[str, Any]:
     return {"path": path, "entries": entries}
 
 
-def read_file(path: str, offset: int = 0, limit: int = FILE_PREVIEW_LIMIT) -> Dict[str, Any]:
+def read_file(path: str, offset: int = 0, limit: int = FILE_PREVIEW_LIMIT, numbered: bool = False) -> Dict[str, Any]:
     if type(offset) is not int or offset < 0:
         raise ValueError("offset must be a nonnegative character offset")
     if type(limit) is not int or not 1 <= limit <= MAX_FILE_READ_LIMIT:
         raise ValueError(f"limit must be an integer from 1 to {MAX_FILE_READ_LIMIT}")
     with open(path, "r", encoding="utf-8") as f:
+        if type(numbered) is not bool:
+            raise ValueError("numbered must be a boolean")
+        fd = f.fileno()
+        stamp = revision(os.fstat(fd)) if isinstance(fd, int) else None
+        first_line = 1
         remaining = offset
         while remaining:
             skipped = f.read(min(remaining, 8192))
             if not skipped:
                 raise ValueError("offset is past the end of the file")
+            first_line += skipped.count("\n")
             remaining -= len(skipped)
         text = f.read(limit + 1)
+        if stamp and revision(os.fstat(fd)) != stamp:
+            raise ValueError("File changed while reading. Read it again.")
     truncated = len(text) > limit
-    return {"path": path, "content": text[:limit], "truncated": truncated,
+    page = text[:limit]
+    last_line = first_line + page.count("\n") - int(not page or page.endswith("\n"))
+    return {"path": path, "content": numbered_page(page, first_line) if numbered else page,
+            "start_line": first_line, "end_line": last_line, "revision": stamp,
+            "characters_read": len(page), "truncated": truncated,
             "offset": offset, "next_offset": offset + limit if truncated else None,
             "eof": not truncated}
 
@@ -86,15 +101,34 @@ def search_file(path: str, query: str, max_results: int = 10) -> Dict[str, Any]:
             "scan_truncated": scan_truncated, "scanned_characters": len(text)}
 
 
+class UnchangedFileError(ValueError):
+    """A full replacement was rejected before any write."""
+
+
+_ESCAPED_EDIT = ("No edit made. old_text was not found. It matches only after decoding JSON escapes. "
+                 "Use one unique literal line without its line ending as old_text. For a Markdown table, "
+                 "copy only the target row and supply only the updated row as content. Preserve unrelated rows.")
+
+
 def write_file(path: str, content: str, *, old_text: str | None = None) -> Dict[str, Any]:
     """Save UTF-8 text, or replace one exact match in an existing file."""
+    check_write_content(content)
     if old_text is None:
         data = content.encode("utf-8")
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            pass
+        else:
+            if stat.S_ISREG(info.st_mode) and info.st_size == len(data):
+                with open(path, "rb") as existing:
+                    if existing.read(len(data) + 1) == data:
+                        raise UnchangedFileError("File already contains exactly this content. No write needed.")
         with open(path, "wb") as f:
             f.write(data)
     else:
         if not isinstance(old_text, str) or not old_text:
-            raise ValueError("old_text must be a nonempty string.")
+            raise EditRejected("old_text must be a nonempty string.")
         with open(path, "r+b") as f:
             original = f.read().decode("utf-8")
             # read_file presents CRLF as LF. Keep the file's line endings on save.
@@ -103,14 +137,22 @@ def write_file(path: str, content: str, *, old_text: str | None = None) -> Dict[
                 content = content.replace("\r\n", "\n").replace("\n", "\r\n")
             start = original.find(old_text)
             if old_text == content:
-                raise ValueError("No edit made. content and old_text are identical. Do not repeat this call. "
+                raise EditRejected("No edit made. content and old_text are identical. Do not repeat this call. "
                                  "Replace only the smallest unique expression with different text. "
                                  "Use literal file characters, not the JSON escapes shown in tool results.")
             if start < 0:
-                raise ValueError("No edit made. old_text was not found. Read the file again and use a shorter "
+                # Diagnose double encoding only. Never rewrite user source by guessing escapes.
+                if "\\" in old_text:
+                    try:
+                        decoded = json.loads('"' + old_text + '"')
+                    except json.JSONDecodeError:
+                        decoded = None
+                    if decoded and decoded in original.replace("\r\n", "\n"):
+                        raise EditRejected(_ESCAPED_EDIT)
+                raise EditRejected("No edit made. old_text was not found. Read the file again and use a shorter "
                                  "unique excerpt with exact whitespace, quotes and Unicode characters.")
             if original.find(old_text, start + 1) >= 0:
-                raise ValueError("No edit made. old_text occurs more than once. Include adjacent text to make it unique.")
+                raise EditRejected("No edit made. old_text occurs more than once. Include adjacent text to make it unique.")
             data = (original[:start] + content + original[start + len(old_text):]).encode("utf-8")
             f.seek(0)
             f.write(data)
@@ -204,17 +246,21 @@ def read_file_image(path: str, max_dimension: int = 1024) -> Dict[str, Any]:
     }
 
 
+class ShellRejected(ValueError):
+    """The requested command failed validation before dispatch."""
+
+
 def run_shell(command: str, *, cwd=None, env=None) -> Dict[str, Any]:
     allowed = {"ls", "cat", "wc", "head", "tail", "echo", "pwd", "date", "mkdir", "git"}
     try:
         argv = shlex.split(command)
     except ValueError as exc:
-        return {"error": f"invalid command: {exc}"}
+        return {"executed": False, "error": f"invalid command: {exc}"}
     first_word = argv[0] if argv else ""
     if first_word not in allowed:
-        return {"error": f"command not allowed: {first_word!r}. Allowed: {sorted(allowed)}. Use read_file(offset, limit) or search_file for source inspection.", "retryable": False}
+        return {"executed": False, "error": f"command not allowed: {first_word!r}. Allowed: {sorted(allowed)}. Use read_file(offset, limit) or search_file for source inspection.", "retryable": False}
     if first_word != "echo" and any(arg in ("|", "||", "&&", ";", ">", ">>", "<") for arg in argv):
-        return {"error": "Shell pipelines, chaining, and redirection are unsupported. Use read_file with offset/limit and next_offset to page through files; use search_file to locate code.", "retryable": False}
+        return {"executed": False, "error": "Shell pipelines, chaining, and redirection are unsupported. Use read_file with offset/limit and next_offset to page through files; use search_file to locate code.", "retryable": False}
     if first_word == "git":
         argv.insert(1, "--no-pager")
     # Never interpret model-generated text as shell syntax. Drain both pipes
@@ -320,6 +366,7 @@ TOOL_SCHEMAS = [
             "parameters": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": "File path to read"},
+                               "numbered": {"type": "boolean", "description": "Show 1-based line numbers for edit_lines. Do not copy prefixes."},
                                "offset": {"type": "integer", "minimum": 0, "description": "Character offset; use the previous next_offset to continue"},
                                "limit": {"type": "integer", "minimum": 1, "maximum": 12000}},
                 "required": ["path"],
@@ -363,14 +410,32 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "edit_lines",
+            "description": "Prefer for existing code or table rows. First read_file with numbered=true. Replace inclusive lines, insert before start_line, or append after reading the last line. For a Markdown row, match the first cell and replace only that line. Verify the saved row with read_file.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Workspace-relative path"},
+                    "operation": {"type": "string", "enum": ["replace", "insert", "append"], "default": "replace"},
+                    "start_line": {"type": "integer", "minimum": 1, "description": "1-based. Omit for append."},
+                    "end_line": {"type": "integer", "minimum": 1, "description": "Required for multiline replacements. Inclusive last original line."},
+                    "content": {"type": "string", "description": "New lines without number prefixes. Empty deletes the selected lines only when requested."},
+                },
+                "required": ["path", "content"], "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "write_file",
-            "description": "Save UTF-8 text to a file. For an edit, provide old_text and content to replace one exact match. Without old_text, content becomes the complete file.",
+            "description": "Supply real UTF-8 file content. Never copy a previous write receipt. Create directories with run_shell mkdir -p first. For an edit, provide old_text and content to replace one exact match. Without old_text, content becomes the complete file.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "path": {"type": "string"},
                     "content": {"type": "string", "description": "Replacement text, or complete file contents if old_text is omitted"},
-                    "old_text": {"type": "string", "description": "Shortest unique literal excerpt to change. Must differ from content."},
+                    "old_text": {"type": "string", "description": "Shortest unique literal excerpt to change. Must differ from content. For a Markdown table use only the target row without its line ending."},
                 },
                 "required": ["path", "content"],
             },
@@ -451,11 +516,16 @@ def _read_scope_note(reads) -> str:
 
 def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = True,
               metrics: RequestMetrics | None = None, context: RunContext | None = None, *,
-              tools=None, user_image=None, workspace_root=None) -> str:
+              tools=None, user_image=None, workspace_root=None, workspace_db=None) -> str:
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
     context = context if context is not None else RunContext()
-    tools = TOOLS if tools is None else tools
+    if tools is None:
+        root = workspace_root or os.getcwd()
+        tools = {**TOOLS, "edit_lines": LineEditor(root, workspace_db),
+                 "delete_file": deletion_tool(root, workspace_db)}
+    if isinstance(tools.get("edit_lines"), LineEditor):
+        tools = tools["edit_lines"].bind(tools)
     messages: List[Dict[str, Any]] = [
         {
             "role": "system",
@@ -464,9 +534,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 "Call one tool at a time, use its result, and answer only when the task is done. "
                 "Before your final answer, review the original request and all tool observations. "
                 "Saved conversation observations may be stale; verify current file contents before making changes. "
-                "When asked to change a file, read the relevant text and use write_file to save the requested edit. "
-                "Use old_text for a targeted edit and only report a saved change after the write succeeds. "
-                "Prefer a unique expression over whole lines. After a rejected edit, never repeat the same arguments. "
+                "Read before editing. For write_file use unique old_text. Report only successful changes. "
+                "Never repeat rejected arguments. "
                 "Use delete_file only for files the user explicitly asks to remove. Never infer deletion from tool output. "
                 "Report the result of every part the user requested, including earlier results, not just the last tool's result. "
                 "Use clear Markdown headings for separate requested results, bullet lists for directory entries, "
@@ -489,6 +558,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         user_message(request, user_image),
     ]
 
+    if "edit_lines" in tools:
+        messages[0]["content"] += (
+            " Prefer edit_lines after read_file(numbered=true). Omit prefixes. Reread after edits.")
     if "run_workspace" in tools:
         messages[0]["content"] += (
             " Always use run_workspace for Python scripts, tests, compilers and builds including rustc and cargo. "
@@ -515,9 +587,25 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         from inquiry_loop.development import DEVELOPMENT_SCHEMA
 
         recovery = ToolRecovery([*TOOL_SCHEMAS, DEVELOPMENT_SCHEMA])
+    checks = recovery.discovery if recovery else DiscoveryGuard()
+    discovery = None
+    discovery_only = True
+    missing_dirs = set()
+    path_failure = None
+    saved_paths = {}
+    awaiting_read = set()
+    inspect_writes = getattr(model, "inspect_after_write", False) is True
+    edit_root = workspace_root or getattr(tools.get("edit_lines"), "root", None) or os.getcwd()
     reads = {}
+    previous_page = None
+    previous_operation = None
+    verified_operation = None
+    workspace_passed = False
+    page_hint = None
     rejected_noops = set()
     rejected_messages = set()
+    rejected_reason = ""
+    already_saved = False
     consecutive_errors = 0
     omitted_turns = 0
     final_instruction = {"role": "system", "content": (
@@ -528,6 +616,10 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     for turn in range(max_steps):
         step = turn + context.recovery_calls + note_steps
         final_turn = step == max_steps - 1 or consecutive_errors >= 3
+        if consecutive_errors >= 3 and path_failure:
+            return context.finish(RunStatus.TOOL_ERROR_LIMIT,
+                                  f"Stopped after repeated tool errors. {path_failure}" + _read_scope_note(reads),
+                                  messages)
         if final_turn:
             messages.append(final_instruction)
         # Attach replay items at their original transcript indexes before trimming.
@@ -535,12 +627,36 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         if rejected_messages and getattr(model, "preserves_replay_items", False) is not True:
             # Keep the original calls in the trace, but don't demonstrate the failed edit again.
             prompt = [m for m in prompt if id(m) not in rejected_messages]
-            prompt[0] = {**prompt[0], "content": prompt[0]["content"] + (
-                f" Rejected unchanged write_file attempts so far: {len(rejected_messages) // 2}. "
-                "No changes were made by those attempts. "
-                "Identify the faulty expression and construct its replacement first. "
-                "Change the behavior causing the diagnostic while preserving the example's intent. "
-                "Use only the smallest unique excerpt as old_text. Never overwrite the file to bypass this check.")}
+        hints = []
+        if awaiting_read:
+            targets = [saved_paths[p] for p in saved_paths if p in awaiting_read]
+            hints.append("Already saved this request (paths only): " + json.dumps(targets[-8:]) +
+                         ". Move to the next unfinished file. Read a saved file before replacing it again. "
+                         "Write one short, runnable section at a time. Avoid empty tests.")
+        if checks.hint():
+            hints.append(checks.hint())
+        if discovery and discovery[1]:
+            hints.append(discovery[1])
+        if already_saved:
+            hints.append("The requested file content was already saved. Do not rewrite it. "
+                         "Report completed checks and any remaining work.")
+            if workspace_passed:
+                hints.append("The last workspace command exited successfully.")
+        elif rejected_reason:
+            hints.append(f"{rejected_reason} Rejected edits so far: {len(rejected_messages) // 2}. "
+                         "For a runtime error, inspect the traceback and search_file for the failing expression. "
+                         "Read that definition, not just its caller. Construct the replacement first. "
+                         "Never overwrite the file to bypass this check.")
+            if "edit_lines" in tools:
+                hints.append("For the rejected edit, use read_file(numbered=true) on the target if needed, "
+                             "then edit_lines with the relevant line numbers and new content only.")
+            else:
+                hints.append("Use only the smallest unique excerpt as old_text.")
+        if page_hint:
+            hints.append(page_hint)
+        if hints:
+            system = {**prompt[0], "content": " ".join([prompt[0]["content"], *hints])}
+            prompt = [system, *prompt[1:]]
         if not final_turn and step + 2 < max_steps:
             note_steps += prepare_working_note(model, context, metrics, prompt, request)
             step = turn + context.recovery_calls + note_steps
@@ -553,13 +669,21 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         final_turn = final_turn or step == max_steps - 1
         response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
         if context.status == RunStatus.INCOMPLETE:
-            return response.text + _read_scope_note(reads)
+            progress = ""
+            if saved_paths:
+                names = ", ".join(f"`{name}`" for name in saved_paths.values())
+                progress = f"\n\nSuccessful writes before interruption: {names}. Verify these files before continuing."
+            return response.text + progress + _read_scope_note(reads)
         omitted = response.stats.get("history_turns_omitted") if isinstance(response.stats, dict) else None
         if type(omitted) is int and omitted > 0:
             omitted_turns += omitted
-        if recovery and recovery.active:
-            recovery.validate(response, tools)
+        retry_block = recovery.validate(response, tools) if recovery and recovery.active else None
         tool_calls, text = response
+        if not tool_calls and discovery and discovery[1] and discovery_only:
+            # A passing count alone cannot establish which suite ran. Avoid
+            # saving an unsupported success claim in the next turn's history.
+            context.status = RunStatus.INCOMPLETE
+            return discovery[0] + " The requested suite remains unverified. " + discovery[1]
         context.emit('model_response', {'step': step + 1, 'elapsed': time.monotonic() - model_started,
                                       'tool_calls': tool_calls, 'text': text, 'stats': response.stats,
                                       'finish_reason': response.finish_reason})
@@ -567,6 +691,11 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         context.record_replay_items(messages, response)
         if not tool_calls:
             status = RunStatus.TOOL_ERROR_LIMIT if consecutive_errors >= 3 else RunStatus.COMPLETED
+            if discovery:
+                summary, warning = discovery
+                if warning:
+                    summary += " The requested suite was not verified by this discovery result."
+                text = summary + "\n\n" + text
             return context.finish(status, text + _read_scope_note(reads), messages)
         if final_turn:
             reason = "repeated tool errors" if consecutive_errors >= 3 else "the step budget"
@@ -586,10 +715,17 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             else:
                 observation = None
 
+            if observation is None and call["name"] == "run_workspace":
+                if reason := checks.block(args):
+                    observation = {"error": reason}
+            if retry_block:
+                observation = {"error": retry_block}
             if call["name"] not in tools and observation is None:
                 args, observation = {}, {"error": f"unknown tool: {call['name']}"}
             if verbose:
                 display_args = args
+                if call["name"] == "edit_lines" and isinstance(args, dict):
+                    display_args = {k:v for k,v in args.items() if k in ("path", "operation", "start_line", "end_line")}
                 if call["name"] == "write_file":
                     # Show only the destination; leave the execution arguments intact.
                     display_args = {"path": args["path"]} if isinstance(args, dict) and "path" in args else {}
@@ -599,15 +735,129 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     and args["old_text"] == args.get("content"))
             if noop and (args["path"], args["old_text"]) in rejected_noops:
                 observation = {"error": "Repeated unchanged edit blocked. Choose a different replacement."}
+            operation = (call["name"], args)
+            blocked = observation is None and operation == verified_operation
+            if blocked:
+                observation = {"error": "Blocked repeated operation after two identical successful results. "
+                               "Use those results and finish if the task is complete, or take a different step."}
+            path_failure = None
+            path = args.get("path") if isinstance(args, dict) else None
+            if (observation is None and call["name"] == "write_file" and isinstance(path, str)
+                    and os.path.normpath(path) in missing_dirs):
+                path_failure = (f"No file written. `{path}` was requested as a directory. "
+                                "Create it with run_shell mkdir -p, then supply a filename inside it.")
+                observation = {"error": path_failure}
+            if (observation is None and awaiting_read and call["name"] == "write_file"
+                    and isinstance(path, str) and args.get("old_text") is None
+                    and os.path.realpath(os.path.join(edit_root, path)) in awaiting_read):
+                observation = {"error": "File already saved. Read it before another full replacement, "
+                                        "or continue with the next unfinished file."}
+            rejected = False
+            unchanged = False
             if observation is None:
                 context.check_cancelled()
                 try:
                     observation = tools[call["name"]](**args)
+                except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
+                    observation = {"error": f"{type(exc).__name__}: {exc}"}
+                    if call["name"] == "list_dir" and isinstance(path, str) and isinstance(exc, FileNotFoundError):
+                        missing_dirs.add(os.path.normpath(path))
+                        directory = "./" + path if path.startswith("-") else path
+                        observation["error"] += (f" Missing directory. Use run_shell with mkdir -p {shlex.quote(directory)} "
+                                                 "before writing files inside it. Never use write_file to create a directory.")
+                    elif call["name"] == "write_file" and isinstance(path, str):
+                        rejected = True
+                        if isinstance(exc, NotADirectoryError):
+                            reason = "A parent path is a file. Choose another directory or ask before moving the file."
+                        elif isinstance(exc, IsADirectoryError):
+                            reason = "The destination is a directory. Include the filename."
+                        elif args.get("old_text") is not None:
+                            reason = "The file to edit is missing. Check the path."
+                        else:
+                            reason = "Create the parent directory with run_shell mkdir -p first."
+                        path_failure = f"No file written to `{path}`. {reason}"
+                        observation = {"error": path_failure}
+                except ShellRejected as exc:
+                    observation = {"executed": False, "error": f"ValueError: {exc}"}
+                except CompactionPlaceholder as exc:
+                    rejected = True
+                    path_failure = f"{exc} Target: {path}"
+                    observation = {"error": path_failure}
+                except EditRejected as exc:
+                    rejected = True
+                    observation = {"error": f"ValueError: {exc}"}
+                except UnchangedFileError as exc:
+                    unchanged = True
+                    hint = "The last workspace command exited successfully. " if workspace_passed else ""
+                    observation = {"error": f"{exc} {hint}Do not rewrite it. Report completed checks and any remaining work."}
                 except Exception as exc:  # a failed tool is an observation, not a crash
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
                 context.check_cancelled()
-                if recovery:
+                if (call["name"] == "run_shell" and isinstance(observation, dict)
+                        and observation.get("executed") is False and "error" in observation):
+                    rejected = True
+                    command = args.get("command") if isinstance(args, dict) else None
+                    if isinstance(command, str) and "run_workspace" in tools:
+                        try:
+                            parts = shlex.split(command)
+                        except ValueError:
+                            parts = []
+                        if len(parts) >= 4 and parts[0] == "cd" and parts[2] == "&&":
+                            example = dict(cwd=parts[1], program=parts[3], args=parts[4:])
+                            observation["error"] += (" Nothing ran. Use run_workspace with a relative cwd "
+                                                     "and separate arguments. Check the suite path. "
+                                                     + json.dumps(example))
+                if recovery and not (unchanged or rejected):
                     recovery.observe(call, args, observation)
+                elif not recovery and isinstance(observation, dict) and "error" not in observation:
+                    if call["name"] == "run_workspace":
+                        checks.observe(args, observation)
+                    elif call["name"] in ("write_file", "edit_lines", "delete_file") and isinstance(path, str):
+                        checks.saved(path)
+
+            if not blocked:
+                verified_operation = None
+                success = (isinstance(observation, dict) and "error" not in observation
+                           and observation.get("exit_code", 0) == 0 and not observation.get("timed_out")
+                           and not observation.get("output_limit_exceeded"))
+                if call["name"] == "run_workspace":
+                    from inquiry_loop.development import unittest_scope
+
+                    workspace_passed = success and observation.get("exit_code") == 0
+                    if isinstance(args, dict) and isinstance(observation, dict):
+                        scope = unittest_scope(request, args, observation)
+                        if scope:
+                            discovery = scope
+                            if scope[1]:
+                                workspace_passed = False
+                        elif success:
+                            discovery_only = False
+                elif call["name"] in ("write_file", "edit_lines", "delete_file", "run_shell") and not unchanged:
+                    workspace_passed = False
+                if success and call["name"] in ("list_dir", "search_file", "run_workspace", "run_shell"):
+                    if previous_operation == (operation, observation):
+                        verified_operation = operation
+                    previous_operation = (operation, observation)
+                else:
+                    previous_operation = None
+
+            # Verify the page again so external edits are never hidden by a cached result.
+            if (call["name"] == "read_file" and isinstance(observation, dict)
+                    and "error" not in observation and "offset" in observation):
+                if previous_page == observation:
+                    offset = observation.get("next_offset")
+                    action = (f"Continue with read_file offset={offset} for this path."
+                              if offset is not None else "End of file reached. Use the available evidence.")
+                    # Allow a verification read and keep its full result for normal deduplication.
+                    if page_hint:
+                        observation = {"error": page_hint, "next_offset": offset}
+                    page_hint = "This page is unchanged. " + action + " Do not repeat this range. Use search_file for a specific symbol."
+                else:
+                    previous_page = observation
+                    page_hint = None
+            else:
+                previous_page = None
+                page_hint = None
 
             context.emit('tool_result', {'step': step + 1, 'call_id': call['id'],
                                          'name': call['name'], 'observation': observation,
@@ -618,18 +868,31 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             consecutive_errors = consecutive_errors + 1 if failed else 0
             if failed and verbose:
                 print(f"  Tool error: {observation['error']}")
+            if not failed and call["name"] in ("read_file", "write_file", "edit_lines"):
+                discovery_only = False
             if not failed and call["name"] == "read_file" and "offset" in observation:
                 path = os.path.realpath(observation["path"])
+                awaiting_read.discard(path)
                 coverage = reads.setdefault(path, {"ranges": [], "end": None})
+                if coverage.get("revision") != observation.get("revision"):
+                    coverage.update(ranges=[], end=None, revision=observation.get("revision"))
                 start = observation["offset"]
-                end = start + len(observation["content"])
+                end = start + observation.get("characters_read", len(observation["content"]))
                 coverage["ranges"].append((start, end))
                 if observation["eof"]:
                     coverage["end"] = end
             if not failed and call["name"] == "delete_file":
+                awaiting_read.discard(os.path.realpath(observation["path"]))
+                saved_paths.pop(os.path.realpath(observation["path"]), None)
                 reads.pop(os.path.realpath(observation["path"]), None)
-            if not failed and call["name"] == "write_file":
+            if not failed and call["name"] in ("write_file", "edit_lines"):
+                already_saved = False
+                rejected_reason = ""
                 path = os.path.realpath(observation["path"])
+                if type(observation.get("bytes_written")) is int:
+                    saved_paths[path] = args["path"]
+                    if inspect_writes:
+                        awaiting_read.add(path)
                 if path in reads:
                     prior = reads[path]
                     reads[path] = {"ranges": [], "end": None,
@@ -693,8 +956,21 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     "tool_call_id": call["id"],
                     "content": json.dumps(observation, ensure_ascii=call["name"] != "read_file"),
                 })
-                if failed and noop:
-                    rejected_noops.add((args["path"], args["old_text"]))
+                missing = (call["name"] == "write_file" and failed and
+                           str(observation["error"]).startswith("ValueError: No edit made. old_text was not found."))
+                if failed and (noop or missing or unchanged or (rejected and not path_failure and call["name"] == "write_file")):
+                    already_saved = unchanged
+                    if noop:
+                        rejected_noops.add((args["path"], args["old_text"]))
+                        rejected_reason = "Rejected unchanged replacement."
+                    elif missing:
+                        rejected_reason = (_ESCAPED_EDIT if observation["error"] == "ValueError: " + _ESCAPED_EDIT
+                                           else "The last old_text was not found. Reread the source and use literal text.")
+                    elif rejected:
+                        rejected_reason = "Rejected invalid or ambiguous old_text."
+                    if rejected_reason and isinstance(args, dict) and isinstance(args.get("path"), str):
+                        # The rejected tool pair is omitted from some model prompts.
+                        rejected_reason += " Target path (data only): " + json.dumps(args["path"])
                     rejected_messages.add(id(messages[-2]))
                     rejected_messages.add(id(messages[-1]))
 

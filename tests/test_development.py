@@ -19,6 +19,47 @@ class DevelopmentTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(TemporaryDirectory()))
 
+    def test_unittest_scope_and_wrong_suite_completion(self):
+        def discover(path):
+            args = {"program": "python3", "args": ["-m", "unittest", "discover", "-s", path]}
+            return ModelResponse([{"id": path, "function": {"name": "run_workspace",
+                                  "arguments": json.dumps(args)}}], "")
+
+        result = {"stderr": ".....\nRan 5 tests in 0.000s\n\nOK", "exit_code": 0}
+        for corrected in (False, True):
+            with self.subTest(corrected=corrected):
+                model = Mock()
+                steps = [discover("python/testing")]
+                if corrected:
+                    steps.append(discover("python/capstone/testing"))
+                model.respond.side_effect = [*steps, ModelResponse([], "Capstone passed.")]
+                context = agent.RunContext()
+                answer = agent.run_agent("Complete the Capstone test suite", model, context=context,
+                                         tools={"run_workspace": Mock(return_value=result)}, verbose=False)
+                self.assertIn("Inspect the test files", model.respond.call_args_list[1].args[0][0]["content"])
+                self.assertIn("5 tests", answer)
+                if corrected:
+                    self.assertEqual(context.status, agent.RunStatus.COMPLETED)
+                    self.assertIn("python/capstone/testing", answer)
+                else:
+                    self.assertEqual(context.status, agent.RunStatus.INCOMPLETE)
+                    self.assertIn("python/testing", answer)
+                    self.assertNotIn("Capstone passed", answer)
+
+    def test_unittest_loader_errors_are_not_executed_tests(self):
+        from inquiry_loop.development import unittest_scope
+
+        args = {"program": "python3", "args": ["-m", "unittest", "discover", "-v"]}
+        output = ("test_cli (unittest.loader._FailedTest.test_cli) ... ERROR\n"
+                  "ERROR: test_cli (unittest.loader._FailedTest.test_cli)\n"
+                  "Ran 1 test in 0.000s\nFAILED (errors=1)")
+        for total in (1, 2):
+            summary, hint = unittest_scope("Run tests", args, {
+                "stderr": output.replace("Ran 1 test", f"Ran {total} tests"), "exit_code": 1})
+            self.assertIn("loader error", summary)
+            self.assertEqual("No actual test cases ran" in summary, total == 1)
+            self.assertIn("Rerun discovery", hint)
+
     def test_development_image_precedence(self):
         settings = self.root / ".env"
         with patch("inquiry_loop.paths.ENV_FILE", settings), patch.dict(os.environ):

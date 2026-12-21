@@ -1,10 +1,13 @@
 """MoE Engine client. Only the external Metal server loads the model."""
 from contextlib import closing
+import json
 import math
+import re
 import os
 import time
 
 from inquiry_loop.backends.strata_eng import LocalChatModel, _advertises_images, _base_url, _client, _model_ids, _model_rows, _request
+from inquiry_loop.line_edits import contains_receipt
 from inquiry_loop.paths import ENV_FILE
 from inquiry_loop.response_types import ModelTokenLimitError
 
@@ -54,11 +57,62 @@ def dashboard_metrics(base_url=None):
     return data
 
 
+def _qwen_write_history(messages):
+    """Remove placeholder source and replace compacted writes with history notes."""
+    prompt = []
+    for message in messages:
+        # Tracebacks and numbered reads can echo old receipts from disk.
+        if message.get("role") == "tool" and isinstance(message.get("content"), str):
+            try:
+                data = json.loads(message["content"])
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                for field in ("stderr", "stdout", "content", "error"):
+                    value = data.get(field)
+                    if not isinstance(value, str) or "omitted" not in value.lower():
+                        continue
+                    lines = value.split("\n")
+                    for i, line in enumerate(lines):
+                        prefix = re.match(r"^\d+: ", line)
+                        offset = prefix.end() if prefix else 0
+                        if contains_receipt(line[offset:]):
+                            lines[i] = line[:offset] + "Invalid placeholder source omitted"
+                    data[field] = "\n".join(lines)
+                    if data[field] != value:
+                        message = {**message, "content": json.dumps(data)}
+        action = prompt[-1] if prompt else {}
+        calls = action.get("tool_calls") or []
+        if (message.get("role") == "tool" and action.get("role") == "assistant"
+                and len(calls) == 1 and not action.get("_replay_items") and not message.get("_replay_items")):
+            call = calls[0]
+            fn = call.get("function", {})
+            if (fn.get("name") in ("write_file", "edit_lines") and call.get("id")
+                    and call["id"] == message.get("tool_call_id")):
+                try:
+                    args = json.loads(fn["arguments"])
+                    result = json.loads(message["content"])
+                except (KeyError, ValueError, TypeError):
+                    pass
+                else:
+                    if (isinstance(args, dict) and isinstance(result, dict)
+                            and (contains_receipt(args.get("content")) or contains_receipt(args.get("old_text")))):
+                        # The result may be a rejection or a legacy write of a literal placeholder.
+                        # Keep its actual status without asserting that the file is correct.
+                        note = json.dumps({"tool": fn["name"], "path": args.get("path"), "result": result})
+                        prompt[-1] = {"role": "assistant", "content": (
+                            (action.get("content") or "") + "\nPrior file operation (verify by reading): " + note)}
+                        continue
+        prompt.append(message)
+    return prompt
+
+
 class MoeModel(LocalChatModel):
     label = LABEL
     prefix = "MOE"
     supports_user_images = False
     enable_thinking = False
+    first_tool_retry_names = ()
 
     def __init__(self, *, tool_schemas, base_url=None, model=None, timeout=None, http_client=None):
         self.base_url, self.timeout = _settings(base_url, timeout)
@@ -78,7 +132,20 @@ class MoeModel(LocalChatModel):
             if self.model not in names:
                 raise ValueError("Select a served MoE Engine model with /models moe.")
             selected = next(row for row in rows if getattr(row, "id", None) == self.model)
+            self.inspect_after_write = "qwen" in self.model.lower()
             self.supports_user_images = _advertises_images(selected)
+            ceiling = getattr(selected, "max_output_tokens", None)
+            if type(ceiling) is int and ceiling > 0:
+                self.max_tokens = min(self.max_tokens, ceiling)
+            if self.model == "gemma-4-26b-a4b-it-mlx-4bit-moe":
+                self.first_tool_retry_names = ("list_dir", "read_file")
+                thinking = os.getenv("MOE_GEMMA_THINKING", "false").strip().lower()
+                if thinking not in ("true", "false"):
+                    raise ValueError("MOE_GEMMA_THINKING must be true or false.")
+                self.enable_thinking = thinking == "true"
+                if self.enable_thinking and getattr(selected, "supports_thinking", None) is not True:
+                    raise ValueError("Restart the updated MoE gateway to enable Gemma thinking, "
+                                     "or set MOE_GEMMA_THINKING=false.")
             context = getattr(selected, "context_length", None)
             advertised_context = context if type(context) is int and context > 0 else None
             configured_context = os.getenv("MOE_CONTEXT_SIZE")
@@ -96,7 +163,13 @@ class MoeModel(LocalChatModel):
             self.close()
             raise
 
+    @property
+    def retry_tool_without_thinking(self):
+        return self.enable_thinking
+
     def respond(self, messages, *, allow_tools=True, retry_timeout=None, output_limit=None):
+        if "qwen" in self.model.lower():
+            messages = _qwen_write_history(messages)
         limit = self.max_tokens if output_limit is None else min(self.max_tokens, output_limit)
         deadline = time.monotonic() + (self.timeout if retry_timeout is None else retry_timeout)
         try:

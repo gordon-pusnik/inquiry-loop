@@ -88,7 +88,8 @@ class InteractiveTests(unittest.TestCase):
         self.assertEqual(model.histories[0][-1]["content"], "initial task")
         model.close.assert_called_once()
 
-    @patch.dict("os.environ", INQUIRY_TOKEN_RECOVERY="true", INQUIRY_RECOVERY_CALLS="1", INQUIRY_TOKEN_MARGIN="12")
+    @patch.dict("os.environ", INQUIRY_TOKEN_RECOVERY="true", INQUIRY_RECOVERY_CALLS="1",
+                INQUIRY_MALFORMED_TOOL_RETRIES="1", INQUIRY_TOKEN_MARGIN="12")
     def test_status_shows_active_model_without_calling_it(self):
         model = ReusableModel()
         model.model_id = Path("/models/example.gguf")
@@ -98,7 +99,7 @@ class InteractiveTests(unittest.TestCase):
               patch("builtins.input", side_effect=commands),
               contextlib.redirect_stdout(output)):
             self.assertEqual(cli.main(["--llm=llama", "--no-trace", "--interactive"]), 0)
-        self.assertEqual(output.getvalue().count("Token recovery: On · Up to 1 retry per request · 12-token local margin"), 2)
+        self.assertEqual(output.getvalue().count("Token recovery: On · Retries per request: 1 token, 1 malformed tool · 12-token local margin"), 2)
         self.assertIn("Error: Usage: /status", output.getvalue())
         self.assertIn("Engine: llama\nModel: /models/example.gguf", output.getvalue())
         self.assertIn("Mode: code\n", output.getvalue())

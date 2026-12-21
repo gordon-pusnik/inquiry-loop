@@ -9,6 +9,7 @@ from inquiry_loop import agent
 from inquiry_loop.cancellation import Cancellation, RequestCancelled
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.response_types import InvalidToolCallError, ModelResponse, ModelTokenLimitError, RunContext, RunStatus
+from inquiry_loop.tool_recovery import ToolRecovery
 from inquiry_loop.token_budget import TokenBudget
 from inquiry_loop.web.workspace import workspace_tools
 
@@ -43,6 +44,59 @@ class ToolRecoveryTests(unittest.TestCase):
         self.model.respond.side_effect = answers
         return agent.run_agent("Edit draft", self.model, tools=self.tools, context=self.context,
                                max_steps=steps, metrics=self.metrics, verbose=False)
+
+    def test_capstone_malformed_then_empty_output_limit_after_write(self):
+        self.model.retry_tool_without_thinking = True
+        self.model.max_tokens = 2048
+        read = operation(call("inspect", "read_file", path="draft.txt", numbered=True))
+        limit = ModelTokenLimitError("length", cause="output", completion_tokens=2048)
+        edit = operation(call("small", "edit_lines", path="draft.txt", start_line=3, content="End"))
+        self.execute(InvalidToolCallError("bad"), operation(self.edit), limit, read, edit, self.done, steps=6)
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+        self.assertEqual(self.metrics.recoveries, 2)
+        self.assertEqual((self.context.malformed_calls, self.context.token_retries_used), (1, 1))
+        retry = self.model.respond.call_args_list[3]
+        self.assertEqual(retry.kwargs["output_limit"], 2048)
+        self.assertIn("small sections", retry.args[0][0]["content"])
+        self.assertNotIn("output_limit", self.model.respond.call_args_list[4].kwargs)
+        self.write.assert_called_once()
+        self.assertEqual(self.path.read_bytes(), b"Header\r\nNew\r\nEnd\r\n")
+
+    def test_incomplete_reports_only_successful_writes_once(self):
+        limit = ModelTokenLimitError("length", cause="output")
+        result = self.execute(operation(self.edit), limit, limit)
+        self.assertEqual(self.context.status, RunStatus.INCOMPLETE)
+        self.assertIn("Successful writes", result)
+        self.assertEqual(result.count("draft.txt"), 1)
+        self.write.assert_called_once()
+
+    def test_higher_allowances_apply_to_distinct_steps(self):
+        self.context.budget = TokenBudget(retries=2, malformed_retries=2)
+        def read(i):
+            return operation(call(str(i), "read_file", path="draft.txt", offset=i))
+        self.execute(InvalidToolCallError("first"), read(1), interrupted(), read(2),
+                     InvalidToolCallError("third"), read(3), interrupted(), read(4), self.done, steps=9)
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+        self.assertEqual(self.metrics.recoveries, 4)
+        self.assertEqual(self.model.respond.call_count, 9)
+
+    def test_malformed_retry_cannot_chain_into_answer_recovery(self):
+        self.execute(InvalidToolCallError("bad"), ModelTokenLimitError("empty", cause="output"))
+        self.assertEqual(self.context.status, RunStatus.INCOMPLETE)
+        self.assertEqual(self.model.respond.call_count, 2)
+        self.assertEqual(self.context.token_retries_used, 0)
+
+    def test_higher_allowance_does_not_chain_retries(self):
+        self.context.budget = TokenBudget(retries=3, malformed_retries=3)
+        self.execute(interrupted(), interrupted())
+        self.assertEqual(self.model.respond.call_count, 2)
+        self.assertEqual(self.context.status, RunStatus.INCOMPLETE)
+
+    def test_malformed_retries_can_be_disabled_independently(self):
+        self.context.budget = TokenBudget(malformed_retries=0)
+        with self.assertRaises(InvalidToolCallError):
+            self.execute(InvalidToolCallError("bad"))
+        self.assertEqual(self.context.recovery_calls, 0)
 
     def test_invalid_tool_call_after_python_run(self):
         runner = self.tools["run_workspace"] = Mock(return_value={"exit_code":0, "stderr":"SyntaxWarning"})
@@ -133,6 +187,72 @@ class ToolRecoveryTests(unittest.TestCase):
                                                                               command='mkdir   "folder"')))
         shell.assert_called_once()
 
+    def test_workspace_failure_after_recovery_allows_fix_and_retest(self):
+        error = "ModuleNotFoundError: No module named 'models'"
+        runner = self.tools["run_workspace"] = Mock(side_effect=[
+            {"exit_code": 1, "stderr": error, "timed_out": False, "output_limit_exceeded": False},
+            {"exit_code": 0, "stderr": ""},
+        ])
+        args = dict(program="python3", args=["-c", "import python.capstone.manager"])
+        self.execute(InvalidToolCallError("bad"), operation(call("ls", "list_dir")),
+                     operation(call("test", "run_workspace", **args)), operation(self.edit),
+                     operation(call("retest", "run_workspace", **args)), self.done)
+        prompt = self.model.respond.call_args_list[3].args[0]
+        result = next(m for m in prompt if m.get("tool_call_id") == "test")
+        self.assertEqual(json.loads(result["content"])["stderr"], error)
+        self.write.assert_called_once()
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+
+    def test_failed_workspace_check_cannot_replay_without_change(self):
+        runner = self.tools["run_workspace"] = Mock(return_value={"exit_code": 1})
+        self.execute(operation(call("first", "run_workspace", program="make", args=[])),
+                     interrupted(), operation(call("second", "run_workspace", program="make", args=[])),
+                     operation(self.edit), self.done)
+        runner.assert_called_once()
+        self.write.assert_called_once()
+        result = next(m for m in self.context.messages if m.get("tool_call_id") == "second")
+        self.assertIn("save a fix", json.loads(result["content"])["error"])
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+
+    def test_blocked_failed_checks_count_toward_tool_error_limit(self):
+        runner = self.tools["run_workspace"] = Mock(return_value={"exit_code": 1})
+        calls = [operation(call(str(i), "run_workspace", program="make", args=[])) for i in range(4)]
+        self.execute(interrupted(), *calls, ModelResponse([], "Tests failed."))
+        runner.assert_called_once()
+        self.assertEqual(self.context.status, RunStatus.TOOL_ERROR_LIMIT)
+
+    def test_discovery_waits_for_outstanding_placeholders(self):
+        args = {"program": "python3", "args": ["-m", "unittest", "discover"]}
+        marker = "[Previous write completed (1024 bytes); original content omitted from prompt.]"
+        stderr = "".join(f'  File "/workspace/tests/{name}.py", line 1\n    {marker}\nSyntaxError\n'
+                         for name in ("test_cli", "test_logging"))
+        guard = ToolRecovery(agent.TOOL_SCHEMAS).discovery
+        guard.observe(args, {"exit_code": 1, "stderr": stderr})
+        self.assertIn("test_cli.py", guard.block(args))
+        guard.saved("tests/test_manager.py")
+        guard.saved("tests/test_cli.py")
+        self.assertIn("test_logging.py", guard.block(args))
+        guard.saved("tests/test_logging.py")
+        self.assertIsNone(guard.block(args))
+
+    def test_recovery_names_python_files_from_test_traceback(self):
+        guard = ToolRecovery(agent.TOOL_SCHEMAS)
+        args = {"program": "python3", "args": ["-m", "unittest", "discover"]}
+        guard.observe({"id": "test", "name": "run_workspace"}, args, {
+            "exit_code": 1, "stderr": 'File "/workspace/python/capstone/testing/test_cli.py", line 1\nSyntaxError'})
+        prompt = guard.prompt([{"role": "system", "content": "Code"},
+                               {"role": "user", "content": "Fix tests"}])
+        self.assertIn("test_cli.py", prompt[0]["content"])
+
+    def test_workspace_incomplete_result_still_stops_recovery(self):
+        for result in ({}, {"exit_code": -9}, {"exit_code": 1, "timed_out": True},
+                       {"exit_code": 1, "output_limit_exceeded": True}):
+            with self.subTest(result=result), self.assertRaisesRegex(ValueError, "run_workspace is uncertain"):
+                self.context = RunContext(budget=TokenBudget())
+                self.tools["run_workspace"] = Mock(return_value=result)
+                self.execute(interrupted(), operation(call("check", "run_workspace", program="make", args=[])))
+
     def test_workspace_defaults_cannot_bypass_replay_guard(self):
         workspace = self.tools["run_workspace"] = Mock(return_value={"exit_code": 0})
         with self.assertRaisesRegex(ValueError, "repeating a completed run_workspace"):
@@ -161,6 +281,26 @@ class ToolRecoveryTests(unittest.TestCase):
             self.assertIn("omitted", receipt["old_text"])
             self.assertIn("omitted", receipt["content"])
 
+    def test_rejected_shell_chain_after_recovery_can_use_workspace(self):
+        runner = self.tools["run_workspace"] = Mock(return_value={"exit_code": 0})
+        command = "cd python && python3 -m unittest discover -s testing -v"
+        args = dict(cwd="python", program="python3", args=["-m", "unittest", "discover", "-s", "testing", "-v"])
+        with patch.object(agent, "run_shell") as host:
+            self.execute(InvalidToolCallError("bad"), operation(call("ls", "list_dir")),
+                         operation(call("bad", "run_shell", command=command)),
+                         operation(call("fixed", "run_workspace", **args)), self.done)
+            host.assert_not_called()
+        result = next(m for m in self.context.messages if m.get("tool_call_id") == "bad")
+        self.assertIn(json.dumps(args), json.loads(result["content"])["error"])
+        runner.assert_called_once_with(**args)
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+
+    def test_cli_rejected_shell_does_not_block_later_recovery(self):
+        self.tools["run_shell"] = agent.run_shell
+        self.execute(operation(call("bad", "run_shell", command="cd python && pwd")),
+                     interrupted(), operation(call("ls", "list_dir")), self.done)
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+
     def test_uncertain_command_stops_before_recovery(self):
         shell = self.tools["run_shell"] = Mock(return_value={"timed_out": True})
         with self.assertRaisesRegex(ValueError, "outcome of an earlier run_shell is uncertain"):
@@ -169,6 +309,20 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(self.model.respond.call_count, 2)
         shell.assert_called_once()
         self.write.assert_not_called()
+
+    def test_missing_excerpt_then_invalid_call_recovers_with_numbered_edit(self):
+        miss = call("miss", "write_file", path="draft.txt", old_text="missing", content="New")
+        read = call("read", "read_file", path="draft.txt", numbered=True)
+        edit = call("lines", "edit_lines", path="draft.txt", start_line=2, content="New")
+        self.execute(operation(miss), InvalidToolCallError("incomplete"), operation(read),
+                     operation(edit), self.done)
+        hint = self.model.respond.call_args_list[1].args[0][0]["content"]
+        self.assertIn("read_file(numbered=true)", hint)
+        self.assertIn("edit_lines", hint)
+        self.assertIn("draft.txt", hint)
+        self.assertEqual(self.metrics.recoveries, 1)
+        self.write.assert_called_once()
+        self.assertEqual(self.path.read_bytes(), b"Header\r\nNew\r\nFooter\r\n")
 
     def test_uncertain_write_stops_before_recovery(self):
         self.write.side_effect = OSError("disk full")

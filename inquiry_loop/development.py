@@ -2,7 +2,9 @@
 
 import os
 from pathlib import Path, PurePosixPath
+import re
 import selectors
+import shlex
 import shutil
 import stat
 import subprocess
@@ -60,6 +62,43 @@ def configured_image(override=None):
 
 def development_status(image):
     return f"Enabled for Code ({image})" if image else "Disabled"
+
+
+def unittest_scope(request, args, result):
+    """Return evidence and a review hint for standard unittest discovery."""
+    argv = args.get("args")
+    if (args.get("program") != "python3" or not isinstance(argv, list)
+            or argv[:3] != ["-m", "unittest", "discover"] or "error" in result
+            or result.get("timed_out") or result.get("output_limit_exceeded")):
+        return None
+    output = str(result.get("stderr", "")) + "\n" + str(result.get("stdout", ""))
+    counts = re.findall(r"^Ran (\d+) tests? in ", output, re.MULTILINE)
+    if not counts:
+        return None
+    command = shlex.join(argv)
+    cwd = args.get("cwd", ".")
+    summary = f"Test discovery in `{cwd}` ran {counts[-1]} tests with `python3 {command}` (exit {result.get('exit_code')})."
+    # unittest counts synthetic _FailedTest instances in its "Ran N tests" line.
+    loader_errors = len(re.findall(r"^ERROR: .*\(unittest\.loader\._FailedTest\.", output, re.MULTILINE))
+    if loader_errors:
+        summary = (f"Test discovery in `{cwd}` reported {loader_errors} loader errors among "
+                   f"{counts[-1]} results with `python3 {command}` (exit {result.get('exit_code')}).")
+        if str(loader_errors) == counts[-1]:
+            summary += " No actual test cases ran."
+        return summary, ("Inspect the failing test files and implementation before correcting imports or syntax. "
+                         "Rerun discovery after fixing the errors. Loader errors are not executed test cases.")
+    if counts[-1] == "0":
+        return summary, "No tests ran. Check the discovery path and pattern before claiming success."
+    # A named suite may live in a shared test folder. Ask for evidence instead
+    # of guessing its location or rewriting the user's command.
+    match = re.search(r"\b([\w.-]+)\s+test\s+suite\b", request, re.I)
+    if match:
+        name = match[1].casefold()
+        generic = {"a", "the", "this", "my", "our", "unit", "integration", "existing", "new", "full", "entire"}
+        if name not in generic and name not in f"{cwd} {command} {output}".casefold():
+            return summary, ("The discovery command and output do not identify the requested suite. "
+                             "Inspect the test files and run the requested suite with -v before claiming it passed.")
+    return summary, ""
 
 
 def _relative(value):

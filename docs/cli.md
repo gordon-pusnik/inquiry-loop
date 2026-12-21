@@ -6,7 +6,7 @@ Run these commands from the repository root. See the [Getting Started](../README
 
 | Setting | Used by |
 | --- | --- |
-| `INQUIRY_TOKEN_RECOVERY`, `INQUIRY_RECOVERY_CALLS`, `INQUIRY_TOKEN_MARGIN` | [Optional context budgeting](#context-budgeting) for CLI and web. Off by default. |
+| `INQUIRY_TOKEN_RECOVERY`, `INQUIRY_RECOVERY_CALLS`, `INQUIRY_MALFORMED_TOOL_RETRIES`, `INQUIRY_TOKEN_MARGIN` | [Optional context budgeting](#context-budgeting) for CLI and web. Off by default. |
 | `INQUIRY_CONTEXT_COMPACTION`, `INQUIRY_AUTO_COMPACT`, `INQUIRY_COMPACT_TARGET` | [Automatic context compaction](#automatic-context-compaction) for CLI and web. Off by default. |
 | `OPENAI_API_KEY` | OpenAI model requests. `AGENT_MODEL` overrides the default `gpt-4o-mini`. |
 | `OPENAI_REASONING_EFFORT` | Initial reasoning effort for supported OpenAI Responses models, including GPT-6 Luna. Values are `low`, `medium`, `high`, and `max`. Defaults to `medium`. |
@@ -47,7 +47,7 @@ For `read_file`, `list_dir`, `search_file` and `search_web`, an earlier successf
 
 ### Completed file writes
 
-With `INQUIRY_CONTEXT_COMPACTION=true`, subsequent model prompts replace large successful `write_file` arguments with a short placeholder using only the tool's declared `path`, `content` and optional `old_text` fields. The placeholder retains the path and byte count while making clear that the original text is omitted. This applies when `content` and `old_text` together contain at least 1,024 characters and the placeholder is shorter. The latest successful write is eligible immediately. To inspect the exact text again, the model can read the file.
+With `INQUIRY_CONTEXT_COMPACTION=true`, subsequent model prompts replace large successful `write_file` arguments with a short placeholder using only the tool's declared `path`, `content` and optional `old_text` fields. The placeholder retains the path and byte count while making clear that the original text is omitted. This applies when `content` and `old_text` together contain at least 1,024 characters and the placeholder is shorter. The latest successful write is eligible immediately. For Qwen on MoE, Inquiry Loop presents matching write receipts as history notes with the original result, so the model does not see placeholder text as an example tool argument. This also covers older sessions containing literal receipt writes. The stored transcript remains intact. To inspect the exact text again, the model can read the file.
 
 The call identifier and original tool result remain paired. Failed, ambiguous, small and backend-native replay calls retain their arguments. Tool execution, retry checks, saved history and traces still use the full arguments. This feature does not redact stored file contents or increase the output allowance for generating a write.
 
@@ -134,7 +134,7 @@ The token summary separates active reads from historical observations. Savings a
 
 ### Context overflow retry
 
-Code mode also uses the shared recovery allowance when MoE or Strata rejects a generated tool call with HTTP 502 and code `invalid_tool_call`. With recovery enabled and room for a final answer, the agent requests one corrected operation using the existing observations. The rejected batch never runs. Other gateway errors do not trigger this retry.
+Code mode uses a separate malformed-tool allowance when MoE or Strata rejects a generated tool call with HTTP 502 and code `invalid_tool_call`. With recovery enabled and room for a final answer, the agent requests one corrected operation using the existing observations. The rejected batch never runs. Other gateway errors do not trigger this retry.
 
 With automatic compaction and token recovery enabled, a confirmed context rejection before generation can trigger a tighter retry even with no previous turns to remove. Inquiry Loop first applies eligible history omissions. It then compares earlier file previews capped at 512, 256 and 128 characters locally, keeping the newest read, working notes and tool pairings. It picks the first reduction estimated to fit the prompt and reply, or the smallest available if none is predicted to fit. Counts are approximate, so a retry can still fail.
 
@@ -175,19 +175,21 @@ To enable context budgeting, add these settings to the project’s `.env` and re
 ```dotenv
 INQUIRY_TOKEN_RECOVERY=true
 INQUIRY_RECOVERY_CALLS=1
+INQUIRY_MALFORMED_TOOL_RETRIES=1
 INQUIRY_TOKEN_MARGIN=8
 ```
 
 - **MLX and AirLLM** count the formatted prompt with the loaded tokenizer. They reserve the margin in tokens and lower the output cap only for that call. When even the minimum generation cannot fit, they remove the oldest complete turns until the prompt fits. MLX reserves space for an explicit reasoning budget and at least one answer token. If the current task still cannot fit, generation stops before inference. The summary shows both caps when they differ.
 - **Strata, llama.cpp and OpenAI** keep their normal output settings. After a confirmed context overflow, Inquiry Loop can retry once without complete prior turns. It keeps system instructions, the current request, attachments, tool calls and results. The retry uses the remaining step budget. Saved history stays intact, but the model cannot use omitted details on that request.
-- **Check the setting** at interactive startup or with `/status`. **On** allows one recovery call per request. **Budget only** keeps local budgeting without retries. **Off** disables the shared policy. Restart after editing `.env`.
-- **Limits** apply across the whole request. Set `INQUIRY_RECOVERY_CALLS=0` to keep local budgeting and disable retries, including llama.cpp’s internal retries. Set `INQUIRY_TOKEN_RECOVERY=false` to restore the previous behavior, including llama.cpp’s own context retries. The margin accepts nonnegative integers and applies only to locally counted prompts.
+- **Check the setting** at interactive startup or with `/status`. **On** shows the two per-request allowances. **Budget only** keeps local budgeting without retries. **Off** disables the shared policy. Restart after editing `.env`.
+- **Token retries** share `INQUIRY_RECOVERY_CALLS` across context overflow, interrupted answers and output-limited tool operations. **Malformed tool retries** use `INQUIRY_MALFORMED_TOOL_RETRIES` separately. Both accept integers from 0 to 3 and default to 1. Setting only the malformed allowance to 0 leaves token retries enabled.
+- **Limits** apply across the whole request. A failed step gets at most one retry. Higher allowances cover separate failures on later steps. Set `INQUIRY_RECOVERY_CALLS=0` to keep local budgeting and disable retries, including llama.cpp’s internal retries. Set `INQUIRY_TOKEN_RECOVERY=false` to restore the previous behavior, including llama.cpp’s own context retries. The margin accepts nonnegative integers and applies only to locally counted prompts.
 
 An output cap or an ambiguous length stop does not trigger a context retry. If there are no complete prior turns to remove, shorten the current input or request a smaller file range. Partial tool calls are never executed.
 
 ### Interrupted answers
 
-The same opt-in setting enables answer recovery for Chat, Research synthesis and Code answers. Context, answer and tool recovery share **one extra model call per request**. Normal responses use no extra calls. Existing time and step limits still apply.
+The same opt-in setting enables answer recovery for Chat, Research synthesis and Code answers. A malformed tool correction leaves the token allowance available for later steps. Normal responses use no extra calls. Existing time and step limits still apply.
 
 - When a length stop leaves visible prose, Inquiry Loop keeps the original prompt and asks for just the ending with tools disabled. It sends up to the last 2,048 characters for continuity. MLX can shorten that excerpt further to fit. The output cap stays within the configured limit.
 - When the response has no usable text, a tool-free retry can request a concise answer from the original prompt. This can help if the model used its entire output budget for reasoning. The token report includes reasoning counts only when the backend supplies them.
@@ -198,11 +200,13 @@ Continuation can repeat or omit wording at the join. Inquiry Loop removes only c
 
 ### Interrupted tool calls
 
-In Code mode, `INQUIRY_TOKEN_RECOVERY=true` allows a retry when a backend identifies a tool call cut off by a token limit, or when a code-heavy response is truncated before a tool call. Inquiry Loop discards the whole response, including any accompanying text and complete-looking calls. It requests one smaller operation using the original instructions and completed tool observations. For example, the model can request a narrower read, compile the edited file, or make one exact replacement. It can also give a brief final answer. A truncated response never executes tools.
+In Code mode, `INQUIRY_TOKEN_RECOVERY=true` allows a retry when a backend identifies a tool call cut off by a token limit, or when a code-heavy response is truncated before a tool call. Inquiry Loop discards the whole response, including any accompanying text and complete-looking calls. It requests one smaller operation using the original instructions and completed tool observations. For example, the model can request a narrower read, compile the edited file, or make one exact replacement. It can also give a brief final answer. A truncated response never executes tools. For Qwen on MoE, a length stop can leave raw `<tool_call>` markup in the text field. With tools enabled, Inquiry Loop treats this as an interrupted tool call and requests a smaller operation when the token retry budget permits.
 
 The retry needs an unused recovery call and room for a final answer within `--max-steps`. The replacement goes through validation and the same workspace restrictions. After recovery, Code accepts one tool call at a time. It rejects reused call IDs and matching writes or commands already completed in this request. The check compares normalized arguments and cannot detect every equivalent command. If a previous operation may have partially succeeded, inspect its effects before retrying manually.
 
-A second truncation cannot trigger another retry. Earlier successful edits remain on disk. A timeout, cancellation, refusal or unrelated malformed response does not trigger tool recovery. Strata, llama.cpp, MLX and both OpenAI APIs can identify interrupted calls. AirLLM discards incomplete JSON decisions because it cannot reliably distinguish tool fragments from partial answers.
+A nonzero exit from `run_workspace` returns the test or build error to the agent. During recovery, repeating the failed command before saving a workspace change returns guidance without executing it. The agent can inspect the error, save a fix and rerun the command. Blocked repeats count toward the existing consecutive tool error limit. Timeouts, truncated output, missing exit codes and signal termination still stop automatic recovery. Host shell commands retain their existing safeguards.
+
+If the backend reports an output stop with no usable text after a successful write, Code requests a small follow-up operation with tools available. On Gemma 4 MoE, thinking is disabled for that retry. If the retry also stops, the incomplete response lists files successfully written during the request. Verify the saved files before continuing. A retry cannot trigger another retry on the same step. A timeout, cancellation, refusal or unrelated malformed response does not trigger tool recovery. Strata, llama.cpp, MLX and both OpenAI APIs can identify interrupted calls. AirLLM discards incomplete JSON decisions because it cannot reliably distinguish tool fragments from partial answers.
 
 ## General agent
 
@@ -219,6 +223,7 @@ These tools are available in Code mode, not Chat or Research:
 | `read_file` | Read a page of UTF-8 text. |
 | `search_file` | Find literal text and its location in a file. |
 | `read_file_image` | Read a PNG, JPEG, GIF, or WebP file up to 10 MiB. |
+| `edit_lines` | Replace, delete, insert or append lines in an existing workspace file. |
 | `write_file` | Save a complete UTF-8 file or replace one exact match. |
 | `delete_file` | Permanently remove one regular file by workspace-relative path. |
 | `run_shell` | Run an allowlisted host command, including Git. |
@@ -227,9 +232,26 @@ These tools are available in Code mode, not Chat or Research:
 
 For images, `max_dimension` defaults to 1,024 pixels (range 64–4,096). With Pillow installed, larger images are resized proportionally. The tool returns metadata and base64 data; [backend support](limitations.md#image-input-by-backend) determines whether the agent forwards the image or just metadata to the model.
 
-Text file reads return a continuation offset for large files. **File inspection was partial** means the agent did not read a complete version during this request. **Modified after inspection** means it read an earlier version in full and then edited the file. Reading the entire latest version clears the notice. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default Code budget is 16 model responses per request. The last response is reserved for the answer, which leaves up to 15 tool-enabled turns. Set `INQUIRY_MAX_STEPS=24` in Inquiry Loop’s `.env` and restart to allow up to 23 tool-enabled turns. Summary generation and recovery can use part of that budget. Use `--max-steps 24` for a one-launch override. The flag takes precedence over the exported environment variable, and the exported variable takes precedence over `.env`.
+Text file reads return a continuation offset for large files. If an edit matches only after decoding JSON escapes, Code mode rejects it and recommends a literal excerpt. When MoE rejects a malformed Qwen call, the correction prompt illustrates the expected JSON structure and asks for one short operation. The suggested 25-line write size is guidance, not an enforced limit. With Qwen on MoE, read a file again before replacing it in full a second time in the same request. After a saved edit, an interrupted tool call or code response that reaches the output limit gets an inspection-only retry when recovery is available. The full tool list returns on the next normal turn.
 
-In `/code` mode, ask the agent to edit a file and save it. The `write_file` tool can replace one exact excerpt by supplying `old_text` and the replacement `content`. Missing or ambiguous excerpts and unchanged replacements leave the file untouched. The error identifies which condition occurred. Code mode blocks a repeated unchanged edit to the same path during the request. Follow-up prompts replace failed unchanged edits with correction guidance, except when a provider requires native replay. The original attempts remain in the trace. After three consecutive tool errors, the final explanation is retained and the run shows the tool error limit status. Prefer a short unique expression and use literal file text after JSON decoding. With only `path` and `content`, the tool saves a complete UTF-8 file.
+Code rejects `write_file` and `edit_lines` content containing a standalone write or line-edit placeholder from compacted history. The agent can still match a previously saved placeholder with `old_text` to repair it.
+
+For `python3 -m unittest discover`, Code shows the latest discovery command, working directory, test count and exit code. If no tests run or a named test suite is missing from the command and output, the agent is prompted to check the scope. Discovery alone then leaves the request incomplete. This is a heuristic. A matching name cannot prove coverage. After failed unittest discovery, Code identifies workspace traceback paths. It blocks an identical rerun until a file changes. If tracebacks show placeholder source, each affected file needs a saved change before that rerun. Qwen on MoE also filters placeholder lines from tool output. Code reports standard unittest loader errors separately because failed imports can count toward the discovery total without running a test case.
+
+If shell validation rejects a command before execution, Code can continue with a corrected call. For development commands in a subdirectory, pass a workspace-relative `cwd` to `run_workspace` instead of chaining `cd` with `&&`.
+
+Create directories with `run_shell` using `mkdir -p python/capstone/testing`, then use `write_file` with a filename inside the directory. If `list_dir` reports a missing directory, Code blocks writing a placeholder file at that path for the rest of the request. When repeated tool errors end with a file path conflict, Code reports the failed write directly. For a single pipe-prefixed table row in a Markdown file, `edit_lines` checks that exactly one line is selected and the first cell matches. Read with `numbered=true` to locate the row and verify it after saving. To rename a row, use `write_file` with a unique `old_text`. Identical full-file replacements leave the file untouched. After two consecutive identical successful results from the same directory listing, file search, shell or workspace command, Code blocks further consecutive repeats. A different operation resets that check. Rejected writes and blocked repeats count toward the three-error limit. Consecutive identical file pages are checked again. If unchanged, the agent receives the next offset or an end-of-file reminder. Three consecutive tool errors, including repeated pages, trigger a final answer. **File inspection was partial** means the agent did not read a complete version during this request. **Modified after inspection** means it read an earlier version in full and then edited the file. Reading the entire latest version clears the notice. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default Code budget is 16 model responses per request. The last response is reserved for the answer, which leaves up to 15 tool-enabled turns. Set `INQUIRY_MAX_STEPS=24` in Inquiry Loop’s `.env` and restart to allow up to 23 tool-enabled turns. Summary generation and recovery can use part of that budget. Use `--max-steps 24` for a one-launch override. The flag takes precedence over the exported environment variable, and the exported variable takes precedence over `.env`.
+
+In `/code` mode, ask the agent to edit a file and save it. The `write_file` tool can replace one exact excerpt by supplying `old_text` and the replacement `content`. Missing or ambiguous excerpts and unchanged replacements leave the file untouched. The error identifies which condition occurred. Code mode blocks a repeated unchanged edit to the same path during the request. Follow-up prompts replace unchanged edits and edits with missing source text with correction guidance, except when a provider requires native replay. The original attempts remain in the trace. After three consecutive tool errors, the final explanation is retained and the run shows the tool error limit status. Prefer a short unique expression and use literal file text after JSON decoding. With only `path` and `content`, the tool saves a complete UTF-8 file.
+
+If a targeted write fails validation before saving, the agent can still recover from a subsequent malformed tool call. An uncertain write outcome, such as an interrupted disk write, still blocks automatic recovery.
+
+**Line editing in Code mode** works in the CLI and web app. For example, to mark a README checklist item complete, the agent can call `read_file(path="README.md", numbered=true)` and then `edit_lines(path="README.md", start_line=12, content="- [x] Concurrency")`. Number prefixes are for display only. Pagination still uses character offsets.
+
+- Line numbers start at 1. Replacement includes both endpoints. Multiline replacement text requires an explicit `end_line` identifying the last original line. To expand one line into several, set `end_line` equal to `start_line`. Single-line replacements can omit it. Empty replacement text deletes the selected lines.
+- Use `operation="insert"` to insert before `start_line`, or `operation="append"` without line numbers to add at the end. Supply indentation for new lines. Unindented replacement blocks inherit the first replaced line’s indentation.
+- Read the complete target lines in the current request, including the anchor for insertion or the final line for append. Reread after changes. The tool rejects stale reads, unchanged replacements and exact repeats of the last successful edit on an unchanged file.
+- Use a workspace-relative path to an existing regular UTF-8 file. Links and reserved paths are excluded. Changes persist on the host, including in development mode. Use `write_file` to create files or replace a unique substring.
 
 To remove a file in Code mode, ask `Delete tmp/old draft.txt`. The agent is instructed to use `delete_file` only on explicit requests. **Deletion is permanent and runs without a separate confirmation.** Each call takes one literal path relative to the CLI working directory or the web workspace. Even with `--dev-image`, deletion affects the host file and the next development command refreshes its copy.
 
@@ -316,7 +338,7 @@ Run this in a separate terminal. You can start the monitor before or after the C
 python3 agent.py --dashboard
 ```
 
-The live overview refreshes every three seconds and follows model switches. It keeps one instance in focus. Press **Tab** or **n** for the next instance, **p** for the previous one, **Space** to pause or resume, and **r** for an immediate refresh. **q** or **Ctrl+C** closes only the monitor. Set `NO_COLOR=1` for a monochrome display.
+The live overview refreshes every three seconds and follows model switches. For MoE, the header follows the model reported by the shared gateway, even when another session switches it. If the gateway supplies no model name, the header falls back to the session selection. The monitor keeps one instance in focus. Press **Tab** or **n** for the next instance, **p** for the previous one, **Space** to pause or resume, and **r** for an immediate refresh. **q** or **Ctrl+C** closes only the monitor. Set `NO_COLOR=1` for a monochrome display.
 
 The graphs show recent trends for the displayed model. Each graph scales to its own recent range. The monitor uses up to 48 engine samples or builds a rolling history from successive polls. GPU temperature and power use current hardware readings or the latest history sample, as in the browser. A dash means no reading is available. Wider terminals show context and memory bars alongside recent requests. Use `--once` for the detailed text report.
 
@@ -446,7 +468,7 @@ For Python scripts and tests, use `run_workspace` with `program="python3"` and s
 
 For Rust, try asking “Use run_workspace to run rustc --version and cargo --version.” The host `run_shell` tool does not accept either program.
 
-In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `go`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS. The runner uses an offline scratch copy and retains build outputs for the current request. Use `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Go and Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
+In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `go`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS. The runner uses an offline scratch copy and retains build outputs for the current request. Use `edit_lines` or `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Go and Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
 
 ## Find and download models
 
@@ -557,7 +579,7 @@ Use the `.gguf` snapshot path printed by `hf download` for `LLAMA_MODEL_PATH`.
 
 ## Scope and data handling
 
-With development tools disabled, CLI file tools other than `delete_file` operate with the running user’s permissions and can access paths outside the project. With a development image configured, the CLI uses the same workspace restrictions as the web app, rooted at the current working directory. Only `run_workspace` runs in Docker. `write_file` changes real files and `run_shell` runs allowed commands on the host. Use an OS sandbox if you need stronger isolation.
+With development tools disabled, CLI file tools other than `delete_file` and `edit_lines` operate with the running user’s permissions and can access paths outside the project. With a development image configured, the CLI uses the same workspace restrictions as the web app, rooted at the current working directory. Only `run_workspace` runs in Docker. `write_file` changes real files and `run_shell` runs allowed commands on the host. Use an OS sandbox if you need stronger isolation.
 
 With API inference, prompts and tool observations can be sent to the configured provider, including a Strata endpoint on another machine. MLX, llama.cpp, and AirLLM run on your machine. Tavily receives web queries, and TypeSafe receives the public research question and excerpts when Jev is enabled. Hosted incident benchmarks send only public runbook excerpts and synthetic case evidence. SQLite traces can retain requests, excerpts, tool output, and answers.
 
@@ -581,6 +603,8 @@ in its own checkout. Wait for http://127.0.0.1:8091/health to return 200.
 From Inquiry Loop, use `python3 agent.py --llm moe -i`. The interactive
 commands are `/models moe [TERM]`, `/model moe [MODEL_ID]` and `/model NUMBER`.
 Use `/chat` for text, `/code` for tools or `/research` for research.
+
+For the Gemma 4 26B worker, set `MOE_GEMMA_THINKING=true` in Inquiry Loop’s `.env` to enable reasoning. The default is false. Restart Inquiry Loop after changing it. The updated moe-profiler gateway must advertise thinking support. Short calls with explicit output limits (including working notes) keep thinking off. Gemma shares its 2,048-token worker ceiling between reasoning and the visible answer. Inquiry Loop uses the lower of the advertised ceiling and `MOE_MAX_TOKENS`. If the gateway rejects a malformed tool call, Code mode disables thinking for the correction attempt only. If Gemma fails before any tool runs, that retry offers only `list_dir` and `read_file`. The next normal turn restores the full tool list and configured thinking setting. Other MoE models ignore the Gemma switch.
 
 MoE Engine has separate settings. MOE_BASE_URL defaults to
 http://127.0.0.1:8091/v1. Set MOE_MODEL to override single-model discovery.

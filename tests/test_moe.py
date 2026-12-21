@@ -15,6 +15,191 @@ from inquiry_loop.response_types import ModelTokenLimitError
 
 
 class MoeTests(unittest.TestCase):
+    @patch.dict(os.environ, MOE_GEMMA_THINKING="true", MOE_MAX_TOKENS="4096")
+    def test_gemma_thinking_requires_support_and_respects_worker_cap(self):
+        name = "gemma-4-26b-a4b-it-mlx-4bit-moe"
+        row = {"id":name}
+        calls = []
+        def serve(request):
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data":[row]})
+            body = json.loads(request.content)
+            calls.append((body["chat_template_kwargs"]["enable_thinking"], body["max_tokens"]))
+            return httpx.Response(200, json={"choices":[{"finish_reason":"stop",
+                "message":{"role":"assistant","content":"ok"}}]})
+        with patch.object(self, "respond", serve):
+            with self.assertRaisesRegex(ValueError, "gateway"):
+                moe_eng.MoeModel(tool_schemas=[], model=name)
+            row.update(supports_thinking=True, max_output_tokens=2048)
+            model = moe_eng.MoeModel(tool_schemas=[], model=name)
+            self.addCleanup(model.close)
+            messages = [{"role":"user","content":"hi"}]
+            model.respond(messages)
+            model.respond(messages, allow_tools=False, output_limit=128)
+            self.assertEqual(calls, [(True, 2048), (False, 128)])
+        other = moe_eng.MoeModel(tool_schemas=[], model="Qwen-m9")
+        self.addCleanup(other.close)
+        self.assertFalse(other.enable_thinking)
+        self.assertEqual(other.max_tokens, 4096)
+
+    @patch.dict(os.environ, MOE_GEMMA_THINKING="true", MOE_MAX_TOKENS="4096")
+    def test_gemma_invalid_tool_retry_disables_thinking_only_for_retry(self):
+        from inquiry_loop import agent
+        from inquiry_loop.response_types import RunContext
+        from inquiry_loop.token_budget import TokenBudget
+
+        name = "gemma-4-26b-a4b-it-mlx-4bit-moe"
+        calls = []
+
+        def serve(request):
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": name, "supports_thinking": True,
+                                                          "max_output_tokens": 2048}]})
+            body = json.loads(request.content)
+            calls.append((body["chat_template_kwargs"]["enable_thinking"], body["max_tokens"]))
+            if len(calls) == 1:
+                return httpx.Response(502, json={"error": {"code": "invalid_tool_call",
+                                                          "message": "Incomplete tool call"}})
+            message = {"role": "assistant", "content": "Done"}
+            if len(calls) == 2:
+                self.assertEqual({t["function"]["name"] for t in body["tools"]}, {"list_dir", "read_file"})
+                self.assertIn("one short list_dir", body["messages"][0]["content"])
+                message = {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "inspect", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}]}
+            if len(calls) == 3:
+                self.assertIn("write_file", [t["function"]["name"] for t in body["tools"]])
+            return httpx.Response(200, json={"choices": [{"message": message,
+                "finish_reason": "tool_calls" if len(calls) == 2 else "stop"}]})
+
+        with patch.object(self, "respond", serve), self.assertLogs(level="WARNING"):
+            model = moe_eng.MoeModel(tool_schemas=agent.TOOL_SCHEMAS, model=name)
+            self.addCleanup(model.close)
+            agent.run_agent("Complete the Capstone", model, context=RunContext(budget=TokenBudget()),
+                            tools={"list_dir": lambda: {"entries": []}}, verbose=False)
+        self.assertEqual(calls, [(True, 2048), (False, 2048), (True, 2048)])
+
+    @patch.dict(os.environ, MOE_MAX_TOKENS="4096")
+    def test_qwen_length_stop_with_raw_tool_markup_after_successful_write(self):
+        from inquiry_loop import agent
+        from inquiry_loop.request_metrics import RequestMetrics
+        from inquiry_loop.response_types import RunContext, RunStatus
+        from inquiry_loop.token_budget import TokenBudget
+        from inquiry_loop.web.workspace import workspace_tools
+
+        original = self.respond
+        requests = []
+        fragment = '<tool_call>{"name":"write_file","arguments":{"path":"main.py","content":"discard me'
+        def serve(request):
+            if request.url.path == "/v1/models":
+                return original(request)
+            requests.append(json.loads(request.content))
+            if len(requests) == 2:
+                return httpx.Response(200, json={
+                    "choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": fragment}}],
+                    "usage": {"prompt_tokens": 5592, "completion_tokens": 4096}})
+            if len(requests) == 4:
+                return original(request)
+            name, args = (("write_file", {"path": "main.py", "content": "saved"}) if len(requests) == 1
+                          else ("read_file", {"path": "main.py", "numbered": True}))
+            message = {"role": "assistant", "content": None, "tool_calls": [{
+                "id": str(len(requests)), "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args)}}]}
+            return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls", "message": message}]})
+
+        with TemporaryDirectory() as root, patch.object(self, "respond", serve):
+            model = moe_eng.MoeModel(tool_schemas=agent.TOOL_SCHEMAS)
+            self.addCleanup(model.close)
+            context = RunContext(budget=TokenBudget(retries=2))
+            metrics = RequestMetrics()
+            agent.run_agent("Recreate the sample", model, tools=workspace_tools(Path(root)),
+                            context=context, metrics=metrics, verbose=False)
+            self.assertEqual((Path(root) / "main.py").read_text(), "saved")
+            self.assertEqual(context.status, RunStatus.COMPLETED)
+            self.assertEqual(metrics.attempts[1]["response_kind"], "tool_call")
+            self.assertEqual(metrics.recoveries, 1)
+            self.assertIn("one smaller operation", requests[2]["messages"][0]["content"])
+            self.assertEqual({t["function"]["name"] for t in requests[2]["tools"]},
+                             {"list_dir", "read_file", "search_file"})
+            self.assertIn("write_file", [t["function"]["name"] for t in requests[3]["tools"]])
+            self.assertNotIn("discard me", str([requests, context.messages, metrics.attempts]))
+
+    @patch.dict(os.environ, INQUIRY_CONTEXT_COMPACTION="true")
+    def test_qwen_history_does_not_demonstrate_placeholder_writes(self):
+        from inquiry_loop.prompt_usage import compact_observations
+
+        messages = [{"role": "user", "content": "Create tests"}]
+        marker = "[Previous write completed (1024 bytes); original content omitted from prompt.]"
+        for i, content in enumerate((marker, "x" * 3047, marker, "real code")):
+            path = f"test_{i}.py"
+            args = json.dumps({"path": path, "content": content})
+            result = {"error": "No change made"} if i == 2 else {"path": path, "bytes_written": len(content)}
+            messages.extend([{"role": "assistant", "content": "", "tool_calls": [
+                {"id": str(i), "type": "function", "function": {"name": "write_file", "arguments": args}}]},
+                {"role": "tool", "tool_call_id": str(i), "content": json.dumps(result)}])
+        model = engine.create_model("moe")
+        self.addCleanup(model.close)
+        compact = compact_observations(messages)
+        original = json.dumps(compact)
+        with patch.object(self, "respond", wraps=self.respond) as gateway:
+            model.respond(compact)
+        sent = json.loads(gateway.call_args.args[0].content)["messages"]
+        self.assertEqual(json.dumps(compact), original)
+        self.assertNotIn("Previous write completed", str(sent))
+        self.assertIn("3047", str(sent))
+        self.assertIn("No change made", str(sent))
+        self.assertIn("test_0.py", str(sent))
+        self.assertEqual(sent[-2:], messages[-2:])
+        self.assertEqual([m["role"] for m in sent].count("tool"), 1)
+
+    def test_qwen_placeholder_receipt_examples_removed_from_prompt(self):
+        from inquiry_loop.backends.moe_eng import _qwen_write_history
+        marker = "[Previous write completed (1024 bytes); original content omitted from prompt.]"
+        action = {"role": "assistant", "tool_calls": [{
+            "id": "blocked", "type": "function", "function": {
+                "name": "write_file", "arguments": json.dumps({"path": "test_cli.py", "content": marker})}}]}
+        result = {"role": "tool", "tool_call_id": "blocked",
+                  "content": json.dumps({"error": "history placeholder was not file content"})}
+        prompt = _qwen_write_history([{"role": "user", "content": "Create tests"}, action, result])
+        self.assertNotIn(marker, str(prompt))
+        self.assertNotIn("tool_calls", str(prompt))
+        echoed = {"role": "tool", "content": json.dumps({"stderr": "Traceback\n    " + marker,
+                                                          "content": "1: " + marker})}
+        clean = _qwen_write_history([echoed])
+        self.assertNotIn(marker, str(clean))
+        self.assertIn("Traceback", str(clean))
+        self.assertIn(marker, str(echoed))
+
+    def test_qwen_malformed_call_after_reads_requests_short_json_operation(self):
+        from inquiry_loop import agent
+        from inquiry_loop.response_types import RunContext
+        from inquiry_loop.token_budget import TokenBudget
+
+        original = self.respond
+        calls = []
+
+        def serve(request):
+            if request.url.path == "/v1/models":
+                return original(request)
+            calls.append(json.loads(request.content))
+            if len(calls) == 1:
+                message = {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": "inspect", "type": "function", "function": {"name": "list_dir", "arguments": "{}"}}]}
+                return httpx.Response(200, json={"choices": [{"finish_reason": "tool_calls", "message": message}]})
+            if len(calls) == 2:
+                return httpx.Response(502, json={"error": {"code": "invalid_tool_call",
+                                                          "message": "Malformed tool call"}})
+            return original(request)
+
+        with patch.object(self, "respond", serve), self.assertLogs(level="WARNING"):
+            model = moe_eng.MoeModel(tool_schemas=agent.TOOL_SCHEMAS)
+            self.addCleanup(model.close)
+            agent.run_agent("Inspect tests", model, context=RunContext(budget=TokenBudget()),
+                            tools={"list_dir": lambda: {"entries": []}}, verbose=False)
+        self.assertEqual(len(calls), 3)
+        self.assertIn("at most 25 lines", calls[2]["messages"][0]["content"])
+        self.assertIn('"arguments":{', calls[2]["messages"][0]["content"])
+        self.assertNotIn("at most 25 lines", calls[1]["messages"][0]["content"])
+
     def test_malformed_tool_rejection_is_distinct_from_other_gateway_errors(self):
         from inquiry_loop.response_types import InvalidToolCallError
         model = engine.create_model("moe")

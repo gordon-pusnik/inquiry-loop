@@ -32,6 +32,24 @@ class OverviewTests(unittest.TestCase):
         self.assertIn("0.0 W", screen)
         self.assertIn("█", sparkline(item["history"]["gpu_temp"], 20))
 
+    def test_shared_moe_worker_switch_updates_header_and_history(self):
+        selected = Mock(model="gemma", max_tokens=2048, last_stats={"prompt_tokens": 99})
+        with patch("inquiry_loop.dashboard.engine_metrics", side_effect=[
+                {"engine": {"model": "gemma"}}, {"engine": {"model": "qwen4", "experts": 10240}},
+                {"engine": {}}]):
+            first, switched, fallback = [
+                dict(snapshot("moe", selected, "chat", False), pid=13351, source="cli")
+                for _ in range(3)]
+        self.assertEqual(first["model"], "gemma")
+        self.assertEqual(first["last"]["prompt_tokens"], 99)
+        self.assertEqual(switched["model"], "qwen4")
+        self.assertNotEqual(identity(first), identity(switched))
+        self.assertNotIn("last", switched)
+        self.assertNotIn("max_tokens", switched["engine"])
+        self.assertIn("qwen4", overview(switched, {}, 80, 24, monitor.clock_time)[0])
+        self.assertEqual(fallback["model"], "gemma")
+        self.assertEqual(selected.model, "gemma")
+
     def test_missing_sample_is_never_fabricated(self):
         item = self.sample({}, {"gpu_temp": [60, None], "gpu_power": [6, "error"]})
         screen = "\n".join(overview(item, item["history"], 100, 24, monitor.clock_time))

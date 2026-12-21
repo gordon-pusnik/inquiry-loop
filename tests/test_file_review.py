@@ -62,6 +62,55 @@ class FileReviewTests(unittest.TestCase):
         self.assertEqual(len(result['matches']), 2)
         self.assertTrue(all(len(m['snippet']) <= 300 for m in result['matches']))
 
+    def test_repeated_page_points_to_next_offset_then_completes(self):
+        page = call('read_file', path=self.path, limit=7)
+        model = ScriptModel([page, page, call('read_file', path=self.path, offset=7), ([], 'Done')])
+        self.assertEqual(agent.run_agent('Review', model, verbose=False), 'Done')
+        hint = model.histories[2][0]["content"]
+        self.assertIn('offset=7', hint)
+        self.assertIn('content', json.loads(model.histories[2][-1]['content']))
+
+    def test_repeated_eof_stops_unproductive_reads(self):
+        page = call('read_file', path=self.path)
+        model = ScriptModel([page] * 5 + [([], 'Stopped')])
+        context = agent.RunContext()
+        agent.run_agent('Review', model, context=context, verbose=False)
+        self.assertEqual(context.status, agent.RunStatus.TOOL_ERROR_LIMIT)
+        self.assertIn('End of file', model.histories[3][-1]['content'])
+
+    def test_changed_page_is_returned(self):
+        page = call('read_file', path=self.path)
+        model = ScriptModel([page, page, ([], 'Done')])
+        first = agent.read_file(self.path)
+        tools = dict(agent.TOOLS, read_file=unittest.mock.Mock(side_effect=[first, dict(first, content='updated')]))
+        agent.run_agent('Review', model, tools=tools, verbose=False)
+        self.assertEqual(json.loads(model.histories[2][-1]['content'])['content'], 'updated')
+
+    def test_missing_edit_arguments_are_omitted_only_from_working_prompt(self):
+        edit = call('write_file', path=self.path, old_text='missing excerpt', content='replacement')
+        model = ScriptModel([edit, call('read_file', path=self.path), ([], 'Done')])
+        context = agent.RunContext()
+        agent.run_agent('Edit', model, context=context, verbose=False)
+        self.assertNotIn('missing excerpt', str(model.histories[1]))
+        self.assertIn('old_text was not found', model.histories[1][0]['content'])
+        self.assertIn('missing excerpt', str(context.messages))
+
+    def test_escaped_table_edit_retries_one_row(self):
+        row = "| Concurrency | ❌ Not started |"
+        updated = "| Concurrency | ✅ Complete |"
+        source = "| Decorators | ✅ Complete |\n" + row + "\n"
+        Path(self.path).write_text(source)
+        escaped = json.dumps(source, ensure_ascii=False)[1:-1]
+        model = ScriptModel([
+            call("read_file", path=self.path),
+            call("write_file", path=self.path, old_text=escaped,
+                 content=escaped.replace("Decorators", "Decorator").replace(row, updated)),
+            call("write_file", path=self.path, old_text=row, content=updated),
+            ([], "Saved")])
+        agent.run_agent("Update Concurrency", model, verbose=False)
+        self.assertIn("decoding JSON escapes", model.histories[2][0]["content"])
+        self.assertEqual(Path(self.path).read_text(), source.replace(row, updated))
+
     def test_partial_review_is_flagged(self):
         model = ScriptModel([call('read_file', path=self.path, limit=7), ([], 'Assessment')])
         answer = agent.run_agent('Review source', model, verbose=False)

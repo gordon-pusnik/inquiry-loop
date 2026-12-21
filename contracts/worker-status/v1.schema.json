@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Inquiry Loop worker status v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "worker_id", "os", "architecture", "healthy", "observed_at", "runtimes"],
+  "properties": {
+    "version": {"const": "v1"},
+    "worker_id": {"$ref": "#/$defs/id"},
+    "os": {"enum": ["macos", "linux", "unknown"]},
+    "architecture": {"enum": ["arm64", "amd64", "unknown"]},
+    "healthy": {"type": ["boolean", "null"]},
+    "observed_at": {"type": "string", "format": "date-time", "pattern": "Z$"},
+    "runtimes": {"type": "array", "items": {"$ref": "#/$defs/runtime"}},
+    "metrics": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cpu_percent": {"$ref": "#/$defs/percent"},
+        "gpu_percent": {"$ref": "#/$defs/percent"},
+        "memory_used_bytes": {"type": ["integer", "null"], "minimum": 0},
+        "gpu_temperature_celsius": {"type": ["number", "null"]},
+        "power_watts": {"type": ["number", "null"], "minimum": 0}
+      }
+    }
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$"},
+    "percent": {"type": ["number", "null"], "minimum": 0, "maximum": 100},
+    "count": {"type": ["integer", "null"], "minimum": 0, "maximum": 2147483647},
+    "label": {"type": "string", "minLength": 1, "maxLength": 256, "pattern": "^[A-Za-z0-9][A-Za-z0-9._+:/@-]*$"},
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["runtime_id", "backend", "capabilities", "model", "readiness", "slots"],
+      "properties": {
+        "runtime_id": {"$ref": "#/$defs/id"},
+        "backend": {"$ref": "#/$defs/id"},
+        "capabilities": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/id"}},
+        "model": {
+          "type": ["object", "null"],
+          "additionalProperties": false,
+          "required": ["id", "revision"],
+          "properties": {
+            "id": {"$ref": "#/$defs/label"},
+            "revision": {"anyOf": [{"$ref": "#/$defs/label"}, {"type": "null"}]}
+          }
+        },
+        "readiness": {"enum": ["ready", "loading", "unavailable", "unknown"]},
+        "slots": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total", "occupied"],
+          "properties": {
+            "total": {"$ref": "#/$defs/count"},
+            "occupied": {"$ref": "#/$defs/count"}
+          }
+        }
+      },
+      "if": {"properties": {"readiness": {"const": "ready"}}},
+      "then": {"properties": {"model": {"type": "object"}}}
+    }
+  }
+}

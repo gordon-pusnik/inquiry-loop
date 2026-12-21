@@ -10,7 +10,7 @@ from inquiry_loop.tool_recovery import _unique_object
 
 
 _READ_ONLY = {"list_dir", "read_file", "search_file", "search_web"}
-_KNOWN_TOOLS = _READ_ONLY | {"write_file", "read_file_image", "run_shell", "run_workspace"}
+_KNOWN_TOOLS = _READ_ONLY | {"write_file", "edit_lines", "read_file_image", "run_shell", "run_workspace"}
 _MIN_WRITE_CHARS = 1024
 _RECEIPT = json.dumps({"duplicate": "Identical result retained at the latest matching call."})
 
@@ -19,7 +19,7 @@ def compaction_enabled():
     return os.environ.get("INQUIRY_CONTEXT_COMPACTION", "false").lower() == "true"
 
 
-def _write_receipt(arguments, result):
+def _write_receipt(arguments, result, *, line_edit=False):
     """Accept only the built-in write_file success shape. Never supply executable content."""
     if len(arguments) < _MIN_WRITE_CHARS or not isinstance(result, str):
         return None
@@ -28,6 +28,13 @@ def _write_receipt(arguments, result):
         saved = json.loads(result, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         return None
+    if line_edit:
+        if (not isinstance(args, dict) or set(args) - {"path", "content", "operation", "start_line", "end_line"}
+                or not isinstance(saved, dict) or set(saved) != {"path","bytes_written","start_line","lines_removed","lines_added"}
+                or not isinstance(args.get("content"), str) or len(args["content"]) < _MIN_WRITE_CHARS
+                or type(saved["bytes_written"]) is not int):
+            return None
+        return json.dumps({**args, "content": "[Completed line edit. Content omitted. Read file before editing.]"})
     if not isinstance(args, dict) or set(args) - {"path", "content", "old_text"}:
         return None
     if not isinstance(saved, dict) or set(saved) != {"path", "bytes_written"}:
@@ -153,10 +160,10 @@ def compact_observations(messages, *, continuation=False, tighter=None, manual=F
         name, args = function.get("name"), function.get("arguments")
         if not isinstance(name, str) or not isinstance(args, str):
             continue
-        if name == "write_file":
+        if name in ("write_file", "edit_lines"):
             if action.get("_replay_items") or call["id"] in replay_ids or call.get("type", "function") != "function":
                 continue
-            if receipt := _write_receipt(args, text):
+            if receipt := _write_receipt(args, text, line_edit=name == "edit_lines"):
                 compact_call = {**call, "function": {**function, "arguments": receipt}}
                 prompt[index - 1] = {**action, "tool_calls": [compact_call]}
             continue

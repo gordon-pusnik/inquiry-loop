@@ -109,3 +109,33 @@ python3 -m benchmarks.benchmark_inference grade \
   .agent/published-inference-mlx.json .agent/published-inference-openai.json \
   benchmarks/results/incident_inference_reviews.json
 ```
+
+## Code tool parity
+
+Run from the repository root with a ready MoE gateway or a configured OpenAI account.
+
+```sh
+python3 -m benchmarks.benchmark_code_parity openai
+python3 -m benchmarks.benchmark_code_parity qwen4
+python3 -m benchmarks.benchmark_code_parity qwen3
+python3 -m benchmarks.benchmark_code_parity gemma
+python3 -m benchmarks.benchmark_code_parity gemma --thinking
+```
+
+Each run gives the shared Code agent eight steps per independent task. It can list, read, search and write files in a fresh temporary workspace. It cannot execute the generated code. The OpenAI option sends synthetic content to the configured model and uses API credits. Selecting a different local model switches the gateway for all clients.
+
+The JSON lines report exact file bytes against the expected edit, terminal status, model attempts, tool errors, repeated name/argument pairs, elapsed seconds and total reported input and output tokens. Alternative correct implementations can miss the exact match. Timing includes model loading on switches. Two small edits are a diagnostic, not a general model ranking.
+
+### First parity check, 2026-12-21
+
+One run per configuration across the attribute and Unicode cases, with the updated M20.9 gateway. Totals include all reported attempts for both tasks. The OpenAI run used the configured GPT-6.3 Astra model. Local models were Qwen3 30B A3B Instruct 2507, Qwen4 35B A3B Instruct E3 and Gemma 4 26B A4B MLX 4-bit.
+
+| Model | Exact edits | Calls | Tool errors | Repeats | Input tokens | Output tokens | Seconds |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| GPT-6.3 Astra | 2/2 | 6 | 0 | 0 | 6,056 | 193 | 12.00 |
+| Qwen3 | 2/2 | 6 | 0 | 0 | 7,217 | 212 | 27.59 |
+| Qwen4 | 2/2 | 7 | 0 | 1 | 8,979 | 302 | 32.12 |
+| Gemma, thinking off | 1/2 | 10 | 3 | 2 | 16,260 | 520 | 76.67 |
+| Gemma, thinking on | 2/2 | 8 | 0 | 0 | 12,630 | 1,038 | 61.93 |
+
+Gemma without thinking reached the tool error limit on the Unicode case. The same case passed with thinking enabled. Both Gemma runs used the corrected template. We did not isolate the effect of removing the extra instructions. The initial Qwen4 startup rejections were excluded and both cases rerun after readiness. Gemma with thinking ran warm. Model switches, cache state and different tokenizers limit direct comparisons.

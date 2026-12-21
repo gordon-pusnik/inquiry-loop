@@ -315,7 +315,8 @@ class SessionRunner:
         if self.backend == 'openai' and isinstance(getattr(model, 'reasoning_effort', None), str):
             settings['reasoning_effort'] = model.reasoning_effort
         if context.budget:
-            settings.update(recovery_calls=context.budget.retries, token_margin=context.budget.margin)
+            settings.update(recovery_calls=context.budget.retries, token_margin=context.budget.margin,
+                            malformed_tool_retries=context.budget.malformed_limit)
         settings.update(run_settings or {})
         context.emit('run_started', {'request': request, 'backend': self.backend,
                                     'model': self.model, 'mode': self.mode, 'max_steps': max_steps,

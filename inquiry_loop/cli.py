@@ -16,8 +16,7 @@ from inquiry_loop.actions import (
     _research_settings, _research_workflow, _run_chat, _snapshot_root, _switch_model, model_entries,
     numbered_model, preview_model_deletion,
 )
-from inquiry_loop.agent import MAX_STEPS, TOOLS, create_model, run_agent
-from inquiry_loop.workspace_files import deletion_tool
+from inquiry_loop.agent import MAX_STEPS, create_model, run_agent
 from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.dashboard import snapshot
 from inquiry_loop.development import add_development_options, configured_image, development_status
@@ -461,7 +460,7 @@ def _code_workflow(dev_image, db):
     if not dev_image:
         if db is None:
             return run_agent
-        return partial(run_agent, tools={**TOOLS, "delete_file": deletion_tool(Path.cwd(), db)})
+        return partial(run_agent, workspace_db=db)
     from inquiry_loop.web.workspace import run_development_agent
 
     return partial(run_development_agent, root=Path.cwd(), image=dev_image, db=db)

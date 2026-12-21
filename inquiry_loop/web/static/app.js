@@ -382,7 +382,7 @@ function showEvent({kind, payload}) {
   } else if (kind === "research_followup") {
     activity("research followup", payload).classList.add("tool-call");
   } else if (kind === "tool_recovery") {
-    if (payload.cause !== "invalid_tool_call") {
+    if (!payload.notice_sent && payload.cause !== "invalid_tool_call") {
       note("Discarded the interrupted tool batch. Requesting one smaller operation.");
     }
   } else if (kind === "answer_recovery") {

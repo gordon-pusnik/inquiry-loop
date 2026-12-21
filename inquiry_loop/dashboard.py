@@ -75,6 +75,13 @@ def snapshot(backend, model, mode, busy, sid=None, base_url=None):
     name = next((v for v in (getattr(model, "model_id", None), getattr(model, "model", None),
                              getattr(model, "model_path", None), engine.get("model"))
                  if isinstance(v, (str, os.PathLike)) and v), "")
+    # A different session can switch the shared MoE worker between polls.
+    active = label(engine.get("model")).strip() if backend == "moe" else ""
+    if active:
+        if active != name:
+            # Local limits and last-request stats describe the selected model.
+            model = None
+        name = active
     result["model"] = label(Path(name).name if os.path.isabs(name) else name)
     for attr, key in (("max_context_tokens", "context"), ("max_tokens", "max_tokens"),
                       ("max_new_tokens", "max_tokens"), ("reasoning_budget", "reasoning_budget")):

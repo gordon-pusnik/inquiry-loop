@@ -7,6 +7,7 @@ import shlex
 import stat
 
 from inquiry_loop import agent
+from inquiry_loop.line_edits import LineEditor
 from inquiry_loop.development import PROGRAMS, DevelopmentRunner
 from inquiry_loop.response_types import RunContext
 from inquiry_loop.workspace_files import database_path, deletion_tool, protected, session_file
@@ -25,6 +26,7 @@ def run_development_agent(request, model, *, root, image, db=None, context=None,
         excluded=lambda path: protected(path.parts) or session_file(root / path, database),
     )
     tools = workspace_tools(root, db=db)
+    tools["edit_lines"].development = development
 
     def mutating(tool):
         def run(*args, **kwargs):
@@ -71,7 +73,7 @@ def workspace_tools(root, *, db=None):
                 raise ValueError("This action requires a regular workspace file.")
         return agent.TOOLS[tool](str(target), **kwargs)
 
-    def run_shell(command):
+    def prepare_shell(command):
         argv = shlex.split(command)
         if not argv:
             raise ValueError("Enter a supported command.")
@@ -149,6 +151,8 @@ def workspace_tools(root, *, db=None):
                     else str(path_in_workspace(arg)) for arg in args]
         elif name in {"cat", "wc", "head", "tail", "mkdir"}:
             options = []
+            if name == "mkdir" and args[:1] == ["-p"]:
+                options, args = ["-p"], args[1:]
             if name in {"head", "tail"} and args:
                 if args[0] == "-n":
                     if len(args) < 2 or not re.fullmatch(r"[0-9]+", args[1]):
@@ -166,12 +170,19 @@ def workspace_tools(root, *, db=None):
             args = [*options, *(str(path) for path in paths)]
         elif name not in {"pwd", "echo", "date"} or (args and name != "echo"):
             raise ValueError("Use the supported workspace commands or file tools.")
-        return agent.run_shell(shlex.join([name, *args]), cwd=root, env=environment)
+        return shlex.join([name, *args]), environment
+
+    def run_shell(command):
+        try:
+            prepared, environment = prepare_shell(command)
+        except ValueError as exc:
+            raise agent.ShellRejected(str(exc)) from exc
+        return agent.run_shell(prepared, cwd=root, env=environment)
 
     tools = {
         "list_dir": lambda path=".": invoke("list_dir", path),
-        "read_file": lambda path, offset=0, limit=agent.FILE_PREVIEW_LIMIT:
-            invoke("read_file", path, offset=offset, limit=limit),
+        "read_file": lambda path, offset=0, limit=agent.FILE_PREVIEW_LIMIT, numbered=False:
+            invoke("read_file", path, offset=offset, limit=limit, numbered=numbered),
         "read_file_image": lambda path, max_dimension=1024:
             invoke("read_file_image", path, max_dimension=max_dimension),
         "search_file": lambda path, query, max_results=10:
@@ -182,4 +193,5 @@ def workspace_tools(root, *, db=None):
         "run_shell": run_shell,
         "search_web": agent.search_web,
     }
+    tools.update(LineEditor(root, db).bind(tools))
     return tools
