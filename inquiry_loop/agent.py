@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import codecs
 import copy
+import inspect
 import json
 import os
 import shlex
@@ -21,7 +22,7 @@ from inquiry_loop.line_edits import (CompactionPlaceholder, EditRejected, LineEd
                                      check_write_content, numbered_page, revision)
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.token_budget import MAX_STEPS, omit_turns
-from inquiry_loop.tool_recovery import DiscoveryGuard, ToolRecovery
+from inquiry_loop.tool_recovery import DiscoveryGuard, ToolRecovery, UnchangedWriteRecovery, restricted_model
 from inquiry_loop.workspace_files import deletion_tool
 from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus, user_message
@@ -605,7 +606,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     rejected_noops = set()
     rejected_messages = set()
     rejected_reason = ""
-    already_saved = False
+    unchanged_guard = None
     consecutive_errors = 0
     omitted_turns = 0
     final_instruction = {"role": "system", "content": (
@@ -637,9 +638,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             hints.append(checks.hint())
         if discovery and discovery[1]:
             hints.append(discovery[1])
-        if already_saved:
-            hints.append("The requested file content was already saved. Do not rewrite it. "
-                         "Report completed checks and any remaining work.")
+        if unchanged_guard and not final_turn:
+            hints.append(unchanged_guard.hint())
             if workspace_passed:
                 hints.append("The last workspace command exited successfully.")
         elif rejected_reason:
@@ -662,12 +662,24 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             step = turn + context.recovery_calls + note_steps
         context.emit('model_started', {'step': step + 1, 'message_count': len(prompt)})
         model_started = time.monotonic()
+        allowed = unchanged_guard.allowed() if unchanged_guard else None
+        turn_model = restricted_model(model, allowed) if allowed is not None else model
+        options = {}
+        if consecutive_errors >= 3 or allowed == set():
+            # Older adapters accept only messages. Dispatch remains guarded either way.
+            try:
+                inspect.signature(turn_model.respond).bind(prompt, allow_tools=False)
+            except (TypeError, ValueError):
+                pass
+            else:
+                options["allow_tools"] = False
         raw_response = context.respond(
-            model, prompt, metrics=metrics, retry_allowed=not final_turn, answer_mode="code", tool_recovery=recovery,
+            turn_model, prompt, metrics=metrics, retry_allowed=not final_turn,
+            answer_mode="code", tool_recovery=recovery, **options,
             final_instruction=final_instruction if step == max_steps - 2 else None)
         step = turn + context.recovery_calls + note_steps
         final_turn = final_turn or step == max_steps - 1
-        response = ModelResponse.coerce(raw_response, getattr(model, "last_stats", None))
+        response = ModelResponse.coerce(raw_response, getattr(turn_model, "last_stats", None))
         if context.status == RunStatus.INCOMPLETE:
             progress = ""
             if saved_paths:
@@ -691,6 +703,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         context.record_replay_items(messages, response)
         if not tool_calls:
             status = RunStatus.TOOL_ERROR_LIMIT if consecutive_errors >= 3 else RunStatus.COMPLETED
+            if unchanged_guard and consecutive_errors >= 3 and (not workspace_passed or not text.strip()):
+                text = unchanged_guard.summary(saved_paths.values())
             if discovery:
                 summary, warning = discovery
                 if warning:
@@ -698,6 +712,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 text = summary + "\n\n" + text
             return context.finish(status, text + _read_scope_note(reads), messages)
         if final_turn:
+            if unchanged_guard and consecutive_errors >= 3:
+                summary = unchanged_guard.summary(saved_paths.values())
+                return context.finish(RunStatus.TOOL_ERROR_LIMIT, summary + _read_scope_note(reads), messages)
             reason = "repeated tool errors" if consecutive_errors >= 3 else "the step budget"
             status = RunStatus.TOOL_ERROR_LIMIT if consecutive_errors >= 3 else RunStatus.STEP_LIMIT
             return context.finish(status, f"Stopped: reached {reason} without an answer; no further tools were executed." + _read_scope_note(reads), messages)
@@ -715,6 +732,11 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             else:
                 observation = None
 
+            # Check again at dispatch, including later calls in the same batch.
+            guard_blocked = (observation is None and unchanged_guard is not None
+                             and not unchanged_guard.permits(call["name"], args))
+            if guard_blocked:
+                observation = {"error": "Blocked during unchanged-write recovery. " + unchanged_guard.hint()}
             if observation is None and call["name"] == "run_workspace":
                 if reason := checks.block(args):
                     observation = {"error": reason}
@@ -753,7 +775,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 observation = {"error": "File already saved. Read it before another full replacement, "
                                         "or continue with the next unfinished file."}
             rejected = False
-            unchanged = False
+            unchanged = guard_blocked and call["name"] == "write_file"
             if observation is None:
                 context.check_cancelled()
                 try:
@@ -788,8 +810,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     observation = {"error": f"ValueError: {exc}"}
                 except UnchangedFileError as exc:
                     unchanged = True
-                    hint = "The last workspace command exited successfully. " if workspace_passed else ""
-                    observation = {"error": f"{exc} {hint}Do not rewrite it. Report completed checks and any remaining work."}
+                    unchanged_guard = UnchangedWriteRecovery(path, tools)
+                    observation = {"error": f"{exc} {unchanged_guard.hint()}"}
                 except Exception as exc:  # a failed tool is an observation, not a crash
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
                 context.check_cancelled()
@@ -815,7 +837,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     elif call["name"] in ("write_file", "edit_lines", "delete_file") and isinstance(path, str):
                         checks.saved(path)
 
-            if not blocked:
+            if not blocked and not guard_blocked:
                 verified_operation = None
                 success = (isinstance(observation, dict) and "error" not in observation
                            and observation.get("exit_code", 0) == 0 and not observation.get("timed_out")
@@ -866,6 +888,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 recovery.check_outcome()
             failed = isinstance(observation, dict) and "error" in observation
             consecutive_errors = consecutive_errors + 1 if failed else 0
+            if unchanged_guard and not failed and isinstance(observation, dict):
+                unchanged_guard.observe(call["name"], args, observation)
             if failed and verbose:
                 print(f"  Tool error: {observation['error']}")
             if not failed and call["name"] in ("read_file", "write_file", "edit_lines"):
@@ -886,7 +910,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 saved_paths.pop(os.path.realpath(observation["path"]), None)
                 reads.pop(os.path.realpath(observation["path"]), None)
             if not failed and call["name"] in ("write_file", "edit_lines"):
-                already_saved = False
+                unchanged_guard = None
                 rejected_reason = ""
                 path = os.path.realpath(observation["path"])
                 if type(observation.get("bytes_written")) is int:
@@ -959,7 +983,6 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 missing = (call["name"] == "write_file" and failed and
                            str(observation["error"]).startswith("ValueError: No edit made. old_text was not found."))
                 if failed and (noop or missing or unchanged or (rejected and not path_failure and call["name"] == "write_file")):
-                    already_saved = unchanged
                     if noop:
                         rejected_noops.add((args["path"], args["old_text"]))
                         rejected_reason = "Rejected unchanged replacement."

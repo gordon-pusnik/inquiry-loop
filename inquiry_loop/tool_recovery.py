@@ -228,3 +228,65 @@ class ToolRecovery:
                     "numbered=true and save a fix before repeating this command.")
         if duplicate:
             raise ValueError(f"Stopped before repeating a completed {name} after recovery.")
+
+
+class UnchangedWriteRecovery:
+    """Per-request guard after a byte-identical full-file replacement."""
+
+    def __init__(self, path, tools):
+        self.path = path
+        self.inspect = {"read_file", "search_file", "list_dir", "run_workspace"} & tools.keys()
+        self.edit = "edit_lines" if "edit_lines" in tools else "write_file"
+        self.inspected = not self.inspect
+        self.last_check = ""
+
+    def hint(self):
+        target = json.dumps(self.path)
+        text = f"write_file proposed identical content for {target}. Do not repeat the full write. "
+        if "run_workspace" in self.inspect:
+            text += ("For compiler warnings, get diagnostics with run_workspace before editing. "
+                     "Inspect stderr even on exit 0. Recompile after the fix. ")
+            if self.path.endswith(".rs"):
+                text += ('For standalone Rust use program rustc with args ' +
+                         json.dumps(["--emit=metadata", self.path]) + ". Use cargo check for Cargo projects. ")
+        if self.edit == "edit_lines":
+            text += "Read the affected lines with read_file(numbered=true), then use edit_lines for a small change."
+        else:
+            text += "Inspect the source and replace only a unique old_text excerpt."
+        return text
+
+    def allowed(self):
+        return self.inspect | ({self.edit} if self.inspected else set())
+
+    def permits(self, name, args):
+        return name in self.allowed() and (name != "write_file" or
+            (isinstance(args, dict) and isinstance(args.get("old_text"), str)))
+
+    def observe(self, name, args, result):
+        if name == "run_workspace" and type(result.get("exit_code")) is int:
+            self.last_check = f"Last workspace check: {args.get('program')} exited {result['exit_code']}."
+            self.inspected = True
+        elif name == "read_file" and os.path.normpath(args.get("path", "")) == os.path.normpath(self.path):
+            self.inspected = True
+
+    def summary(self, saved):
+        parts = ["Stopped after repeated tool errors. No fix was verified."]
+        if saved:
+            parts.append("Earlier saves: " + ", ".join(f"`{name}`" for name in saved) + ".")
+        if self.last_check:
+            parts.append(self.last_check)
+        parts.append(self.hint())
+        return " ".join(parts)
+
+
+def restricted_model(model, names):
+    """Limit only this turn's advertised tools, including flat Responses schemas."""
+    import copy
+
+    for attr in ("tool_schemas", "tools"):
+        schemas = getattr(model, attr, None)
+        if isinstance(schemas, (list, tuple)):
+            limited = copy.copy(model)
+            setattr(limited, attr, [s for s in schemas if s.get("function", s).get("name") in names])
+            return limited
+    return model

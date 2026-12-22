@@ -45,6 +45,49 @@ class ToolRecoveryTests(unittest.TestCase):
         return agent.run_agent("Edit draft", self.model, tools=self.tools, context=self.context,
                                max_steps=steps, metrics=self.metrics, verbose=False)
 
+    def test_unchanged_rust_write_inspect_edit_and_recompile(self):
+        from inquiry_loop.development import DEVELOPMENT_SCHEMA
+        source = self.root / "demo.rs"
+        original = "fn main() { let x = 1; }\n"
+        source.write_text(original)
+        schemas = self.model.tool_schemas = [*agent.TOOL_SCHEMAS, DEVELOPMENT_SCHEMA]
+        runner = self.tools["run_workspace"] = Mock(side_effect=[
+            {"exit_code": 0, "stderr": "warning: unused variable x"},
+            {"exit_code": 0, "stderr": ""}])
+        def compile_step(i):
+            return operation(call(i, "run_workspace", program="rustc", args=["--emit=metadata", "demo.rs"]))
+        self.execute(operation(call("read", "read_file", path="demo.rs")),
+                     operation(call("same", "write_file", path="demo.rs", content=original)),
+                     compile_step("check"),
+                     operation(call("number", "read_file", path="demo.rs", numbered=True)),
+                     operation(call("fix", "edit_lines", path="demo.rs", start_line=1, content="fn main() {}")),
+                     compile_step("verify"), self.done)
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+        self.assertEqual(source.read_text().strip(), "fn main() {}")
+        self.assertEqual(runner.call_count, 2)
+        self.assertIs(self.model.tool_schemas, schemas)
+        hint = self.model.respond.call_args_list[2].args[0][0]["content"]
+        for word in ("rustc", "stderr", "edit_lines", "numbered=true"):
+            self.assertIn(word, hint)
+
+    def test_unchanged_batch_blocks_repeats_and_reports_file(self):
+        same = lambda i: call(i, "write_file", path="draft.txt", content="Header\r\nOld\r\nFooter\r\n")
+        result = self.execute(operation(same("a"), same("b")), operation(same("c")), operation(self.edit))
+        self.write.assert_called_once()
+        self.assertIs(self.model.respond.call_args.kwargs["allow_tools"], False)
+        self.assertEqual(self.context.status, RunStatus.TOOL_ERROR_LIMIT)
+        for word in ("draft.txt", "write_file", "identical", "edit_lines"):
+            self.assertIn(word, result)
+
+    def test_recovery_filters_both_schema_formats_without_mutating_model(self):
+        from inquiry_loop.tool_recovery import restricted_model
+        for attr, schemas in (("tools", [s["function"] for s in agent.TOOL_SCHEMAS]),
+                              ("tool_schemas", agent.TOOL_SCHEMAS)):
+            setattr(self.model, attr, schemas)
+            limited = restricted_model(self.model, {"read_file"})
+            self.assertEqual(len(getattr(limited, attr)), 1)
+            self.assertIs(getattr(self.model, attr), schemas)
+
     def test_capstone_malformed_then_empty_output_limit_after_write(self):
         self.model.retry_tool_without_thinking = True
         self.model.max_tokens = 2048
