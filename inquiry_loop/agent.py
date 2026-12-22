@@ -25,7 +25,7 @@ from inquiry_loop.token_budget import MAX_STEPS, omit_turns
 from inquiry_loop.tool_recovery import DiscoveryGuard, ToolRecovery, UnchangedWriteRecovery, restricted_model
 from inquiry_loop.workspace_files import deletion_tool
 from inquiry_loop.workspace_instructions import read_workspace_instructions
-from inquiry_loop.response_types import ModelResponse, RunContext, RunStatus, user_message
+from inquiry_loop.response_types import InvalidToolCallError, ModelResponse, RunContext, RunStatus, user_message
 
 SHELL_TIMEOUT = 15
 FILE_PREVIEW_LIMIT = 4000
@@ -673,10 +673,16 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 pass
             else:
                 options["allow_tools"] = False
-        raw_response = context.respond(
-            turn_model, prompt, metrics=metrics, retry_allowed=not final_turn,
-            answer_mode="code", tool_recovery=recovery, **options,
-            final_instruction=final_instruction if step == max_steps - 2 else None)
+        try:
+            raw_response = context.respond(
+                turn_model, prompt, metrics=metrics, retry_allowed=not final_turn,
+                answer_mode="code", tool_recovery=recovery, **options,
+                final_instruction=final_instruction if step == max_steps - 2 else None)
+        except InvalidToolCallError:
+            if not unchanged_guard:
+                raise
+            summary = unchanged_guard.summary(saved_paths.values(), invalid_call=True)
+            return context.finish(RunStatus.INCOMPLETE, summary + _read_scope_note(reads), messages)
         step = turn + context.recovery_calls + note_steps
         final_turn = final_turn or step == max_steps - 1
         response = ModelResponse.coerce(raw_response, getattr(turn_model, "last_stats", None))

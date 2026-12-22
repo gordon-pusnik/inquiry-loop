@@ -15,6 +15,46 @@ from inquiry_loop.response_types import ModelTokenLimitError
 
 
 class MoeTests(unittest.TestCase):
+    @patch.dict(os.environ, MOE_GEMMA_THINKING="false")
+    def test_gemma_unchanged_write_keeps_declarations_but_blocks_repeat(self):
+        from inquiry_loop import agent
+        from inquiry_loop.web.workspace import workspace_tools
+        from unittest.mock import Mock
+
+        name = "gemma-4-26b-a4b-it-mlx-4bit-moe"
+        calls = []
+        source = "fn main() {}"
+        def serve(request):
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": name}]})
+            body = json.loads(request.content)
+            calls.append(body)
+            if len(calls) < 4:
+                self.assertEqual(body["tools"], calls[0]["tools"])
+                tool = "read_file" if len(calls) == 1 else "write_file"
+                args = {"path": "demo.rs"}
+                if tool == "write_file":
+                    args["content"] = source if len(calls) == 2 else "unsafe replacement"
+                message = {"role": "assistant", "content": None, "tool_calls": [
+                    {"id": str(len(calls)), "type": "function",
+                     "function": {"name": tool, "arguments": json.dumps(args)}}]}
+            else:
+                message = {"role": "assistant", "content": "Unresolved"}
+            return httpx.Response(200, json={"choices": [{"message": message,
+                "finish_reason": "tool_calls" if "tool_calls" in message else "stop"}]})
+
+        with patch.object(self, "respond", serve), TemporaryDirectory() as folder:
+            path = Path(folder) / "demo.rs"
+            path.write_text(source)
+            tools = workspace_tools(Path(folder))
+            writer = tools["write_file"] = Mock(wraps=tools["write_file"])
+            model = moe_eng.MoeModel(tool_schemas=agent.TOOL_SCHEMAS, model=name)
+            self.addCleanup(model.close)
+            agent.run_agent("Fix Rust warnings", model, tools=tools, verbose=False)
+            self.assertIn("Only these tools", calls[2]["messages"][0]["content"])
+            writer.assert_called_once()
+            self.assertEqual(path.read_text(), source)
+
     @patch.dict(os.environ, MOE_GEMMA_THINKING="true", MOE_MAX_TOKENS="4096")
     def test_gemma_thinking_requires_support_and_respects_worker_cap(self):
         name = "gemma-4-26b-a4b-it-mlx-4bit-moe"

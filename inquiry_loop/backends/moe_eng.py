@@ -132,6 +132,8 @@ class MoeModel(LocalChatModel):
             if self.model not in names:
                 raise ValueError("Select a served MoE Engine model with /models moe.")
             selected = next(row for row in rows if getattr(row, "id", None) == self.model)
+            # The Gemma gateway rejects undeclared calls before local dispatch.
+            self.stable_edit_schemas = "gemma" in self.model.lower()
             self.inspect_after_write = "qwen" in self.model.lower()
             self.supports_user_images = _advertises_images(selected)
             ceiling = getattr(selected, "max_output_tokens", None)

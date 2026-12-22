@@ -249,6 +249,8 @@ class UnchangedWriteRecovery:
             if self.path.endswith(".rs"):
                 text += ('For standalone Rust use program rustc with args ' +
                          json.dumps(["--emit=metadata", self.path]) + ". Use cargo check for Cargo projects. ")
+        if not self.inspected:
+            return text + "Inspect first. Only these tools may run now: " + ", ".join(sorted(self.inspect)) + "."
         if self.edit == "edit_lines":
             text += "Read the affected lines with read_file(numbered=true), then use edit_lines for a small change."
         else:
@@ -269,13 +271,17 @@ class UnchangedWriteRecovery:
         elif name == "read_file" and os.path.normpath(args.get("path", "")) == os.path.normpath(self.path):
             self.inspected = True
 
-    def summary(self, saved):
-        parts = ["Stopped after repeated tool errors. No fix was verified."]
+    def summary(self, saved, *, invalid_call=False):
+        reason = ("The engine rejected the next tool call. Nothing from that response ran."
+                  if invalid_call else "Stopped after repeated tool errors.")
+        parts = [reason, "No fix was verified."]
         if saved:
             parts.append("Earlier saves: " + ", ".join(f"`{name}`" for name in saved) + ".")
         if self.last_check:
             parts.append(self.last_check)
         parts.append(self.hint())
+        if not self.inspected and self.edit == "edit_lines":
+            parts.append("After inspection, use edit_lines on the affected lines.")
         return " ".join(parts)
 
 
@@ -283,6 +289,8 @@ def restricted_model(model, names):
     """Limit only this turn's advertised tools, including flat Responses schemas."""
     import copy
 
+    if getattr(model, "stable_edit_schemas", False) is True:
+        return model  # The dispatch guard still enforces the same permissions.
     for attr in ("tool_schemas", "tools"):
         schemas = getattr(model, attr, None)
         if isinstance(schemas, (list, tuple)):

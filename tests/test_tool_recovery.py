@@ -67,8 +67,19 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual(runner.call_count, 2)
         self.assertIs(self.model.tool_schemas, schemas)
         hint = self.model.respond.call_args_list[2].args[0][0]["content"]
-        for word in ("rustc", "stderr", "edit_lines", "numbered=true"):
+        self.assertNotIn("edit_lines", hint.split("proposed identical content")[-1])
+        self.assertIn("edit_lines", self.model.respond.call_args_list[3].args[0][0]["content"])
+        for word in ("rustc", "stderr", "run_workspace"):
             self.assertIn(word, hint)
+
+    def test_unchanged_gateway_rejection_without_retry_reports_next_step(self):
+        self.context.budget = TokenBudget(retries=0)
+        same = call("same", "write_file", path="draft.txt", content="Header\r\nOld\r\nFooter\r\n")
+        result = self.execute(operation(same), InvalidToolCallError("undeclared tool"))
+        self.assertEqual(self.context.status, RunStatus.INCOMPLETE)
+        self.assertIn("draft.txt", result)
+        self.assertIn("engine rejected", result)
+        self.write.assert_called_once()
 
     def test_unchanged_batch_blocks_repeats_and_reports_file(self):
         same = lambda i: call(i, "write_file", path="draft.txt", content="Header\r\nOld\r\nFooter\r\n")
