@@ -103,6 +103,40 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertIn("warning: unused variable x", result)
         self.assertEqual(self.rust.read_text(), self.source)
 
+    def test_program_success_cannot_hide_unused_rust_fields(self):
+        warning = "warning: fields `active` and `sign_in_count` are never read"
+        self.tools["run_workspace"] = Mock(side_effect=[
+            {"exit_code": 0, "stderr": warning}, {"exit_code": 0, "stderr": "", "stdout": "OK"}])
+        self.model.respond.side_effect = [
+            operation(call("compile", "run_workspace", program="rustc", args=["demo.rs"])),
+            operation(call("run", "run_workspace", program="./demo", args=[])),
+            ModelResponse([], "The code now compiles with zero warnings.")]
+        result = agent.run_agent("05_structs_enums is also generating warnings, please fix",
+                                 self.model, tools=self.tools, context=self.context, verbose=False)
+        self.assertEqual(self.context.status, RunStatus.INCOMPLETE)
+        self.assertIn(warning, result)
+        self.assertNotIn("zero warnings", result)
+        self.assertIn("Derived Debug", self.model.respond.call_args.args[0][0]["content"])
+
+    def test_only_clean_same_source_recompile_clears_warning(self):
+        from inquiry_loop.tool_recovery import RustWarningChecks
+        checks = RustWarningChecks("Please fix compiler warnings")
+        clean = {"exit_code": 0, "stderr": ""}
+        args = {"program": "rustc", "args": ["src/demo.rs"]}
+        checks.observe(args, dict(clean, stderr="warning: dead code"))
+        checks.observe(dict(args, args=["other.rs"]), clean)
+        self.assertIn("dead code", checks.report())
+        checks.observe(dict(args, args=["-Awarnings", "src/demo.rs"]), clean)
+        self.assertTrue(checks.pending)
+        checks.observe(dict(args, cwd="src", args=["./demo.rs"]), clean)
+        self.assertFalse(checks.pending)
+        checks.saved("./src/demo.rs")
+        self.assertIn("Source changed", checks.report())
+        checks.observe(args, dict(clean, output_limit_exceeded=True))
+        self.assertTrue(checks.pending)
+        checks.observe(args, clean)
+        self.assertFalse(checks.pending)
+
     def test_rust_diagnostic_scope(self):
         from inquiry_loop.tool_recovery import UnchangedWriteRecovery
         guard = UnchangedWriteRecovery("src/demo.rs", {"run_workspace": Mock()})

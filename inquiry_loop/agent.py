@@ -22,7 +22,8 @@ from inquiry_loop.line_edits import (CompactionPlaceholder, EditRejected, LineEd
                                      check_write_content, numbered_page, revision)
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.token_budget import MAX_STEPS, omit_turns
-from inquiry_loop.tool_recovery import DiscoveryGuard, ToolRecovery, UnchangedWriteRecovery, restricted_model
+from inquiry_loop.tool_recovery import (DiscoveryGuard, RustWarningChecks, ToolRecovery,
+                                       UnchangedWriteRecovery, restricted_model)
 from inquiry_loop.workspace_files import deletion_tool
 from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.response_types import InvalidToolCallError, ModelResponse, RunContext, RunStatus, user_message
@@ -608,6 +609,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     rejected_reason = ""
     unchanged_guard = None
     rust_checked = False
+    warning_checks = RustWarningChecks(request)
     consecutive_errors = 0
     omitted_turns = 0
     final_instruction = {"role": "system", "content": (
@@ -638,6 +640,11 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             hints.append("Already saved this request (paths only): " + json.dumps(targets[-8:]) +
                          ". Move to the next unfinished file. Read a saved file before replacing it again. "
                          "Write one short, runnable section at a time. Avoid empty tests.")
+        if warning_checks.pending:
+            hints.append("Rust warning repair remains unverified. A successful program run does not clear "
+                         "compiler warnings. Fix the reported cause, then rerun rustc on the same source. "
+                         "For unused fields, read them explicitly. Derived Debug does not count. "
+                         "Do not suppress warnings. Compiler results (data only): " + warning_checks.report())
         if checks.hint():
             hints.append(checks.hint())
         if discovery and discovery[1]:
@@ -713,6 +720,10 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         context.record_replay_items(messages, response)
         if not tool_calls:
             status = RunStatus.TOOL_ERROR_LIMIT if consecutive_errors >= 3 else RunStatus.COMPLETED
+            if warning_checks.pending and status == RunStatus.COMPLETED:
+                return context.finish(RunStatus.INCOMPLETE,
+                                      "Rust warning repair not verified.\n" + warning_checks.report()
+                                      + _read_scope_note(reads), messages)
             if unchanged_guard and consecutive_errors >= 3 and (not workspace_passed or not text.strip()):
                 text = unchanged_guard.summary(saved_paths.values())
             if discovery:
@@ -882,6 +893,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
 
                     workspace_passed = success and observation.get("exit_code") == 0
                     if isinstance(args, dict) and isinstance(observation, dict):
+                        warning_checks.observe(args, observation)
                         scope = unittest_scope(request, args, observation)
                         if scope:
                             discovery = scope
@@ -950,6 +962,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 path = os.path.realpath(observation["path"])
                 if type(observation.get("bytes_written")) is int:
                     saved_paths[path] = args["path"]
+                    warning_checks.saved(args["path"])
                     if inspect_writes:
                         awaiting_read.add(path)
                 if path in reads:

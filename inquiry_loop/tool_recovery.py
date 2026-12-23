@@ -232,6 +232,55 @@ class ToolRecovery:
             raise ValueError(f"Stopped before repeating a completed {name} after recovery.")
 
 
+def rust_warning_request(request):
+    return (isinstance(request, str) and re.search(r"\bwarnings?\b", request, re.I)
+            and re.search(r"\b(fix|resolve|remove|correct|eliminate)\b", request, re.I))
+
+
+class RustWarningChecks:
+    """Keep compiler evidence separate from later commands such as running a binary."""
+
+    def __init__(self, request):
+        self.enabled = bool(rust_warning_request(request))
+        self.pending = {}
+        self.checked = set()
+
+    def observe(self, args, result):
+        if not self.enabled or args.get("program") != "rustc":
+            return
+        argv = args.get("args")
+        cwd = args.get("cwd", ".")
+        if not isinstance(argv, list) or not isinstance(cwd, str) or not all(isinstance(a, str) for a in argv):
+            return
+        sources = [a for a in argv if a.endswith(".rs") and not a.startswith("-")]
+        if len(sources) != 1:
+            return
+        path = os.path.normpath(os.path.join(cwd, sources[0]))
+        self.checked.add(path)
+        raw = result.get("stderr")
+        stderr = re.sub(r"\x1b\[[0-9;]*m", "", raw).strip() if isinstance(raw, str) else ""
+        if (result.get("exit_code") != 0 or result.get("error") or result.get("timed_out")
+                or result.get("output_limit_exceeded") or not isinstance(raw, str)):
+            issue = "Compilation failed or diagnostics were incomplete."
+        elif any(a.startswith(("-A", "--allow", "--cap-lints", "--print", "--version", "--help"))
+                 for a in argv):
+            issue = "Recompile without suppressing lints or using informational flags."
+        elif stderr:
+            issue = "rustc still reported diagnostics despite exit 0."
+        else:
+            self.pending.pop(path, None)
+            return
+        self.pending[path] = issue + ("\n" + stderr[:1200] if stderr else "")
+
+    def saved(self, path):
+        path = os.path.normpath(path)
+        if path in self.checked:
+            self.pending[path] = "Source changed after compilation. Recompile this version."
+
+    def report(self):
+        return "\n".join(f"`{path}` — {issue}" for path, issue in self.pending.items())
+
+
 class UnchangedWriteRecovery:
     """Per-request guard after a byte-identical full-file replacement."""
 
@@ -248,9 +297,7 @@ class UnchangedWriteRecovery:
     def rust_diagnostic(self, request, root):
         """One compile-only check for an explicit standalone Rust warning repair."""
         if ("run_workspace" not in self.inspect or not self.path.endswith(".rs")
-                or not isinstance(request, str)
-                or not re.search(r"\bwarnings?\b", request, re.I)
-                or not re.search(r"\b(fix|resolve|remove|correct|eliminate)\b", request, re.I)
+                or not rust_warning_request(request)
                 or re.search(r"\b(no|not|never|without|avoid|skip|only|cargo)\b|n['’]t", request, re.I)):
             return None
         source = Path(self.path)
