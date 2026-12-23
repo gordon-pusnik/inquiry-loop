@@ -36,7 +36,7 @@ def _effect_key(name, args):
     if name == "run_shell":
         return name, tuple(shlex.split(args["command"]))
     if name == "run_workspace":
-        return name, args["program"], tuple(args["args"]), os.path.normpath(args.get("cwd", "."))
+        return name, args["program"], tuple(args.get("args", ())), os.path.normpath(args.get("cwd", "."))
     # Do not keep a second copy of a potentially large file in the guard.
     def digest(text):
         return hashlib.sha256(text.encode("utf-8")).digest() if text is not None else None

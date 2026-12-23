@@ -37,6 +37,8 @@ Build the [development image](cli.md#compile-and-run-workspace-code), set `INQUI
 
 Code rejects `write_file` and `edit_lines` content containing a standalone write or line-edit placeholder from compacted history. The agent can still match a previously saved placeholder with `old_text` to repair it.
 
+For a compiled executable with no arguments, `run_workspace` accepts `{"program":"./validation_tests"}` or an explicit `"args":[]`. Compile and execute it in the same request so the Docker copy retains the binary.
+
 For explicit warning fixes using `rustc`, Code mode tracks compiler stderr by source file. A successful executable run cannot clear a compiler diagnostic. After editing a checked file, compile it again. If diagnostics remain or the check is stale, the run reports **incomplete** with the outstanding evidence. This check covers direct `rustc` calls inside the development runner. Cargo and host compiler results can differ.
 
 For a request to fix Rust warnings, an unchanged full write to a standalone `.rs` file can trigger one automatic `run_workspace` check in the same step. It runs `rustc --emit=metadata` in Docker and returns diagnostics before the next model turn. It does not run the program. This check requires development tools and skips Cargo projects and requests where Rust compilation was already attempted.

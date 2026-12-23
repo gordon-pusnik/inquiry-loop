@@ -138,7 +138,7 @@ class DevelopmentTests(unittest.TestCase):
               patch.object(runner, "_command", return_value=result) as command):
             runner.run("g++", ["main.cpp", "-o", "hello"])
             name = runner.container
-            runner.run("./hello", [])
+            runner.run("./hello")
             runner.close()
         create, start, stage, compile_, run, remove = [call.args[0] for call in command.call_args_list]
         self.assertIn("--network=none", create)

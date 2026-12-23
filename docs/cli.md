@@ -28,6 +28,33 @@ Run these commands from the repository root. See the [Getting Started](../README
 
 Set credentials in `.env` or in the environment. Existing environment variables take precedence. `.env` and the default `.agent/` trace directory are ignored by Git. Keep [`.env.example`](../.env.example) limited to placeholders.
 
+## Remote MoE inference over SSH
+
+The Fedora CLI runs the agent and workspace tools locally. Prompts, source excerpts and tool results travel to the inference Mac. Keep the MoE API on the Mac’s loopback interface at port 8091 and enable SSH access for your account.
+
+From the Inquiry Loop checkout on Fedora, install the CLI with Python 3.11 or newer and open the tunnel. Replace `macuser@mac-host` with your SSH destination. Leave this terminal open.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+ssh -N -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 \
+  -L 127.0.0.1:8091:127.0.0.1:8091 macuser@mac-host
+```
+
+In a second Fedora terminal, start in the same checkout. Verify model discovery, then launch the CLI from the project you want to edit.
+
+```bash
+export MOE_BASE_URL=http://127.0.0.1:8091/v1
+curl -fsS "$MOE_BASE_URL/models"
+APP="$PWD"
+cd /path/to/project
+"$APP/.venv/bin/python" "$APP/agent.py" --llm moe -i
+```
+
+If Fedora port 8091 is busy, change the first port in the forwarding rule and the port in `MOE_BASE_URL`. The destination port stays 8091. For compilation and tests, [configure Docker on Fedora](#compile-and-run-workspace-code) and confirm `docker ps` works in the CLI terminal before launch.
+
+Run `.venv/bin/python agent.py --dashboard` from the Fedora checkout in another terminal. The dashboard discovers local clients and displays shared engine metrics. To check concurrency, send distinct prompts from Fedora and the Mac web app using the same model. Confirm each session receives its own answer and accepts a follow-up. One active request and one queued request can appear while both clients are busy.
+
 ## Context monitoring
 
 The token summary shows prompt plus generated tokens for the latest model attempt. For example, `total 26,814 / 32,768 (81.8% of context)` triggers **High context usage** at the default 80% threshold. Tool calls can trigger this notice before the next model call. Each attempt is measured independently. Reasoning tokens already included in generated tokens count once.
@@ -241,6 +268,8 @@ For `python3 -m unittest discover`, Code shows the latest discovery command, wor
 If shell validation rejects a command before execution, Code can continue with a corrected call. For development commands in a subdirectory, pass a workspace-relative `cwd` to `run_workspace` instead of chaining `cd` with `&&`.
 
 Create directories with `run_shell` using `mkdir -p python/capstone/testing`, then use `write_file` with a filename inside the directory. If `list_dir` reports a missing directory, Code blocks writing a placeholder file at that path for the rest of the request. When repeated tool errors end with a file path conflict, Code reports the failed write directly. For a single pipe-prefixed table row in a Markdown file, `edit_lines` checks that exactly one line is selected and the first cell matches. Read with `numbered=true` to locate the row and verify it after saving. To rename a row, use `write_file` with a unique `old_text`. Identical full-file replacements leave the file untouched. After two consecutive identical successful results from the same directory listing, file search, shell or workspace command, Code blocks further consecutive repeats. A different operation resets that check. Rejected writes and blocked repeats count toward the three-error limit. Consecutive identical file pages are checked again. If unchanged, the agent receives the next offset or an end-of-file reminder. Three consecutive tool errors, including repeated pages, trigger a final answer. **File inspection was partial** means the agent did not read a complete version during this request. **Modified after inspection** means it read an earlier version in full and then edited the file. Reading the entire latest version clears the notice. `run_shell` launches allowlisted executables, including `git`, with output and time limits. In `/code` mode, you can ask the agent to run commands such as `git status --short`, `git diff`, or `git log -5 --oneline`. The default Code budget is 16 model responses per request. The last response is reserved for the answer, which leaves up to 15 tool-enabled turns. Set `INQUIRY_MAX_STEPS=24` in Inquiry Loop’s `.env` and restart to allow up to 23 tool-enabled turns. Summary generation and recovery can use part of that budget. Use `--max-steps 24` for a one-launch override. The flag takes precedence over the exported environment variable, and the exported variable takes precedence over `.env`.
+
+For a compiled executable with no arguments, `run_workspace` accepts `{"program":"./validation_tests"}` or an explicit `"args":[]`. Compile and execute it in the same request so the Docker copy retains the binary.
 
 For explicit warning fixes using `rustc`, Code mode tracks compiler stderr by source file. A successful executable run cannot clear a compiler diagnostic. After editing a checked file, compile it again. If diagnostics remain or the check is stale, the run reports **incomplete** with the outstanding evidence. This check covers direct `rustc` calls inside the development runner. Cargo and host compiler results can differ.
 

@@ -137,6 +137,18 @@ class ToolRecoveryTests(unittest.TestCase):
         checks.observe(args, clean)
         self.assertFalse(checks.pending)
 
+    def test_no_argument_executable_recovery_matches_explicit_empty_args(self):
+        from inquiry_loop.development import DEVELOPMENT_SCHEMA
+
+        guard = ToolRecovery([DEVELOPMENT_SCHEMA])
+        args = {"program": "./validation_tests"}
+        tool = {"run_workspace": Mock()}
+        self.assertIsNone(guard.validate(operation(call("one", "run_workspace", **args)), tool))
+        guard.observe({"id": "one", "name": "run_workspace"}, args, {"exit_code": 0})
+        guard.check_outcome()
+        with self.assertRaisesRegex(ValueError, "repeating a completed"):
+            guard.validate(operation(call("two", "run_workspace", **args, args=[])), tool)
+
     def test_rust_diagnostic_scope(self):
         from inquiry_loop.tool_recovery import UnchangedWriteRecovery
         guard = UnchangedWriteRecovery("src/demo.rs", {"run_workspace": Mock()})

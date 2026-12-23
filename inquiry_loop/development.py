@@ -14,13 +14,14 @@ import time
 from uuid import uuid4
 
 
+_MISSING_ARGS = object()
 PROGRAMS = frozenset({"python3", "cc", "gcc", "c++", "g++", "rustc", "cargo", "go", "make"})
 DEVELOPMENT_SCHEMA = {
     "type": "function",
     "function": {
         "name": "run_workspace",
         "description": "Run Python scripts and tests with python3, or use cc, c++, gcc, g++, rustc, cargo, go, make, or a built executable such as ./hello "
-                       "inside an offline workspace copy. Pass arguments individually. Build outputs remain "
+                       "inside an offline workspace copy. Pass arguments individually. Omit args for commands without arguments. Build outputs remain "
                        "available inside this request. Use write_file to save source edits.",
         "parameters": {
             "type": "object",
@@ -29,7 +30,7 @@ DEVELOPMENT_SCHEMA = {
                 "args": {"type": "array", "items": {"type": "string"}},
                 "cwd": {"type": "string", "description": "Workspace-relative directory. Defaults to ."},
             },
-            "required": ["program", "args"],
+            "required": ["program"],
             "additionalProperties": False,
         },
     },
@@ -227,7 +228,9 @@ class DevelopmentRunner:
         ])
         self._setup(["start", self.container])
 
-    def run(self, program, args, cwd="."):
+    def run(self, program, args=_MISSING_ARGS, cwd="."):
+        if args is _MISSING_ARGS:
+            args = []
         directory = _relative(cwd)
         if not isinstance(program, str) or program not in PROGRAMS:
             if not isinstance(program, str) or not program.startswith("./") or _relative(program) == PurePosixPath("."):

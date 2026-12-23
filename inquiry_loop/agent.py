@@ -759,6 +759,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             else:
                 observation = None
 
+            if call["name"] == "run_workspace" and isinstance(args, dict):
+                args.setdefault("args", [])
+
             # Check again at dispatch, including later calls in the same batch.
             guard_blocked = (observation is None and unchanged_guard is not None
                              and not unchanged_guard.permits(call["name"], args))
