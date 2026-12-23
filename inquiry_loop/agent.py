@@ -618,6 +618,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     for turn in range(max_steps):
         step = turn + context.recovery_calls + note_steps
         final_turn = step == max_steps - 1 or consecutive_errors >= 3
+        if consecutive_errors >= 3 and unchanged_guard and unchanged_guard.last_check:
+            summary = unchanged_guard.summary(saved_paths.values())
+            return context.finish(RunStatus.TOOL_ERROR_LIMIT, summary + _read_scope_note(reads), messages)
         if consecutive_errors >= 3 and path_failure:
             return context.finish(RunStatus.TOOL_ERROR_LIMIT,
                                   f"Stopped after repeated tool errors. {path_failure}" + _read_scope_note(reads),
@@ -796,7 +799,15 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     if (call["name"] == "run_workspace" and isinstance(args, dict)
                             and args.get("program") in ("rustc", "cargo")):
                         rust_checked = True
-                    observation = tools[call["name"]](**args)
+                    dispatch_args = args
+                    if (unchanged_guard and call["name"] == "write_file" and args.get("old_text") is None):
+                        # Never let a proposed rewrite erase an unread tail. Require
+                        # the unchanged source to still match through the exact-edit tool.
+                        target = os.path.realpath(os.path.join(edit_root, path))
+                        if target not in reads or not _fully_read(reads[target]):
+                            raise EditRejected("Read the entire file before a full replacement or use unique old_text.")
+                        dispatch_args = dict(args, old_text=unchanged_guard.original)
+                    observation = tools[call["name"]](**dispatch_args)
                 except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
                     if call["name"] == "list_dir" and isinstance(path, str) and isinstance(exc, FileNotFoundError):
@@ -827,7 +838,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     observation = {"error": f"ValueError: {exc}"}
                 except UnchangedFileError as exc:
                     unchanged = True
-                    unchanged_guard = UnchangedWriteRecovery(path, tools)
+                    unchanged_guard = UnchangedWriteRecovery(path, tools, args["content"])
                     diagnostic = None
                     if not rust_checked and len(tool_calls) == 1 and not retry_block:
                         diagnostic = unchanged_guard.rust_diagnostic(request, edit_root)

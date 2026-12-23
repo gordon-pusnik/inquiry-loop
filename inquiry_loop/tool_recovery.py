@@ -235,8 +235,11 @@ class ToolRecovery:
 class UnchangedWriteRecovery:
     """Per-request guard after a byte-identical full-file replacement."""
 
-    def __init__(self, path, tools):
+    def __init__(self, path, tools, original=None):
         self.path = path
+        self.original = original
+        self.diagnostics = ""
+        self.block_reason = ""
         self.inspect = {"read_file", "search_file", "list_dir", "run_workspace"} & tools.keys()
         self.edit = "edit_lines" if "edit_lines" in tools else "write_file"
         self.inspected = not self.inspect
@@ -262,7 +265,9 @@ class UnchangedWriteRecovery:
 
     def hint(self):
         target = json.dumps(self.path)
-        text = f"write_file proposed identical content for {target}. Do not repeat the full write. "
+        text = f"Initial write_file proposed identical content for {target}. "
+        if self.block_reason:
+            text += self.block_reason + " "
         if self.last_check:
             text += self.last_check + " Inspect stderr even on exit 0. Fix the reported lines and recheck. "
         elif "run_workspace" in self.inspect:
@@ -274,21 +279,35 @@ class UnchangedWriteRecovery:
         if not self.inspected:
             return text + "Inspect first. Only these tools may run now: " + ", ".join(sorted(self.inspect)) + "."
         if self.edit == "edit_lines":
-            text += "Read the affected lines with read_file(numbered=true), then use edit_lines for a small change."
+            text += "Read the affected lines with read_file(numbered=true), then use edit_lines or write_file with a unique old_text and a different replacement."
         else:
             text += "Inspect the source and replace only a unique old_text excerpt."
         return text
 
     def allowed(self):
-        return self.inspect | ({self.edit} if self.inspected else set())
+        return self.inspect | ({self.edit, "write_file"} if self.inspected else set())
 
     def permits(self, name, args):
-        return name in self.allowed() and (name != "write_file" or
-            (isinstance(args, dict) and isinstance(args.get("old_text"), str)))
+        self.block_reason = ""
+        if name not in self.allowed():
+            self.block_reason = "Inspect before editing."
+        elif name == "write_file":
+            if not isinstance(args, dict) or args.get("path") != self.path:
+                self.block_reason = "Use the original target path."
+            elif args.get("old_text") is None:
+                content = args.get("content")
+                if not isinstance(content, str) or not content.strip() or not self.original:
+                    self.block_reason = "Use a targeted edit."
+                elif content.strip() == self.original.strip():
+                    self.block_reason = "The new proposal is still unchanged. Change the affected expression."
+        return not self.block_reason
 
     def observe(self, name, args, result):
         if name == "run_workspace" and type(result.get("exit_code")) is int:
             self.last_check = f"Last workspace check: {args.get('program')} exited {result['exit_code']}."
+            if args.get("program") == "rustc":
+                stderr = result.get("stderr")
+                self.diagnostics = (stderr.strip()[:1200] if isinstance(stderr, str) else "")
             self.inspected = True
         elif name == "read_file" and os.path.normpath(args.get("path", "")) == os.path.normpath(self.path):
             self.inspected = True
@@ -300,6 +319,8 @@ class UnchangedWriteRecovery:
         if saved:
             parts.append("Earlier saves: " + ", ".join(f"`{name}`" for name in saved) + ".")
         parts.append(self.hint())
+        if self.diagnostics:
+            parts.append("\nrustc stderr (excerpt)\n" + self.diagnostics)
         if not self.inspected and self.edit == "edit_lines":
             parts.append("After inspection, use edit_lines on the affected lines.")
         return " ".join(parts)

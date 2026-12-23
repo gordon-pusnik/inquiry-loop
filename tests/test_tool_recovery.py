@@ -71,6 +71,38 @@ class ToolRecoveryTests(unittest.TestCase):
         self.assertEqual((self.root / path).read_text(), "fn main() {}")
         self.assertEqual(sum(bool(d.get("automatic")) for k, d in self.events if k == "tool_started"), 1)
 
+    def rust_warning_run(self, *attempts):
+        self.source = "fn main() { let x = 1; }"
+        self.rust = self.root / "demo.rs"
+        self.rust.write_text(self.source)
+        self.tools["run_workspace"] = Mock(return_value={"exit_code": 0, "stderr": "warning: unused variable x"})
+        self.model.respond.side_effect = [
+            operation(call("read", "read_file", path="demo.rs")),
+            operation(call("same", "write_file", path="demo.rs", content=self.source)),
+            *attempts]
+        return agent.run_agent("Fix warnings", self.model, tools=self.tools,
+                               context=self.context, verbose=False)
+
+    def test_revised_full_write_after_diagnostic_requires_original(self):
+        fixed = "fn main() { let _x = 1; }"
+        self.rust_warning_run(operation(call("fix", "write_file", path="demo.rs", content=fixed)), self.done)
+        self.assertEqual(self.rust.read_text(), fixed)
+        self.assertEqual(self.write.call_args.kwargs["old_text"], self.source)
+
+    def test_targeted_write_after_diagnostic_with_line_editor_enabled(self):
+        self.rust_warning_run(operation(call("fix", "write_file", path="demo.rs",
+                                             old_text="let x", content="let _x")), self.done)
+        self.assertIn("let _x", self.rust.read_text())
+
+    def test_unchanged_rust_retries_finish_without_final_gateway_request(self):
+        result = self.rust_warning_run(*(operation(call(str(i), "write_file", path="demo.rs",
+                                                      content="fn main() { let x = 1; }")) for i in range(3)))
+        self.assertEqual(self.model.respond.call_count, 5)
+        self.write.assert_called_once()
+        self.assertEqual(self.context.status, RunStatus.TOOL_ERROR_LIMIT)
+        self.assertIn("warning: unused variable x", result)
+        self.assertEqual(self.rust.read_text(), self.source)
+
     def test_rust_diagnostic_scope(self):
         from inquiry_loop.tool_recovery import UnchangedWriteRecovery
         guard = UnchangedWriteRecovery("src/demo.rs", {"run_workspace": Mock()})
