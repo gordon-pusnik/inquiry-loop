@@ -98,6 +98,161 @@ class AutoCompactionTests(unittest.TestCase):
                 RunContext(budget=TokenBudget()).respond(model, batch)
             self.assertEqual(model.respond.call_count, 1)
 
+    @patch.dict(os.environ, INQUIRY_MODEL_SUMMARIES="true", INQUIRY_WORKING_NOTE_MAX_CHARS="100")
+    def test_working_note_suspension_is_per_request(self):
+        from inquiry_loop.history_summaries import prepare_working_note
+
+        os.environ.pop("INQUIRY_WORKING_NOTE_MAX_FAILURES", None)
+        pages = [{"role": "tool", "content": json.dumps({"path": str(i), "content": "a"*5000})}
+                 for i in range(6)]
+        messages = [{"role": "user", "content": "Review"}, *pages]
+        preview = {"first": "a"*300, "last": "b"*300, "omitted_characters": 4400}
+        excerpt = {"content": json.dumps({"partial_preview": preview})}
+
+        def request():
+            context = RunContext()
+            context.prepare_prompt = Mock(side_effect=lambda *args: args[-1].update({
+                i-len(pages): (page, excerpt) for i, page in enumerate(pages)}))
+            return context
+
+        context = request()
+        metrics = RequestMetrics(warn=Mock())
+        model = SimpleNamespace(respond=Mock(side_effect=[
+            RuntimeError("offline"), ModelResponse([], "Useful note. " * 20),
+            ModelResponse([], ""), ModelTokenLimitError("limit", cause="output"),
+            ModelResponse([], "Fresh request.")]))
+        for failures in (1, 0, 1, 2):
+            self.assertEqual(prepare_working_note(model, context, metrics, messages, "Review"), 1)
+            self.assertEqual(context.working_note_failures, failures)
+        for _ in range(3):
+            self.assertEqual(prepare_working_note(model, context, metrics, messages, "Review"), 0)
+        self.assertEqual(context.prepare_prompt.call_count, 4)
+        self.assertEqual(model.respond.call_count, 4)
+        self.assertEqual(sum("suspended" in c.args[0] for c in metrics.warn.call_args_list), 1)
+        self.assertIn("1 generated, 3 fallback, 1 shortened, suspended", metrics.token_summary())
+        self.assertEqual(metrics.as_dict()["attempts"][-1]["working_notes_suspended"], 2)
+        self.assertEqual(prepare_working_note(model, request(), None, messages, "Review"), 1)
+
+        for setting, limit in (("1", 1), ("3", 3), ("0", 2), ("bad", 2)):
+            with patch.dict(os.environ, INQUIRY_WORKING_NOTE_MAX_FAILURES=setting):
+                context = request()
+                model = SimpleNamespace(respond=Mock(side_effect=RuntimeError("offline")))
+                for _ in range(5):
+                    prepare_working_note(model, context, None, messages, "Review")
+                self.assertEqual(model.respond.call_count, limit)
+
+    @patch.dict(os.environ, INQUIRY_MODEL_SUMMARIES="true", INQUIRY_SUMMARY_MAX_TOKENS="256",
+                INQUIRY_WORKING_NOTE_MAX_CHARS="768")
+    def test_long_working_notes_keep_complete_sentences_without_another_call(self):
+        from inquiry_loop.history_summaries import prepare_working_note
+
+        page = {"role": "tool", "content": json.dumps({"path": "demo", "content": "a"*4000})}
+        messages = [{"role": "user", "content": "Review"}, page, {"role": "tool"}]
+        parts = {"first": "a"*512, "last": "b"*512, "omitted_characters": 2976}
+        excerpt = {"content": json.dumps({"partial_preview": parts})}
+        expected = "First finding. " + "x"*725 + "."
+        for size in (1002, 1100, 1056):
+            with self.subTest(size=size):
+                note = (expected + " More details " + "z"*size)[:size]
+                context = RunContext()
+                context.prepare_prompt = lambda *args: args[-1].update({-2: (page, excerpt)})
+                metrics = RequestMetrics(warn=Mock())
+                model = SimpleNamespace(respond=Mock(return_value=ModelResponse([], note)))
+                self.assertEqual(prepare_working_note(model, context, metrics, messages, "Review"), 1)
+                model.respond.assert_called_once()
+                content = context.working_notes[id(page)]
+                self.assertLessEqual(len(content), len(excerpt["content"]))
+                self.assertEqual(json.loads(content)["working_note_at_read_time_unverified"], expected)
+                metrics.warn.assert_called_with(f"Working note shortened from {size:,} to 741 characters.")
+                self.assertIn("1 generated, 0 fallback, 1 shortened", metrics.token_summary())
+                self.assertNotIn(expected, str(metrics.attempts))
+
+    def test_word_boundary_and_serialized_preview_limit(self):
+        from inquiry_loop.history_summaries import _fit_working_note, _note_prefix
+
+        self.assertEqual(_note_prefix("keep these words please", 16), "keep these words")
+        self.assertEqual(_note_prefix("keep these words please", 10), "keep these")
+        self.assertEqual(_note_prefix("No split. Next.", 9), "No split.")
+        self.assertEqual(_note_prefix("longidentifier", 5), "")
+        preview = {"partial_preview": {"first": "a"*170, "last": "b"*170, "omitted_characters": 1}}
+        budget = len(json.dumps(preview))
+        text = "Résumé " * 40
+        content, kept = _fit_working_note(preview, budget, text.strip(), 768)
+        self.assertLessEqual(len(content), budget)
+        self.assertLess(kept, len(text.strip()))
+        self.assertEqual(text[kept], " ")
+        for key in ("first", "last"):
+            self.assertGreaterEqual(len(json.loads(content)["partial_preview"][key]), 64)
+
+    @patch.dict(os.environ, INQUIRY_MODEL_SUMMARIES="true", INQUIRY_SUMMARY_MAX_TOKENS="256",
+                INQUIRY_WORKING_NOTE_MAX_CHARS="768")
+    def test_working_note_character_limit_and_preview_budget(self):
+        from inquiry_loop.history_summaries import prepare_working_note
+
+        page = {"role": "tool", "content": json.dumps({"path": "demo", "content": "source"*700})}
+        messages = [{"role": "user", "content": "Review"}, page, {"role": "tool"}]
+        for size, side, failure in [(538, 512, None), (546, 512, None), (768, 512, None),
+                                    (769, 512, "maximum 768"), (538, 100, "preview budget")]:
+            with self.subTest(size=size, side=side):
+                preview = {"first": "a"*side, "last": "b"*side, "omitted_characters": 2000}
+                excerpt = {"content": json.dumps({"partial_preview": preview})}
+                context = RunContext()
+                context.prepare_prompt = lambda *args: args[-1].update({-2: (page, excerpt)})
+                metrics = RequestMetrics()
+                model = SimpleNamespace(respond=Mock(return_value=ModelResponse([], "x"*size)))
+                self.assertEqual(prepare_working_note(model, context, metrics, messages, "Review"), 1)
+                call = model.respond.call_args
+                self.assertIn("614 characters or fewer. Maximum 768", call.args[0][0]["content"])
+                self.assertEqual(call.kwargs["output_limit"], 256)
+                content = context.working_notes[id(page)]
+                if failure:
+                    self.assertIsNone(content)
+                    self.assertIn(failure, metrics.attempts[-1]["working_note_fallback"])
+                else:
+                    self.assertLessEqual(len(content), len(excerpt["content"]))
+                    self.assertEqual(json.loads(content)["working_note_at_read_time_unverified"], "x"*size)
+        for limit in ("0", "-1", "invalid"):
+            with patch.dict(os.environ, INQUIRY_WORKING_NOTE_MAX_CHARS=limit):
+                model = Mock()
+                self.assertEqual(prepare_working_note(model, RunContext(), None, messages, "Review"), 0)
+                model.respond.assert_not_called()
+
+    @patch.dict(os.environ, INQUIRY_MODEL_SUMMARIES="true", INQUIRY_SUMMARY_MAX_TOKENS="192")
+    def test_working_note_fallback_is_specific_and_redacted(self):
+        from inquiry_loop.history_summaries import prepare_working_note
+
+        os.environ.pop("INQUIRY_WORKING_NOTE_MAX_CHARS", None)
+        page = {"role": "tool", "content": json.dumps({"path": "demo", "content": "private source"})}
+        preview = {"partial_preview": {"first": "a"*64, "last": "b"*64, "omitted_characters": 100}}
+        excerpt = {"content": json.dumps(preview)}
+        messages = [{"role": "user", "content": "Review"}, page, {"role": "tool"}]
+        wrapped = RuntimeError("private")
+        wrapped.__cause__ = ConnectionError("private")
+        for result, expected in [
+            (wrapped, "connection failed"),
+            (ModelTokenLimitError("private", cause="output"), "output limit reached (192 tokens)"),
+            (ModelTokenLimitError("private", cause="context"), "context limit reached"),
+            (ModelResponse([], "private", finish_reason="length"), "output limit reached (192 tokens)"),
+            (ModelResponse([], "x"*501), "note too long (501 characters, maximum 500)"),
+            (ModelResponse([], "private"), "note would exceed the file preview budget"),
+            (ModelResponse([], "{}"), "response failed plain-text validation"),
+            (ModelResponse([], ""), "empty response"),
+            (ModelResponse([{}], ""), "model requested a tool"),
+            (RuntimeError("private"), "model request failed"),
+            (TimeoutError("private"), "request timed out"),
+        ]:
+            with self.subTest(expected=expected):
+                context = RunContext()
+                context.prepare_prompt = lambda *args: args[-1].update({-2: (page, excerpt)})
+                metrics = RequestMetrics(warn=Mock())
+                model = SimpleNamespace(respond=Mock(side_effect=[result]))
+                self.assertEqual(prepare_working_note(model, context, metrics, messages, "Review"), 1)
+                self.assertEqual(metrics.attempts[-1]["working_note_fallback"], expected)
+                self.assertFalse(metrics.attempts[-1]["working_note_generated"])
+                metrics.warn.assert_called_with(f"Working note unavailable ({expected}). Keeping the file preview.")
+                self.assertNotIn("private", str(metrics.attempts))
+                self.assertEqual(prepare_working_note(model, context, metrics, messages, "Review"), 0)
+
     @patch.dict(os.environ, INQUIRY_MODEL_SUMMARIES="true", INQUIRY_SUMMARY_MAX_TOKENS="128")
     def test_working_note_is_scoped_to_compacted_page_and_step_budget(self):
         from inquiry_loop.agent import run_agent

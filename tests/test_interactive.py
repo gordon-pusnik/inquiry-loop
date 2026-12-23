@@ -26,6 +26,23 @@ class ReusableModel:
 
 @patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
 class InteractiveTests(unittest.TestCase):
+    def test_multiline_terminal_paste_is_one_request(self):
+        from prompt_toolkit import PromptSession
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        model = ReusableModel()
+        with (create_pipe_input() as pipe,
+              contextlib.redirect_stdout(io.StringIO()) as output,
+              patch.object(output, "isatty", return_value=True),
+              patch.object(cli.sys.stdin, "isatty", return_value=True),
+              patch("prompt_toolkit.PromptSession",
+                    return_value=PromptSession(input=pipe, output=DummyOutput()))):
+            pipe.send_text("\x1b[200~first\r\r/quit\r  last\x1b[201~!\r/quit\r")
+            cli.run_interactive(model, backend="stub")
+        self.assertEqual([h[-1]["content"] for h in model.histories],
+                         ["first\n\n/quit\n  last!"])
+
     def test_help_lists_commands_on_separate_lines(self):
         with (patch("builtins.input", side_effect=["/help", "/quit"]),
               contextlib.redirect_stdout(io.StringIO()) as output):

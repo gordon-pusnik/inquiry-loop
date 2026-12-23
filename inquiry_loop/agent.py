@@ -20,6 +20,7 @@ from inquiry_loop.history_summaries import prepare_working_note
 from inquiry_loop.providers.web_search import search_web
 from inquiry_loop.line_edits import (CompactionPlaceholder, EditRejected, LineEditor,
                                      check_write_content, numbered_page, revision)
+from inquiry_loop.overview import OVERVIEW_GUIDANCE, project_overview, read_progress
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.token_budget import MAX_STEPS, omit_turns
 from inquiry_loop.tool_recovery import (DiscoveryGuard, RustWarningChecks, ToolRecovery,
@@ -364,7 +365,7 @@ TOOL_SCHEMAS = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a UTF-8 file page. Default 4000 characters; limit can be up to 12000. If truncated, call again with offset=next_offset. For a full review, read all pages to eof or explicitly report partial scope. Prefer this tool over shell commands.",
+            "description": "Read a UTF-8 file page. Default 4000 characters; limit can be up to 12000. If more detail is needed, continue with offset=next_offset. For a full review, read all pages to eof or explicitly report partial scope. Prefer this tool over shell commands.",
             "parameters": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": "File path to read"},
@@ -528,6 +529,13 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                  "delete_file": deletion_tool(root, workspace_db)}
     if isinstance(tools.get("edit_lines"), LineEditor):
         tools = tools["edit_lines"].bind(tools)
+    overview = project_overview(request)
+    if metrics is not None:
+        metrics.overview_guidance = overview
+    paging = OVERVIEW_GUIDANCE if overview else (
+        "Use read_file(offset, limit) to page through source: when truncated is true, continue at next_offset. "
+        "For reviews of larger files, use limit=12000 to reduce tool turns, and search_file to locate relevant code. "
+    )
     messages: List[Dict[str, Any]] = [
         {
             "role": "system",
@@ -544,8 +552,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 "and properly closed fenced code blocks only when the user asks to see file contents. "
                 "Match the requested task: for a code review or assessment, give concise concrete findings, "
                 "severity, evidence, and relevant code locations; do not dump the file or add a directory listing. "
-                "Use read_file(offset, limit) to page through source: when truncated is true, continue at next_offset. "
-                "For reviews of larger files, use limit=12000 to reduce tool turns, and search_file to locate relevant code. "
+                f"{paging}"
                 "Read to eof before claiming a full-file review; if you inspect selected portions, clearly state that scope. "
                 "run_shell does not support sed, pipes, chaining, or redirection; do not try variants of those commands. "
                 "Base the answer on actual tool observations; report errors or truncation rather than inventing missing results. "
@@ -604,6 +611,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     verified_operation = None
     workspace_passed = False
     page_hint = None
+    overlap_hint = None
     rejected_noops = set()
     rejected_messages = set()
     rejected_reason = ""
@@ -663,6 +671,12 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                              "then edit_lines with the relevant line numbers and new content only.")
             else:
                 hints.append("Use only the smallest unique excerpt as old_text.")
+        if overview and reads and not final_turn:
+            hints.append("If the evidence answers the overview, respond now and state the scope. "
+                         "Only call another tool for an unanswered part of the request.")
+            if overlap_hint:
+                hints.append(overlap_hint)
+                overlap_hint = None
         if page_hint:
             hints.append(page_hint)
         if hints:
@@ -952,6 +966,15 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                     coverage.update(ranges=[], end=None, revision=observation.get("revision"))
                 start = observation["offset"]
                 end = start + observation.get("characters_read", len(observation["content"]))
+                overlap, resume = read_progress(start, end, coverage["ranges"])
+                if metrics is not None:
+                    metrics.file_reads += 1
+                    metrics.overlapping_reads += int(overlap > 0)
+                    metrics.redundant_reads += int(overlap > 0 and overlap == end - start)
+                if overview and overlap:
+                    action = ("End of file reached." if observation["eof"] or coverage["end"] == resume
+                              else f"If more is needed, continue at offset={resume}.")
+                    overlap_hint = f"The last read overlapped {overlap} previously read characters. {action}"
                 coverage["ranges"].append((start, end))
                 if observation["eof"]:
                     coverage["end"] = end

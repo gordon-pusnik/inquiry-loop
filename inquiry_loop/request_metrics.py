@@ -45,6 +45,10 @@ class RequestMetrics:
         self.kind = None
         self.complete = True
         self.calls = 0
+        self.file_reads = 0
+        self.overlapping_reads = 0
+        self.redundant_reads = 0
+        self.overview_guidance = False
         self.history_turns_omitted = 0
         self.recoveries = 0
         self.attempts = []
@@ -97,7 +101,7 @@ class RequestMetrics:
         last = self.attempts[-1]
         has_counts = any(last.get(key) is not None for key in
                          ("prompt_tokens", "completion_tokens", "max_tokens", "context_size", "reasoning_tokens"))
-        if not (self.summary_status or self.recoveries or has_counts or last.get("auto_compaction") or last.get("cause") or last.get("history_turns_compacted")
+        if not (self.file_reads or self.summary_status or self.recoveries or has_counts or last.get("auto_compaction") or last.get("cause") or last.get("history_turns_compacted")
                 or last.get("estimated_tokens", {}).get("observations")):
             return ""
 
@@ -111,12 +115,21 @@ class RequestMetrics:
                  f"generated {show(last['completion_tokens'])}", f"output cap {cap}",
                  f"context {show(last['context_size'])}", f"remaining {show(last['remaining'])}",
                  f"recoveries {self.recoveries}", f"older turns omitted {self.history_turns_omitted}"]
+        if self.file_reads:
+            label = "Overview" if self.overview_guidance else "Code"
+            parts.append(f"{label} · {self.file_reads} file reads, {self.overlapping_reads} overlapping, "
+                         f"{self.redundant_reads} fully repeated, {self.calls} model calls")
         if self.summary_status:
             parts.append(f"History summaries · {self.summary_status}")
         notes = [a for a in self.attempts if a.get("working_note")]
         if notes:
             generated = sum(bool(a.get("working_note_generated")) for a in notes)
             parts.append(f"Working notes · {generated} generated, {len(notes) - generated} fallback")
+            shortened = sum("working_note_kept_chars" in a for a in notes)
+            if shortened:
+                parts[-1] += f", {shortened} shortened"
+            if notes[-1].get("working_notes_suspended"):
+                parts[-1] += ", suspended"
         if "context_usage" in last:
             parts.append(last["context_usage"])
         preflight = last.get("auto_compaction")
@@ -217,6 +230,8 @@ class RequestMetrics:
 
     def as_dict(self):
         return {**({"summary_status": self.summary_status} if self.summary_status else {}),
+                "file_reads": self.file_reads, "overlapping_reads": self.overlapping_reads,
+                "redundant_reads": self.redundant_reads, "overview_guidance": self.overview_guidance,
                 "calls": self.calls, "attempts": list(self.attempts), "recoveries": self.recoveries,
                 "history_turns_omitted": self.history_turns_omitted, "complete": self.complete, "speed_kind": self.kind,
                 "measured_tokens": self.tokens, "measurement_seconds": self.seconds,

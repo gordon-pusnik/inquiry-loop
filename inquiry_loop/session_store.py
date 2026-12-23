@@ -361,6 +361,9 @@ class SessionRunner:
             rate = f'{rate:.2f}' if rate is not None else 'N/A'
             lines.append(f"{run['id']} [{run['status']}] {elapsed}, tokens/s={rate}, "
                          f"kind={stats.get('speed_kind') or 'unknown'}, model calls={stats.get('calls', 0)}")
+            if stats.get("file_reads"):
+                lines.append(f"  File reads: {stats['file_reads']}, overlapping={stats['overlapping_reads']}, "
+                             f"fully repeated={stats['redundant_reads']}, overview={stats['overview_guidance']}")
             if stats.get("summary_status"):
                 lines.append(f"  History summaries · {stats['summary_status']}")
             for index, attempt in enumerate(stats.get("attempts", []), 1):
@@ -375,6 +378,13 @@ class SessionRunner:
                                  + (f" · limit {reason}" if reason else ""))
                     if attempt.get("working_note"):
                         lines[-1] += " · working note " + ("generated" if attempt.get("working_note_generated") else "fallback")
+                        if "working_note_kept_chars" in attempt:
+                            lines[-1] += (f" (shortened from {attempt['working_note_original_chars']:,} "
+                                          f"to {attempt['working_note_kept_chars']:,} characters)")
+                        if attempt.get("working_note_fallback"):
+                            lines[-1] += f" ({attempt['working_note_fallback']})"
+                        if attempt.get("working_notes_suspended"):
+                            lines[-1] += " · working notes suspended for this request"
                     if attempt.get("active_reads_compacted"):
                         lines[-1] += (f" · active reads compacted {attempt['active_reads_compacted']}"
                                       f" (~{attempt['estimated_active_tokens_saved']:,} tokens saved,"

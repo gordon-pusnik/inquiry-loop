@@ -168,6 +168,7 @@ class RunContext:
     _prompt_samples: dict = field(default_factory=dict, init=False, repr=False)
 
     working_notes: dict[int, str | None] = field(default_factory=dict, init=False, repr=False)
+    working_note_failures: int = field(default=0, init=False)
 
     _read_cap: int | None = field(default=None, init=False, repr=False)
 

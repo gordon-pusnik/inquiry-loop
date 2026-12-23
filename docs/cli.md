@@ -138,7 +138,13 @@ Before inference, the optional pass checks the prompt **after** ordinary compact
 
 The pass works oldest first, stopping when the target is met. It tightens eligible answer excerpts to at most 512 and then 256 characters, and older text observations to 256 and then 128 characters. Smaller configured previews stay small. It respects disabled preview types. The newest four completed turns are protected from this extra pass by default. If the estimate still exceeds the target, the pass shortens large, successful `read_file` results from the current request, oldest first. It keeps the newest read intact. Previews retain the path, page offsets, beginning and end, and tell the model how to reread omitted details. Set `INQUIRY_OBSERVATION_PREVIEW_CHARS=0` to disable observation previews. All user messages, native replay items and call/result pairs remain intact. Answer continuations reuse the selected excerpts. The original session stays in SQLite. The preview pass itself runs locally.
 
-With `INQUIRY_MODEL_SUMMARIES=true`, Code mode can also prepare a short working note for an earlier file page selected for compaction. It sends the task excerpt and one page to the active model with tools disabled. Each note uses one model step, at most one per Code iteration, leaving room for the ordinary response and a final answer. The output cap is `INQUIRY_SUMMARY_MAX_TOKENS` (default 192). Notes reuse space in the preview, stay in memory for this request only and describe the file at read time. They may miss details or become stale after edits. Failed or oversized notes fall back to ordinary previews. Disable model summaries to use previews alone.
+With `INQUIRY_MODEL_SUMMARIES=true`, Code mode can also prepare a short working note for an earlier file page selected for compaction. It sends the task excerpt and one page to the active model with tools disabled. Each note uses one model step, at most one per Code iteration, leaving room for the ordinary response and a final answer. The output cap is `INQUIRY_SUMMARY_MAX_TOKENS` (default 192). Notes reuse space in the preview, stay in memory for this request only and describe the file at read time. They may miss details or become stale after edits. Failed notes fall back to ordinary previews. Disable model summaries to use previews alone.
+
+Set `INQUIRY_WORKING_NOTE_MAX_CHARS` in `.env` and restart to change the maximum length of file working notes. The default is 500 characters. The model aims for 80% of the limit to leave room for variation. For example, use `INQUIRY_WORKING_NOTE_MAX_CHARS=768` with `INQUIRY_SUMMARY_MAX_TOKENS=256`. The character limit applies only to working notes. An invalid or nonpositive character limit skips note generation and keeps previews.
+
+When a working note is unavailable, Code mode keeps the file preview and displays the reason. The per-attempt statistics record the same reason. A complete plain-text note that exceeds the character limit or the available preview space is shortened locally at the last sentence boundary that fits, or at a word boundary if necessary. This uses no extra model calls. The interface reports the original and retained lengths. Shortened notes count as generated. If no usable prefix fits, the preview stays unchanged. Incomplete generations, tool calls and invalid text still fall back to the preview.
+
+After two consecutive failed working notes, Code mode displays one suspension notice and uses file previews for the rest of the request. A successful note, including a shortened one, resets the count. Each new request starts fresh. Set `INQUIRY_WORKING_NOTE_MAX_FAILURES` to a positive integer in `.env` and restart to change the threshold. Invalid or nonpositive values use the default of 2. Automatic compaction and saved-answer summaries continue independently. The diagnostic excludes note contents and raw backend errors.
 
 The CLI and web Activity show estimated prompt size before and after this pass. Planning uses roughly three characters per token plus six tokens per message and available tool schemas. This allows more room for code than the four-character text breakdown below. It excludes image bytes, opaque replay data and future output. The backend’s reported counts can differ. The combined text savings already include the shortened excerpts.
 
@@ -271,6 +277,10 @@ Create directories with `run_shell` using `mkdir -p python/capstone/testing`, th
 
 For a compiled executable with no arguments, `run_workspace` accepts `{"program":"./validation_tests"}` or an explicit `"args":[]`. Compile and execute it in the same request so the Docker copy retains the binary.
 
+For English project overview questions in Code mode, Inquiry Loop suggests starting with introductory documentation and answering once the evidence covers the request. If a read overlaps earlier pages, the model gets a continuation hint. These suggestions impose no read limit. Detailed reviews, audits and implementation requests keep the usual paging instructions. Set `INQUIRY_OVERVIEW_GUIDANCE=false` in `.env` and restart to disable the suggestions.
+
+The token summary and saved run statistics count successful file pages, pages overlapping earlier reads of the same revision, fully repeated pages (a subset of overlaps), and model calls including working notes and retries. Compare the same prompt in fresh sessions using the same model and workspace. Check elapsed time and answer quality alongside the counts.
+
 For explicit warning fixes using `rustc`, Code mode tracks compiler stderr by source file. A successful executable run cannot clear a compiler diagnostic. After editing a checked file, compile it again. If diagnostics remain or the check is stale, the run reports **incomplete** with the outstanding evidence. This check covers direct `rustc` calls inside the development runner. Cargo and host compiler results can differ.
 
 For a request to fix Rust warnings, an unchanged full write to a standalone `.rs` file can trigger one automatic `run_workspace` check in the same step. It runs `rustc --emit=metadata` in Docker and returns diagnostics before the next model turn. It does not run the program. This check requires development tools and skips Cargo projects and requests where Rust compilation was already attempted.
@@ -394,7 +404,7 @@ python3 agent.py --dashboard --json
 
 ## Interactive sessions
 
-Use the Left and Right arrow keys to move within a question before submitting it. This works in a terminal when Python has `readline` support.
+At `You>`, paste a multiline prompt, review it with the arrow keys, then press Enter to send it as one request. Terminals that support bracketed paste preserve line breaks and blank lines. Piped input still treats each line as a separate request.
 
 | Command | Behavior |
 | --- | --- |

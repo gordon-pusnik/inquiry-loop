@@ -145,10 +145,12 @@ def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS
 def _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image, attachment=None, *, stack):
     moe_options = endpoint_options if models.backend == 'moe' else {}
     strata_options = endpoint_options if models.backend == 'strata' else {}
-    try:
-        import readline  # Importing enables terminal line editing for input().
-    except ImportError:
-        pass
+    read_request = input
+    if sys.stdin.isatty() and sys.stdout.isatty():
+        from prompt_toolkit import PromptSession
+
+        # Bracketed paste inserts the entire clipboard before Enter submits it.
+        read_request = PromptSession().prompt
 
     if runner is None:
         print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /help, /quit. Each task starts fresh (tracing disabled).")
@@ -203,9 +205,8 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
             request = pending
             pending = ""
             if not request:
-                # libedit counts the prompt width when redrawing history.
                 print()
-                request = input("You> ").strip()
+                request = read_request("You> ").strip()
             if request.lower() in ("/quit", "/exit", "quit", "exit"):
                 break
             if not request:
