@@ -188,7 +188,7 @@ def _merge_sources(sources, additional):
 
 def run_research(request, model, *, max_steps=2, metrics=None, context=None, judge=None,
                  on_evidence=None, search_fn=None, link_check_fn=None, as_of=None, verbose=False, enforce=False,
-                 supported_cutoff=None, show_tool_calls=True):
+                 supported_cutoff=None, show_tool_calls=True, skill_prompt=""):
     question = research_question(request)
     if enforce and supported_cutoff is None:
         supported_cutoff = DEFAULT_SUPPORTED_CUTOFF
@@ -311,6 +311,7 @@ def run_research(request, model, *, max_steps=2, metrics=None, context=None, jud
         prompt[0]["content"] += (" The evidence status describes coverage, not factual correctness. "
                                  "If evidence is incomplete or uncertain, distinguish supported findings "
                                  "from specific unresolved parts of the question.")
+    prompt[0]["content"] += skill_prompt
     data["answer_format"] = (f"Answer with inline source citations using {citation_ids}. "
                              "If the excerpts support no material finding, reply INSUFFICIENT_EVIDENCE.")
     prompt.append({"role": "user", "content": json.dumps(data)})

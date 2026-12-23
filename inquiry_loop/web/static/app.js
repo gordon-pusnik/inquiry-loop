@@ -258,7 +258,66 @@ function renderSessions(items) {
   }
 }
 
+const skillChoice = get("skill-choice");
+const suggestions = get("skill-suggestions");
+let skillOptions = [];
+
+function suggestSkills() {
+  suggestions.replaceChildren();
+  const prefix = message.value || "";
+  if (prefix.startsWith("$") && !/\s/.test(prefix)) {
+    for (const skill of skillOptions.filter(s => ("$" + s.key).startsWith(prefix)).slice(0, 8)) {
+      const item = node("button", "$" + skill.key);
+      item.type = "button";
+      item.title = skill.description;
+      item.onclick = () => {
+        message.value = "$" + skill.key + " ";
+        suggestSkills();
+        message.focus();
+      };
+      suggestions.append(item);
+    }
+  }
+  suggestions.hidden = !suggestions.children.length;
+}
+
+message.addEventListener("input", suggestSkills);
+message.addEventListener("keydown", event => {
+  if (event.key === "Tab" && !event.shiftKey && suggestions.children.length === 1) {
+    event.preventDefault();
+    suggestions.children[0].click();
+  }
+});
+skillChoice.onchange = () => {
+  const skill = skillOptions.find(s => s.key === skillChoice.value);
+  get("skill-description").textContent = skill
+    ? [skill.description, skill.path, ...skill.warnings].join(" · ") : "";
+};
+
+function renderSkills(state) {
+  skillOptions = state.skills_enabled ? state.skills : [];
+  get("skill-status").textContent = state.skill_status || "Skills";
+  const selected = skillChoice.value;
+  skillChoice.replaceChildren(...skillOptions.map(skill => {
+    const option = node("option", skill.key);
+    option.value = skill.key;
+    return option;
+  }));
+  if (skillOptions.some(s => s.key === selected)) skillChoice.value = selected;
+  skillChoice.onchange();
+  for (const [id, action] of [["skill-preview", "/skills"], ["skill-pin", "/skill"]]) {
+    get(id).hidden = !skillOptions.length;
+    get(id).onclick = () => send(command(action, skillChoice.value));
+  }
+  skillChoice.hidden = !skillOptions.length;
+  const toggle = get("skill-toggle");
+  toggle.textContent = state.skills_enabled ? "Turn off" : "Enable skills";
+  toggle.dataset.command = state.skills_enabled ? "/skill off" : "/skill manual";
+  suggestSkills();
+}
+
 function render(state, preserveThread = false) {
+  renderSkills(state);
   const fields = {
     Host: state.host,
     Engine: ((state.backend || state.default_backend) === "moe" ? "MoE Engine" : (state.backend || state.default_backend))
@@ -605,6 +664,7 @@ composer.addEventListener("submit", async (event) => {
   if (image && imageWarning) return attachmentStatus(imageWarning);
   if (await send(text, false, image)) {
     if (message.value === draft) message.value = "";
+    suggestSkills();
     if (image) clearImage();
   }
 });

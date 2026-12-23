@@ -121,3 +121,10 @@ summary { cursor: pointer; }
   .inspector { grid-column: 1 / -1; border-top: 1px solid var(--line); border-left: 0; }
 }
 @media (max-width: 44rem) { .layout { display: flex; flex-direction: column; } .sidebar { max-height: 45dvh; border-right: 0; border-bottom: 1px solid var(--line); } .modes, .sidebar-bottom { display: flex; flex-wrap: wrap; } .top { padding-inline: .85rem; flex-wrap: wrap; } .top-actions { flex-wrap: wrap; } }
+
+#skill-picker { min-width: 0; font-size: .875rem; }
+#skill-status { cursor: pointer; color: var(--accent); overflow-wrap: anywhere; }
+.skill-actions, #skill-suggestions:not([hidden]) { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .5rem; }
+#skill-choice { flex: 1 1 10rem; }
+#skill-description { overflow-wrap: anywhere; max-height: 5rem; overflow: auto; }
+.results .result { white-space: pre-wrap; overflow-wrap: anywhere; }

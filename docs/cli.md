@@ -674,3 +674,39 @@ the backend, model ID and endpoint. Model switching does not stop the server.
 HTTP errors from Strata and MoE include the server's error code and message
 when provided, and emit a warning to the Inquiry Loop process log. The warning
 omits request content, headers and the full response body.
+
+## Skills
+
+Start an interactive session and type `$` at the beginning of the prompt to complete a skill name. Use Tab to complete a match. For a single shell request, quote the mention to prevent shell expansion.
+
+```sh
+python3 agent.py '$code-review Review the latest changes'
+```
+
+| Command | Effect |
+|---|---|
+| `/skills` | Refresh the list and show modes, paths and diagnostics. |
+| `/skills debugging` | Preview the source and instructions without invoking the model. |
+| `/skill debugging` | Pin one skill in Code. Use `/skill` to check the current selection. |
+| `$python-testing Test the parser` | Override a pin for one request. The next request uses the pin again. |
+| `/skill clear` | Clear the current mode’s pin. |
+| `/skill off` | Clear all pins and treat mentions as ordinary text. |
+| `/skill manual` | Re-enable manual selection. |
+
+Manual selection is the default. Pins live in memory per mode across model and session switches. Starting a new conversation with `/new` clears all pins. Code includes `code-review`, `debugging` and `python-testing`. Research includes `deep-research`, which guides synthesis without changing the search query. All modes support `technical-writing`.
+
+### Using your own skills
+
+Place a UTF-8 `SKILL.md` in a named folder under `~/.inquiry-loop/skills/` or the workspace’s `.skills/`, `.agents/skills/` or `.claude/skills/`. Use YAML frontmatter with a name and description followed by Markdown instructions.
+
+```markdown
+---
+name: release-notes
+description: Summarize changes for users.
+---
+Group changes by user impact. Include migration steps only when supported by the changes.
+```
+
+To use existing directories in place, set `INQUIRY_SKILL_PATH` before launching Inquiry Loop. For example, use `export INQUIRY_SKILL_PATH="$HOME/.codex/skills:$HOME/.claude/skills"` on macOS or Linux. Use the exact identifier from `/skills` for duplicate names. Refresh and reselect a changed skill.
+
+Preview unfamiliar skills before use. Selected instructions go to the active model, including hosted backends. They grant no additional tools. External hooks, scripts and companion files are not loaded as part of manual activation.

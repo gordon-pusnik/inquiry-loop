@@ -11,6 +11,7 @@ import shlex
 import sqlite3
 import time
 
+from inquiry_loop.skills.manual import HELP as SKILL_HELP, ManualSkills
 from inquiry_loop.actions import (
     _evidence_threshold, _hub_models, _legacy_model_identity, _model_identity,
     _research_settings, _research_workflow, _run_chat, _snapshot_root, _switch_model, model_entries,
@@ -29,6 +30,11 @@ from inquiry_loop.attachments import clipboard_image, file_image
 from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
 from inquiry_loop.token_budget import configured_max_steps, load_recovery_settings, recovery_status
 from inquiry_loop.session_store import DEFAULT_DB, SessionRunner, SessionStore
+
+
+def _print_skill(text):
+    # External previews may contain terminal control sequences.
+    print("".join(c if c.isprintable() or c in "\n\t" else "?" for c in text))
 
 
 def _print_token_usage(metrics):
@@ -145,12 +151,26 @@ def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS
 def _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image, attachment=None, *, stack):
     moe_options = endpoint_options if models.backend == 'moe' else {}
     strata_options = endpoint_options if models.backend == 'strata' else {}
+    skills = ManualSkills(Path.cwd())
     read_request = input
     if sys.stdin.isatty() and sys.stdout.isatty():
         from prompt_toolkit import PromptSession
 
+        from prompt_toolkit.completion import Completer, Completion
+
+        class SkillCompleter(Completer):
+            def get_completions(self, document, complete_event):
+                prefix = document.text_before_cursor
+                if not skills.enabled or not prefix.startswith("$") or " " in prefix:
+                    return
+                for item in skills.choices(mode):
+                    mention = "$" + item["key"]
+                    if mention.startswith(prefix):
+                        yield Completion(mention + " ", start_position=-len(prefix),
+                                         display_meta=item["description"])
+
         # Bracketed paste inserts the entire clipboard before Enter submits it.
-        read_request = PromptSession().prompt
+        read_request = PromptSession(completer=SkillCompleter()).prompt
 
     if runner is None:
         print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /help, /quit. Each task starts fresh (tracing disabled).")
@@ -161,6 +181,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
     if models.backend == "stub":  # Inference backends already loaded .env at initialization.
         load_recovery_settings()
     _print_recovery_status()
+    print(SKILL_HELP)
     print('Images: /attach [PATH], /paste (macOS), /detach.')
     if attachment is not None:
         print(f'Attached for the next prompt: {attachment}')
@@ -206,7 +227,9 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
             pending = ""
             if not request:
                 print()
-                request = read_request("You> ").strip()
+                label = skills.status(mode)
+                prompt = f"[{label}] You> " if mode in skills.pins or not skills.enabled else "You> "
+                request = read_request(prompt).strip()
             if request.lower() in ("/quit", "/exit", "quit", "exit"):
                 break
             if not request:
@@ -214,7 +237,11 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
             if request.startswith('/'):
                 command, *arguments = request.split()
                 try:
+                    if command in ('/skills', '/skill'):
+                        _print_skill(skills.command(command, arguments, mode))
+                        continue
                     if command == '/help' and not arguments:
+                        print(SKILL_HELP)
                         print('/models openai|strata|moe|mlx|llama [TERM]: list available or cached models')
                         print('/model NUMBER: select from the latest /models list')
                         print('/model openai|strata|moe [MODEL_ID], /model mlx|llama [PATH]: load a model or use the configured default')
@@ -267,6 +294,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         if arguments:
                             raise ValueError('Usage: /status')
                         _print_model_status(models, mode, research_settings, runner, dev_image)
+                        print(skills.status(mode))
                         continue
                     if command == '/effort':
                         if arguments:
@@ -351,6 +379,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                             raise ValueError('No active model. Choose an engine with /model.')
                         discard_attachment()
                         mode = 'code'
+                        skills.pins.clear()
                         runners.clear()
                         runner = select_runner()
                         print('New conversation (Code mode).')
@@ -426,6 +455,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                     if research_workflow is None:
                         research_workflow = _research_workflow(evidence_checks.append, 'shadow')
                     run_fn = research_workflow if show_tool_calls else partial(research_workflow, show_tool_calls=False)
+                request, run_fn = skills.prepare(request, mode, run_fn, _print_skill)
                 if attachment is not None:
                     _require_image_support(models.model, mode)
                     run_fn = partial(run_fn, user_image=attachment.url)
@@ -582,6 +612,8 @@ def main(argv=None) -> int:
             elif args.resume and runner.mode == 'research':
                 run_fn = _research_workflow(evidence_checks.append, 'shadow')
                 run_settings = _research_settings('shadow')
+            if request.startswith("$"):
+                request, run_fn = ManualSkills(Path.cwd()).prepare(request, mode, run_fn, _print_skill)
             if attachment is not None:
                 run_fn = partial(run_fn, user_image=attachment.url)
             if runner is None:

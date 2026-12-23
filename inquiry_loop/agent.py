@@ -519,7 +519,7 @@ def _read_scope_note(reads) -> str:
 
 def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = True,
               metrics: RequestMetrics | None = None, context: RunContext | None = None, *,
-              tools=None, user_image=None, workspace_root=None, workspace_db=None) -> str:
+              tools=None, user_image=None, workspace_root=None, workspace_db=None, skill_prompt="") -> str:
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
     context = context if context is not None else RunContext()
@@ -591,6 +591,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             metrics.warn(status)
         elif verbose:
             print(status)
+    messages[0]["content"] += skill_prompt
     recovery = None
     if context.budget and context.budget.retries:
         from inquiry_loop.development import DEVELOPMENT_SCHEMA

@@ -54,6 +54,19 @@
         <section id="results" class="results" aria-label="Run activity and command results" aria-live="polite"></section>
       </section>
       <form id="composer" class="composer">
+        <details id="skill-picker">
+          <summary id="skill-status">Skills</summary>
+          <div class="skill-actions">
+            <select id="skill-choice" aria-label="Choose a skill"></select>
+            <button type="button" id="skill-preview">Preview</button>
+            <button type="button" id="skill-pin">Pin</button>
+            <button type="button" data-command="/skill clear">Clear pin</button>
+            <button type="button" id="skill-toggle">Turn off</button>
+            <button type="button" data-command="/skills">Refresh list</button>
+          </div>
+          <p class="muted" id="skill-description"></p>
+        </details>
+        <div id="skill-suggestions" aria-label="Skill suggestions" hidden></div>
         <label for="message" class="visually-hidden">Message or slash command</label>
         <textarea id="message" rows="2" maxlength="64000" placeholder="Write a message or type /help"></textarea>
         <input hidden type="file" id="image-picker" accept="image/png,image/jpeg,image/webp,image/gif">

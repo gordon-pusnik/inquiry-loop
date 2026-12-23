@@ -1,0 +1,27 @@
+{
+  "version": "v1",
+  "worker_id": "worker-01",
+  "os": "macos",
+  "architecture": "arm64",
+  "healthy": true,
+  "observed_at": "2026-12-23T12:00:00Z",
+  "runtimes": [
+    {
+      "runtime_id": "primary",
+      "backend": "llama.cpp",
+      "capabilities": [
+        "chat",
+        "chat"
+      ],
+      "model": {
+        "id": "example/shared-7b",
+        "revision": "r1"
+      },
+      "readiness": "ready",
+      "slots": {
+        "total": 1,
+        "occupied": 1
+      }
+    }
+  ]
+}

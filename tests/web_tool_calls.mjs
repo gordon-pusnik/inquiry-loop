@@ -249,6 +249,18 @@ assert.equal(secondVariant.children[2].dataset.command, "/download 'fixture/mode
 // Finish the cancellation above and exercise the composer and saved-history render.
 Element.prototype.querySelector = () => null;
 const view = {mode: 'chat', backend: 'openai', accepts_images: true, sessions: [], history: [], evidence: {}};
+render({...view, skills_enabled: true, skill_status: "Pinned skill: technical-writing",
+        skills: [{key: "technical-writing", description: "Write", path: "SKILL.md", warnings: []}]});
+assert.equal(get("skill-status").textContent, "Pinned skill: technical-writing");
+assert.equal(get("skill-choice").children[0].value, "technical-writing");
+get("message").value = "$tech";
+get("message").listeners.input();
+const suggestions = get("skill-suggestions");
+assert.equal(suggestions.hidden, false);
+suggestions.children[0].onclick();
+assert.equal(get("message").value, "$technical-writing ");
+assert.equal(suggestions.hidden, true);
+get("message").value = "";
 const getState = async () => ({ok: true, json: async () => ({state: view})});
 globalThis.fetch = getState;
 await eventSource.listeners.done();

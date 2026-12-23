@@ -199,3 +199,37 @@ First-token time includes processing the remaining prompt. System GPU
 memory and process memory overlap. Temperature and power are optional.
 Starting a new chat clears the message history for that chat. It does not
 flush the engine cache. Launch the engine with --cache-mib 0 to disable it.
+
+## Skills
+
+Expand **Manual skills** above the composer to choose a skill for the current mode. Check the source and warnings, then use **Preview** to read the instructions in the activity area. **Pin** keeps the selection active. **Clear pin** removes it. For one request, type `$` at the beginning of a message and choose a suggestion, or press Tab when only one match remains.
+
+The running web controller shares its selections across connected browser tabs. Use **Refresh list** after editing or adding skills on the server.
+
+| Command | Effect |
+|---|---|
+| `/skills` | Refresh the list and show modes, paths and diagnostics. |
+| `/skills debugging` | Preview the source and instructions without invoking the model. |
+| `/skill debugging` | Pin one skill in Code. Use `/skill` to check the current selection. |
+| `$python-testing Test the parser` | Override a pin for one request. The next request uses the pin again. |
+| `/skill clear` | Clear the current mode’s pin. |
+| `/skill off` | Clear all pins and treat mentions as ordinary text. |
+| `/skill manual` | Re-enable manual selection. |
+
+Manual selection is the default. Pins live in memory per mode across model and session switches. Starting a new conversation with `/new` clears all pins. Code includes `code-review`, `debugging` and `python-testing`. Research includes `deep-research`, which guides synthesis without changing the search query. All modes support `technical-writing`.
+
+### Using your own skills
+
+Place a UTF-8 `SKILL.md` in a named folder under `~/.inquiry-loop/skills/` or the workspace’s `.skills/`, `.agents/skills/` or `.claude/skills/`. Use YAML frontmatter with a name and description followed by Markdown instructions.
+
+```markdown
+---
+name: release-notes
+description: Summarize changes for users.
+---
+Group changes by user impact. Include migration steps only when supported by the changes.
+```
+
+To use existing directories in place, set `INQUIRY_SKILL_PATH` before launching Inquiry Loop. For example, use `export INQUIRY_SKILL_PATH="$HOME/.codex/skills:$HOME/.claude/skills"` on macOS or Linux. Use the exact identifier from `/skills` for duplicate names. Refresh and reselect a changed skill.
+
+Preview unfamiliar skills before use. Selected instructions go to the active model, including hosted backends. They grant no additional tools. External hooks, scripts and companion files are not loaded as part of manual activation.

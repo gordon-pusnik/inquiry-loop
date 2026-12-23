@@ -8,6 +8,7 @@ import socket
 import time
 from uuid import uuid4
 
+from inquiry_loop.skills.manual import HELP as SKILL_HELP, ManualSkills
 from inquiry_loop import agent
 from inquiry_loop.actions import (
     _evidence_threshold, _hub_models, _legacy_model_identity, _model_identity,
@@ -28,6 +29,7 @@ from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.web.workspace import run_development_agent, workspace_tools
 
 HELP = [
+    ("/skills", SKILL_HELP),
     ("/chat", "Chat without tools"),
     ("/code", "Run the coding agent in the selected workspace"),
     ("/research [off|shadow|enforce [threshold]]", "Research a public question"),
@@ -62,6 +64,7 @@ class Controller:
         load_recovery_settings()
         self.db = db
         self.workspace = workspace
+        self.skills = ManualSkills(workspace)
         self.backend = backend
         self.options = {"model": model, "model_path": model_path, "base_url": base_url}
         endpoint_options = {key: value for key, value in self.options.items()
@@ -140,6 +143,9 @@ class Controller:
                         if checks:
                             answer["evidence_checks"] = [format_evidence_check(check) for check in checks]
         return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
+                "skills": self.skills.choices(self.mode),
+                "skills_enabled": self.skills.enabled,
+                "skill_status": self.skills.status(self.mode),
                 "development": development_status(self.dev_image),
                 "workspace_instructions": read_workspace_instructions(self.workspace)[1],
                 "recovery": recovery_status(), "compact_through": through,
@@ -237,7 +243,11 @@ class Controller:
         if image and self.mode not in ('chat', 'code'):
             raise ValueError('Attach images only in Chat or Code.')
         attachment = {'image': image} if image else {}
+        text, guidance, notice = self.skills.select(text, self.mode)
         emit("request", {"text": text, **attachment})
+        if notice:
+            emit("notice", {"message": notice})
+
         if cancellation is not None:
             cancellation.check()
         self._load_default()
@@ -262,6 +272,8 @@ class Controller:
                                           warn=lambda message: emit("notice", {"message": message}))
         else:
             workflow = _run_chat
+        if guidance:
+            workflow = partial(workflow, skill_prompt=guidance)
         if image:
             if not accepts_images(model):
                 raise ValueError('This model cannot receive images. Select a vision-capable model and retry.')
@@ -392,7 +404,10 @@ class Controller:
             self._request(text, emit, cancellation, image)
             return
         command, *args = shlex.split(text)
-        if command in {"/quit", "/exit", "quit", "exit"} and not args:
+        if command in ("/skills", "/skill"):
+            emit("notice", {"message": self.skills.command(command, args, self.mode)})
+        elif command in {"/quit", "/exit", "quit", "exit"} and not args:
+            self.skills.pins.clear()
             self.models.close()
             self.runners.clear()
             self.listed_models = []
@@ -403,6 +418,7 @@ class Controller:
             self.mode = "chat"
             self.evidence = _research_settings("shadow")
         elif command == "/status" and not args:
+            emit("notice", {"message": self.skills.status(self.mode)})
             emit("notice", {"message": f"Development tools: {development_status(self.dev_image)}"})
             _, workspace_status = read_workspace_instructions(self.workspace)
             emit("notice", {"message": f"Workspace instructions: {workspace_status}"})
@@ -412,6 +428,7 @@ class Controller:
             self.mode = "code" if command == "/new" else command[1:]
             self.volatile = []
             if command == "/new":
+                self.skills.pins.clear()
                 # The first prompt creates a session for the selected mode.
                 self.runners.clear()
         elif command == "/research":
