@@ -607,6 +607,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     rejected_messages = set()
     rejected_reason = ""
     unchanged_guard = None
+    rust_checked = False
     consecutive_errors = 0
     omitted_turns = 0
     final_instruction = {"role": "system", "content": (
@@ -725,10 +726,16 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             status = RunStatus.TOOL_ERROR_LIMIT if consecutive_errors >= 3 else RunStatus.STEP_LIMIT
             return context.finish(status, f"Stopped: reached {reason} without an answer; no further tools were executed." + _read_scope_note(reads), messages)
 
-        for raw_call in tool_calls:
+        # A compiler diagnostic shares the triggering step, but gets a distinct
+        # tool event and observation. Never modify the recorded model response.
+        pending = [(_normalize(raw), False) for raw in reversed(tool_calls)]
+        while pending:
             context.check_cancelled()
-            call = _normalize(raw_call)
-            context.emit('tool_started', {'step': step + 1, 'call': call})
+            call, automatic = pending.pop()
+            event = {"step": step + 1, "call": call}
+            if automatic:
+                event["automatic"] = True
+            context.emit("tool_started", event)
             tool_started = time.monotonic()
 
             try:
@@ -757,7 +764,8 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 if call["name"] == "write_file":
                     # Show only the destination; leave the execution arguments intact.
                     display_args = {"path": args["path"]} if isinstance(args, dict) and "path" in args else {}
-                print(f"[step {step + 1}] {call['name']}({display_args})", flush=True)
+                prefix = "automatic check: " if automatic else ""
+                print(f"[step {step + 1}] {prefix}{call['name']}({display_args})", flush=True)
             noop = (call["name"] == "write_file" and isinstance(args, dict)
                     and isinstance(args.get("path"), str) and isinstance(args.get("old_text"), str)
                     and args["old_text"] == args.get("content"))
@@ -785,6 +793,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             if observation is None:
                 context.check_cancelled()
                 try:
+                    if (call["name"] == "run_workspace" and isinstance(args, dict)
+                            and args.get("program") in ("rustc", "cargo")):
+                        rust_checked = True
                     observation = tools[call["name"]](**args)
                 except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
@@ -817,7 +828,14 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 except UnchangedFileError as exc:
                     unchanged = True
                     unchanged_guard = UnchangedWriteRecovery(path, tools)
-                    observation = {"error": f"{exc} {unchanged_guard.hint()}"}
+                    diagnostic = None
+                    if not rust_checked and len(tool_calls) == 1 and not retry_block:
+                        diagnostic = unchanged_guard.rust_diagnostic(request, edit_root)
+                    if diagnostic:
+                        pending.append((diagnostic, True))
+                        observation = {"error": f"{exc} Checking Rust warnings in the development runner."}
+                    else:
+                        observation = {"error": f"{exc} {unchanged_guard.hint()}"}
                 except Exception as exc:  # a failed tool is an observation, not a crash
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
                 context.check_cancelled()

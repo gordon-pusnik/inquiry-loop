@@ -45,6 +45,40 @@ class ToolRecoveryTests(unittest.TestCase):
         return agent.run_agent("Edit draft", self.model, tools=self.tools, context=self.context,
                                max_steps=steps, metrics=self.metrics, verbose=False)
 
+    def test_rust_warning_noop_compiles_before_next_model_turn(self):
+        path = "rust/05_structs_enums/01_structs_enums.rs"
+        source = "fn main() { let x = 1; }"
+        (self.root / path).parent.mkdir(parents=True)
+        (self.root / path).write_text(source)
+        runner = self.tools["run_workspace"] = Mock(side_effect=[
+            {"exit_code": 0, "stderr": "warning: unused variable x"},
+            {"exit_code": 0, "stderr": ""}])
+        self.model.respond.side_effect = [
+            operation(call("read", "read_file", path=path)),
+            operation(call("same", "write_file", path=path, content=source)),
+            operation(call("edit", "edit_lines", path=path, start_line=1, content="fn main() {}")),
+            operation(call("verify", "run_workspace", program="rustc", args=[path])),
+            self.done]
+        agent.run_agent("05_structs_enums is also generating warnings, please fix", self.model,
+                        tools=self.tools, context=self.context, verbose=False)
+        self.assertEqual(self.context.status, RunStatus.COMPLETED)
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(runner.call_args_list[0].kwargs, {
+            "program": "rustc", "args": ["--emit=metadata", "--out-dir", "/tmp", "./" + path]})
+        prompt = self.model.respond.call_args_list[2].args[0]
+        self.assertIn("warning: unused variable x", prompt[-1]["content"])
+        self.assertIn("edit_lines", prompt[0]["content"])
+        self.assertEqual((self.root / path).read_text(), "fn main() {}")
+        self.assertEqual(sum(bool(d.get("automatic")) for k, d in self.events if k == "tool_started"), 1)
+
+    def test_rust_diagnostic_scope(self):
+        from inquiry_loop.tool_recovery import UnchangedWriteRecovery
+        guard = UnchangedWriteRecovery("src/demo.rs", {"run_workspace": Mock()})
+        for request in ("Explain warnings", "Fix warnings without compiling", "Fix formatting"):
+            self.assertIsNone(guard.rust_diagnostic(request, self.root))
+        (self.root / "Cargo.toml").touch()
+        self.assertIsNone(guard.rust_diagnostic("Fix warnings", self.root))
+
     def test_unchanged_rust_write_inspect_edit_and_recompile(self):
         from inquiry_loop.development import DEVELOPMENT_SCHEMA
         source = self.root / "demo.rs"

@@ -1,4 +1,6 @@
 """Code-mode recovery state for one request. Never retain a discarded call."""
+from pathlib import Path
+from uuid import uuid4
 import hashlib
 import json
 import os
@@ -240,10 +242,30 @@ class UnchangedWriteRecovery:
         self.inspected = not self.inspect
         self.last_check = ""
 
+    def rust_diagnostic(self, request, root):
+        """One compile-only check for an explicit standalone Rust warning repair."""
+        if ("run_workspace" not in self.inspect or not self.path.endswith(".rs")
+                or not isinstance(request, str)
+                or not re.search(r"\bwarnings?\b", request, re.I)
+                or not re.search(r"\b(fix|resolve|remove|correct|eliminate)\b", request, re.I)
+                or re.search(r"\b(no|not|never|without|avoid|skip|only|cargo)\b|n['’]t", request, re.I)):
+            return None
+        source = Path(self.path)
+        if source.is_absolute() or ".." in source.parts:
+            return None
+        # Do not treat a crate module as a standalone program or run build scripts.
+        if any((Path(root) / parent / "Cargo.toml").exists() for parent in source.parents):
+            return None
+        args = ["--emit=metadata", "--out-dir", "/tmp", "./" + source.as_posix()]
+        return {"id": "diagnostic_" + uuid4().hex, "name": "run_workspace",
+                "arguments": json.dumps({"program": "rustc", "args": args})}
+
     def hint(self):
         target = json.dumps(self.path)
         text = f"write_file proposed identical content for {target}. Do not repeat the full write. "
-        if "run_workspace" in self.inspect:
+        if self.last_check:
+            text += self.last_check + " Inspect stderr even on exit 0. Fix the reported lines and recheck. "
+        elif "run_workspace" in self.inspect:
             text += ("For compiler warnings, get diagnostics with run_workspace before editing. "
                      "Inspect stderr even on exit 0. Recompile after the fix. ")
             if self.path.endswith(".rs"):
@@ -277,8 +299,6 @@ class UnchangedWriteRecovery:
         parts = [reason, "No fix was verified."]
         if saved:
             parts.append("Earlier saves: " + ", ".join(f"`{name}`" for name in saved) + ".")
-        if self.last_check:
-            parts.append(self.last_check)
         parts.append(self.hint())
         if not self.inspected and self.edit == "edit_lines":
             parts.append("After inspection, use edit_lines on the affected lines.")
