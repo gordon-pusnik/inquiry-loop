@@ -261,6 +261,8 @@ function renderSessions(items) {
 const skillChoice = get("skill-choice");
 const suggestions = get("skill-suggestions");
 let skillOptions = [];
+let skillScope;
+let pinnedSkill = null;
 
 function suggestSkills() {
   suggestions.replaceChildren();
@@ -290,26 +292,113 @@ message.addEventListener("keydown", event => {
 });
 skillChoice.onchange = () => {
   const skill = skillOptions.find(s => s.key === skillChoice.value);
+  const active = skill && skill.key === pinnedSkill;
+  get("skill-preview").hidden = !skill;
+  get("skill-pin").hidden = !skill || active;
   get("skill-description").textContent = skill
-    ? [skill.description, skill.path, ...skill.warnings].join(" · ") : "";
+    ? [active ? "Pinned" : "Choose Pin to apply this skill", skill.description, skill.path,
+       skill.trust, ...skill.warnings].filter(Boolean).join(" · ") : "";
+  const trust = get("skill-trust");
+  trust.hidden = !["trusted", "untrusted"].includes(skill?.trust);
+  if (!trust.hidden) {
+    const trusted = skill.trust === "trusted";
+    trust.textContent = trusted ? "Revoke trust" : "Trust for Auto";
+    trust.dataset.command = command("/skill", trusted ? "untrust" : "trust", skill.key);
+  }
 };
+
+const manager = get("skill-manager");
+const review = get("skill-review");
+const managerAction = get("manager-action");
+const managerKey = get("manager-key");
+const managerPath = get("manager-path");
+let managed = [];
+let creatorKey = null;
+let exportable = [];
+
+function managerFields() {
+  const action = managerAction.value;
+  const needsKey = !["create", "import"].includes(action);
+  const needsPath = ["import", "export", "update"].includes(action);
+  const keys = action === "export" ? exportable
+    : managed.filter(s => action === "enable" ? s.disabled : action === "disable" ? !s.disabled : true)
+             .map(s => s.name);
+  managerKey.replaceChildren(...keys.map(key => node("option", key)));
+  if (keys.includes(skillChoice.value)) managerKey.value = skillChoice.value;
+  get("manager-key-label").hidden = !needsKey;
+  get("manager-path-label").hidden = !needsPath;
+  get("manager-path-text").textContent = action === "export" ? "New destination folder" : "Source folder";
+  managerPath.required = needsPath;
+  managerPath.disabled = !needsPath;
+  const unavailable = (needsKey && !keys.length) || (action === "create" && !creatorKey);
+  const submit = get("manager-submit");
+  submit.disabled = unavailable;
+  submit.textContent = action === "create" ? "Start in composer" : "Preview";
+  get("manager-help").textContent = unavailable ? "No eligible skills for this action."
+    : action === "create" ? "Describe the workflow in your message. Review the draft before saving."
+    : action === "import" ? "Enter a folder in the server workspace or @ followed by a discovered skill key."
+    : action === "export" ? "Use a new folder under an existing workspace directory."
+    : action === "remove" ? "The managed copy moves to a hidden archive. The original stays in place."
+    : "Review the change before applying it to this workspace.";
+}
+managerAction.onchange = managerFields;
+get("manage-skills").onclick = () => {
+  managerFields();
+  manager.showModal();
+};
+get("manager-close").onclick = () => manager.close();
+get("manager-form").onsubmit = event => {
+  event.preventDefault();
+  const action = managerAction.value;
+  manager.close();
+  if (action === "create") {
+    message.value = "$" + creatorKey + " " + (message.value || "");
+    message.focus();
+    suggestSkills();
+    return;
+  }
+  const args = action === "import" ? [] : [managerKey.value];
+  if (!managerPath.disabled) args.push(managerPath.value.trim());
+  send(command("/skill", action, ...args));
+};
+get("review-skill").onclick = () => review.showModal();
+for (const id of ["review-close", "review-apply", "review-test", "review-discard"]) {
+  get(id).onclick = () => review.close();
+}
 
 function renderSkills(state) {
   skillOptions = state.skills_enabled ? state.skills : [];
+  managed = state.managed_skills || [];
+  exportable = state.exportable_skills || [];
+  creatorKey = skillOptions.find(s => s.creator)?.key;
+  get("manage-skills").hidden = state.mode !== "code" || !state.workspace;
+  const change = state.skill_change;
+  get("review-skill").hidden = !change;
+  get("skill-diff").textContent = change?.preview || "";
+  get("review-test").hidden = !change?.examples;
+  get("review-apply").dataset.command = change ? command("/skill", "apply", change.token) : "";
   get("skill-status").textContent = state.skill_status || "Skills";
-  const selected = skillChoice.value;
-  skillChoice.replaceChildren(...skillOptions.map(skill => {
+  pinnedSkill = state.skill_pin || null;
+  const scope = JSON.stringify([state.backend, state.model, state.mode, state.session, pinnedSkill]);
+  const selected = scope === skillScope ? skillChoice.value : pinnedSkill;
+  skillScope = scope;
+  const placeholder = node("option", "Choose a skill…");
+  placeholder.value = "";
+  skillChoice.replaceChildren(placeholder, ...skillOptions.map(skill => {
     const option = node("option", skill.key);
     option.value = skill.key;
     return option;
   }));
-  if (skillOptions.some(s => s.key === selected)) skillChoice.value = selected;
+  skillChoice.value = skillOptions.some(s => s.key === selected) ? selected : (pinnedSkill || "");
   skillChoice.onchange();
   for (const [id, action] of [["skill-preview", "/skills"], ["skill-pin", "/skill"]]) {
-    get(id).hidden = !skillOptions.length;
     get(id).onclick = () => send(command(action, skillChoice.value));
   }
   skillChoice.hidden = !skillOptions.length;
+  const auto = get("skill-auto");
+  auto.hidden = !state.skills_enabled;
+  auto.textContent = state.skills_auto ? "Use manual" : "Enable Auto in Code";
+  auto.dataset.command = state.skills_auto ? "/skill manual" : "/skill auto";
   const toggle = get("skill-toggle");
   toggle.textContent = state.skills_enabled ? "Turn off" : "Enable skills";
   toggle.dataset.command = state.skills_enabled ? "/skill off" : "/skill manual";

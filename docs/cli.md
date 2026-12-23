@@ -183,7 +183,7 @@ The result shows estimated history tokens before and after the manual change. Th
 
 - `/status` shows the last turn covered by manual compaction. The setting follows the session through restarts and `/resume`. Newer turns stay outside the manual selection until you run `/compact` again.
 - `/compact off` clears the manual selection. Configured ordinary and automatic compaction continue to apply. `/new` starts a separate conversation.
-- The session database stores only the last selected turn number alongside the full checkpoint. Opening a session database upgrades it to schema version 5. Earlier builds that only support version 4 cannot open the upgraded database.
+- The session database stores only the last selected turn number alongside the full checkpoint. Opening a session database upgrades it to schema version 6 for saved skill pins. Builds that only support version 5 or earlier cannot open the upgraded database.
 
 ### Prompt breakdown
 
@@ -690,10 +690,20 @@ python3 agent.py '$code-review Review the latest changes'
 | `/skill debugging` | Pin one skill in Code. Use `/skill` to check the current selection. |
 | `$python-testing Test the parser` | Override a pin for one request. The next request uses the pin again. |
 | `/skill clear` | Clear the current mode’s pin. |
-| `/skill off` | Clear all pins and treat mentions as ordinary text. |
+| `/skill off` | Clear pins in open conversations and treat mentions as ordinary text. |
 | `/skill manual` | Re-enable manual selection. |
 
-Manual selection is the default. Pins live in memory per mode across model and session switches. Starting a new conversation with `/new` clears all pins. Code includes `code-review`, `debugging` and `python-testing`. Research includes `deep-research`, which guides synthesis without changing the search query. All modes support `technical-writing`.
+Manual selection is the default. Pins follow individual conversations. From a saved conversation, `/new` leaves the previous pin intact and starts unpinned. With tracing on, if you pin a Code skill before sending the first message, `/new` keeps that draft selection. Code includes `code-review`, `debugging` and `python-testing`. Research includes `deep-research`, which guides synthesis without changing the search query. All modes support `technical-writing`.
+
+### Resuming pinned skills
+
+Use `/resume ID` or `python3 agent.py --resume ID "Continue"` with the matching workspace and model. With tracing enabled, a pin selected before the first request is saved when the conversation starts. Changing or clearing a pin in an existing session takes effect immediately. The CLI and web app can resume the same pin when they share the database, workspace, backend, model and mode. With tracing disabled, pins stay in memory per model and mode.
+
+The pin stores the exact file path, skill name and fingerprint. On resume, Inquiry Loop checks the original source against the current registry. If the definition or policy changed, went missing or became unreadable, the pin stays inactive and Auto pauses for that conversation. Use `/skills` to refresh, then preview and reselect the skill or use `/skill clear`. A same-named copy at another path cannot replace it.
+
+A one-shot mention overrides a pin for one request. Auto selections and trust grants expire independently of the pin. Revoking trust with `/skill untrust NAME` also clears pins for that source across saved conversations in the current workspace and database.
+
+Active instructions appear once in the request’s system prompt. Compaction preserves them. When a known context window appears too small even after removing prior turns, shorten the request or skill, or clear the pin. Previous skill tool results are represented by receipts in later prompts. The checkpoint and traces retain original observations.
 
 ### Using your own skills
 
@@ -709,4 +719,70 @@ Group changes by user impact. Include migration steps only when supported by the
 
 To use existing directories in place, set `INQUIRY_SKILL_PATH` before launching Inquiry Loop. For example, use `export INQUIRY_SKILL_PATH="$HOME/.codex/skills:$HOME/.claude/skills"` on macOS or Linux. Use the exact identifier from `/skills` for duplicate names. Refresh and reselect a changed skill.
 
-Preview unfamiliar skills before use. Selected instructions go to the active model, including hosted backends. They grant no additional tools. External hooks, scripts and companion files are not loaded as part of manual activation.
+Preview unfamiliar skills before use. Selected instructions go to the active model, including hosted backends. Discovery and activation never run scripts or hooks. See [supporting files and helpers](#supporting-files-and-helpers) for on-demand access in Code.
+
+### Automatic skill selection
+
+Enter `/skill auto` in an interactive session or pass `--auto-skills` at launch. For example, run `python3 agent.py --auto-skills 'Review the latest changes'` to offer the bundled Code skills for one request.
+
+Auto is opt-in. In Code, a tool-capable model receives a limited list of eligible names and descriptions. It can call `load_skill` for a matching workflow or answer without one. A pin or a leading `$NAME` overrides Auto. Use `/skill clear` to resume Auto after pinning. Chat, Research and models without a supported tool interface retain manual selection.
+
+Only the bundled Code skills are eligible by default. To allow another skill, review the path, instructions and warnings first. For example, with a local skill named `release-notes`, run these commands.
+
+```text
+/skills
+/skills release-notes
+/skill trust release-notes
+/skill auto
+```
+
+Use `/skill untrust release-notes` to revoke access. Trust lives in memory and covers one path and revision. After editing, refresh with `/skills`, preview and trust the new version. Skills with unsupported metadata or invocation rules stay manual. Trust allows sharing the description, selected instructions and requested companion data with the active model, including hosted models. Trust covers the definition and its policy sidecar. Companion files are read at use time, so review their source and any changes before use.
+
+The catalog uses up to 512 estimated tokens. The schema, catalog and loaded instructions together use up to 2,048 estimated tokens or one eighth of a known context window, whichever is smaller. Costs use roughly three UTF-8 bytes per token. Oversized entries can be omitted. Repeated loads add no duplicate instructions. Activity shows the source, activation method and estimated cost. Automatic instructions expire after the request. Tool history records a receipt.
+
+### Supporting files and helpers
+
+In Code, try `$code-review Check this migration against the compatibility checklist`. The bundled reviewer can read its [checklist](../inquiry_loop/skills/bundled/code-review/references/compatibility.md) on demand. Manual and Auto selections use the same tools. Chat and Research cannot call them.
+
+- `read_skill_file` reads UTF-8 text in pages of 3,000 characters. Use `next_offset` for another page. In Auto, the tool definitions and returned pages count toward the skill budget.
+- `run_skill_script` runs a standalone Python helper from `scripts/` only when Code has the offline development runner enabled. Use `--dev-image inquiry-loop-dev:local` with an installed image. Use `--no-dev-image` to disable execution.
+- Both tools require the active skill identifier and a relative path named in its `SKILL.md`. Files must be regular, at most 64 KiB and free of links. Hidden paths, parent traversal and session storage are blocked. Tool results can appear in conversation history and traces.
+
+To add supporting files, place them beside `SKILL.md` under `references/`, `assets/` or `scripts/`. Name paths exactly in the instructions. For files outside those subfolders use a relative Markdown link or a backtick-delimited path. For example, a release notes skill could include this paragraph.
+
+```markdown
+Read [the checklist](references/checklist.md) and fill in `assets/release.md`.
+When the user asks to validate the changelog, run `scripts/check.py` with
+`CHANGELOG.md` as its argument using run_skill_script.
+```
+
+The helper runs with `python3 -I -` in the offline workspace copy. The runner streams the source over standard input and passes arguments separately. It adds no skill directory mount. External siblings and interactive input are unavailable. A helper can inspect the workspace copy and return output to the model. Container edits expire with the request.
+
+### Creating and managing skills
+
+Use interactive Code mode with a tool-capable model. After a successful workflow, try the following request.
+
+```text
+$skill-creator Turn our Python review into a python-review skill. Include a short checklist for regressions.
+/skill preview
+/skill test
+```
+
+The creator can read workspace files and prepare a draft. Review the destination, diff, warnings and two example requests. `/skill test` sends the description and each example separately to the active model, which may be hosted. It reports whether the model selected the draft for the match and skipped the near miss. These checks are advisory and never run a returned tool call. They test routing in isolation. Actual Auto selection also depends on trust, competing skills and context limits.
+
+Copy the exact `/skill apply TOKEN` command from the preview to save, or use `/skill discard`. A new proposal replaces the previous one. Pending changes live in memory and expire on reset or exit. After applying, try `$python-review Review my latest changes`. To revise it, ask `$skill-creator Improve python-review by checking exception handling`. Existing companion files carry forward in creator drafts.
+
+Use `/skill manage` to list managed copies. Each operation below prepares a preview and needs its own approval.
+
+| Command | Effect after approval |
+|---|---|
+| `/skill import "incoming/python review"` | Copy a workspace folder into `.skills/<name>`. |
+| `/skill import @KEY` | Copy a discovered skill, including an external Codex or Claude skill. Use the exact key from `/skills`. |
+| `/skill update NAME FOLDER` | Replace a managed copy with a complete same-name package. Review any file deletions. The source can also be `@KEY`. |
+| `/skill export KEY exports/python-review` | Write a portable copy to a new workspace folder. Create the parent directory first. |
+| `/skill disable NAME` and `/skill enable NAME` | Move the managed folder out of discovery and back. |
+| `/skill remove NAME` | Archive the managed folder under `.skills/.removed-*`. |
+
+The registry refreshes after approval. Only copies created or imported through the manager can be replaced, disabled or removed. External originals stay in place and may still appear in discovery. When names overlap, use the qualified key from `/skills` for selection and export, and the managed folder name for changes. Updates, disabling and removal clear affected pins and trust.
+
+Packages use UTF-8 text, up to 512 KiB total, 128 entries and ten levels. The definition can be up to 128 KiB and individual companion files up to 64 KiB. Hidden files, links and protected workspace paths are rejected. Review the entire package for private data before exporting. Portable copies include metadata and companions and omit the local management marker.

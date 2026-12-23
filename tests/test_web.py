@@ -67,6 +67,57 @@ class WebTests(unittest.TestCase):
         self.assertIn("event: done", stream.text)
         return updates(stream)
 
+    def test_manage_workspace_skill_from_browser(self):
+        source = self.workspace / "incoming skill"
+        source.mkdir()
+        definition = "---\nname: browser-review\ndescription: Review changes\n---\nCheck browser output."
+        (source / "SKILL.md").write_text(definition)
+        self.run_command("/code")
+        self.run_command("/skill 'import' 'incoming skill'")
+        change = self.state()["skill_change"]
+        self.assertIn("+Check browser output.", change["preview"])
+        target = self.workspace / ".skills/browser-review/SKILL.md"
+        self.assertFalse(target.exists())
+        self.run_command("/skill 'apply' '" + change["token"] + "'")
+        self.assertEqual(target.read_text(), definition)
+        self.run_command("/skill browser-review")
+        self.run_command("/skill 'disable' 'browser-review'")
+        self.run_command("/skill discard")
+        self.assertIsNone(self.state()["skill_change"])
+        self.assertEqual(self.state()["skill_pin"], "browser-review")
+        self.run_command("/skill 'disable' 'browser-review'")
+        self.run_command("/skill apply " + self.state()["skill_change"]["token"])
+        self.assertIsNone(self.state()["skill_pin"])
+        self.assertIn({"name": "browser-review", "disabled": True}, self.state()["managed_skills"])
+        self.assertFalse(target.exists())
+        self.assertEqual((source / "SKILL.md").read_text(), definition)
+
+    def test_web_pin_survives_draft_new_mode_switch_and_restart(self):
+        # These are the commands sent by the picker and the session sidebar.
+        self.run_command("/code")
+        self.run_command("/skill 'code-review'")
+        self.assertIsNone(self.state()["session"])
+        self.run_command("/new")
+        self.assertEqual(self.state()["skill_status"], "Pinned skill: code-review")
+        self.run_command("Review changes")
+        sid = self.state()["session"]
+        with closing(SessionStore(self.db)) as store:
+            self.assertEqual(store.skill_pin(sid)[1], "code-review")
+        self.run_command("/chat")
+        self.run_command("Hello")
+        self.assertIsNone(self.state()["skill_pin"])
+        self.run_command(f"/resume '{sid}'")
+        self.assertEqual(self.state()["skill_pin"], "code-review")
+        self.run_command("/new")
+        self.assertIsNone(self.state()["skill_pin"])
+        reopened = self.open_client(db=self.db)
+        self.run_command(f"/resume '{sid}'", client=reopened)
+        self.assertEqual(self.state(reopened)["skill_status"], "Pinned skill: code-review")
+        self.assertEqual(self.state(reopened)["skill_pin"], "code-review")
+        self.run_command("/skill clear", client=reopened)
+        self.run_command(f"/resume '{sid}'")
+        self.assertIsNone(self.state()["skill_pin"])
+
     def test_recovery_before_model_load(self):
         settings = self.workspace / ".env"
         settings.write_text("INQUIRY_TOKEN_RECOVERY=true\nINQUIRY_TOKEN_MARGIN=8\nINQUIRY_RECOVERY_CALLS=1\n")

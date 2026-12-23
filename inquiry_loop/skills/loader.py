@@ -31,7 +31,7 @@ def open_directory(path):
         raise
 
 
-def _read(directory, name, limit):
+def _read(directory, name, limit, *, raw=False):
     fd = open_directory(directory)
     try:
         file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
@@ -44,7 +44,7 @@ def _read(directory, name, limit):
         data = stream.read(limit + 1)
     if len(data) > limit:
         raise ValueError(f"{name} exceeds {limit} bytes")
-    return data.decode("utf-8-sig")
+    return data if raw else data.decode("utf-8-sig")
 
 
 class _Loader(yaml.SafeLoader):

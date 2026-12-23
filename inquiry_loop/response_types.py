@@ -455,6 +455,19 @@ class RunContext:
         self.check_cancelled()
         return response
 
+    def check_skill_budget(self, model, messages, *, allow_tools):
+        """Check only the irreducible request. Older turns can still compact or drop."""
+        window = getattr(model, "max_context_tokens", None)
+        if type(window) is not int or window <= 0:
+            return
+        required = omit_turns(messages, prior_turns(messages))
+        estimate = estimate_prompt(required, model, allow_tools)
+        margin = self.budget.margin if self.budget else 0
+        if estimate + margin >= window:
+            raise ValueError(
+                f"The current request with skill instructions needs about {estimate} input tokens "
+                f"in a {window}-token window. Shorten the request or skill, or use /skill clear.")
+
     def model_messages(self, model, messages):
         if any(message.get('image') for message in messages):
             messages = [_with_image(model, message) for message in messages]

@@ -102,6 +102,12 @@ def unittest_scope(request, args, result):
     return summary, ""
 
 
+def _validate_args(args):
+    if (not isinstance(args, list) or len(args) > 128
+            or any(not isinstance(arg, str) or len(arg) > 8192 or "\x00" in arg for arg in args)):
+        raise ValueError("Pass arguments as a list of at most 128 strings.")
+
+
 def _relative(value):
     if not isinstance(value, str) or not value or "\x00" in value:
         raise ValueError("Use a workspace-relative path.")
@@ -235,9 +241,18 @@ class DevelopmentRunner:
         if not isinstance(program, str) or program not in PROGRAMS:
             if not isinstance(program, str) or not program.startswith("./") or _relative(program) == PurePosixPath("."):
                 raise ValueError("Choose an approved development tool or a relative executable such as ./hello.")
-        if (not isinstance(args, list) or len(args) > 128
-                or any(not isinstance(arg, str) or len(arg) > 8192 or "\x00" in arg for arg in args)):
-            raise ValueError("Pass arguments as a list of at most 128 strings.")
+        _validate_args(args)
+        return self._execute(directory, program, args)
+
+    def run_skill(self, source, args):
+        """Feed the validated helper to container Python without mounting a skill directory."""
+        _validate_args(args)
+        with tempfile.TemporaryFile() as script:
+            script.write(source.encode("utf-8"))
+            script.seek(0)
+            return self._execute(PurePosixPath("."), "python3", ["-I", "-", *args], stdin=script)
+
+    def _execute(self, directory, program, args, *, stdin=None):
         try:
             if self.dirty:
                 with tempfile.TemporaryFile() as archive:
@@ -246,8 +261,13 @@ class DevelopmentRunner:
                         self._start()
                     self._setup(["exec", "-i", self.container, "tar", "-xf", "-", "-C", "/workspace"], stdin=archive)
                 self.dirty = False
-            result = self._command(["exec", "--workdir", str(PurePosixPath("/workspace") / directory),
-                                    self.container, program, *args])
+            command = ["exec", "--workdir", str(PurePosixPath("/workspace") / directory),
+                       self.container, program, *args]
+            if stdin is not None:
+                command.insert(1, "-i")
+                result = self._command(command, stdin=stdin)
+            else:
+                result = self._command(command)
             if result["timed_out"] or result["output_limit_exceeded"]:
                 self.close()
             return result

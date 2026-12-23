@@ -145,7 +145,12 @@ class Controller:
         return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
                 "skills": self.skills.choices(self.mode),
                 "skills_enabled": self.skills.enabled,
+                "skills_auto": self.skills.auto,
                 "skill_status": self.skills.status(self.mode),
+                "skill_pin": self.skills.pinned_name(self.mode),
+                "exportable_skills": list(self.skills.entries) if self.mode == "code" else [],
+                "managed_skills": self.skills.manager.inventory() if self.mode == "code" else [],
+                "skill_change": self.skills.manager.state() if self.mode == "code" else None,
                 "development": development_status(self.dev_image),
                 "workspace_instructions": read_workspace_instructions(self.workspace)[1],
                 "recovery": recovery_status(), "compact_through": through,
@@ -239,6 +244,12 @@ class Controller:
         if self.mode == "research":
             self.evidence = _research_settings("shadow")
 
+    def _sync_skills(self, emit):
+        model = self.models.model
+        key = (self.models.backend, _model_identity(model, self.models.backend)) if model is not None else None
+        self.skills.connect(self._runner(), self.mode, key, lambda msg: emit("notice", {"message": msg}),
+                            store=self.store)
+
     def _request(self, text, emit, cancellation, image=None):
         if image and self.mode not in ('chat', 'code'):
             raise ValueError('Attach images only in Chat or Code.')
@@ -251,6 +262,7 @@ class Controller:
         if cancellation is not None:
             cancellation.check()
         self._load_default()
+        self._sync_skills(emit)
         model = self.models.model
         evidence_checks = []
         if isinstance(model, StubModel):
@@ -263,7 +275,7 @@ class Controller:
                                    db=self.db, verbose=False)
             else:
                 workflow = partial(agent.run_agent, verbose=False, workspace_root=self.workspace,
-                                   tools=workspace_tools(self.workspace, db=self.db))
+                                   tools=workspace_tools(self.workspace, db=self.db), workspace_db=self.db)
         elif self.mode == "research":
             if isinstance(model, StubModel):
                 raise ValueError("Research requires a real synthesis model.")
@@ -272,8 +284,8 @@ class Controller:
                                           warn=lambda message: emit("notice", {"message": message}))
         else:
             workflow = _run_chat
-        if guidance:
-            workflow = partial(workflow, skill_prompt=guidance)
+        workflow = self.skills.bind(workflow, self.mode, guidance,
+                                    lambda message: emit("notice", {"message": message}))
         if image:
             if not accepts_images(model):
                 raise ValueError('This model cannot receive images. Select a vision-capable model and retry.')
@@ -399,15 +411,16 @@ class Controller:
 
     def dispatch(self, text, emit, cancellation=None, *, image=None):
         self.initialize()
+        self._sync_skills(emit)
         text = text.strip()
         if is_prompt(text):
             self._request(text, emit, cancellation, image)
             return
         command, *args = shlex.split(text)
         if command in ("/skills", "/skill"):
-            emit("notice", {"message": self.skills.command(command, args, self.mode)})
+            emit("notice", {"message": self.skills.command(command, args, self.mode, model=self.models.model)})
         elif command in {"/quit", "/exit", "quit", "exit"} and not args:
-            self.skills.pins.clear()
+            self.skills = ManualSkills(self.workspace)
             self.models.close()
             self.runners.clear()
             self.listed_models = []
@@ -425,12 +438,11 @@ class Controller:
         elif command == "/help" and not args:
             emit("help", {"items": HELP})
         elif command in {"/chat", "/code", "/new"} and not args:
+            if command == "/new":
+                self.skills.new_conversation(self.mode)
+                self.runners.clear()
             self.mode = "code" if command == "/new" else command[1:]
             self.volatile = []
-            if command == "/new":
-                self.skills.pins.clear()
-                # The first prompt creates a session for the selected mode.
-                self.runners.clear()
         elif command == "/research":
             mode, *threshold = args or ["shadow"]
             if mode not in {"off", "shadow", "enforce"} or (threshold and (mode != "enforce" or len(threshold) != 1)):
@@ -446,6 +458,7 @@ class Controller:
                 return
             if args == ["unload"]:
                 unloaded = self.models.unload_local()
+                self._sync_skills(emit)
                 emit("notice", {"message": "Local model unloaded." if unloaded else "No local model is loaded."})
                 return
             if args == [self.backend] and self.backend in {"stub", "airllm"}:
@@ -470,3 +483,4 @@ class Controller:
             self._sessions(command, args, emit)
         else:
             raise ValueError("Unknown command or arguments. Use /help for available commands.")
+        self._sync_skills(emit)

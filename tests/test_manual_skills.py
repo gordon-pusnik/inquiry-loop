@@ -57,7 +57,7 @@ class ManualSkillTests(unittest.TestCase):
 
     def test_scope_and_revalidation(self):
         self.assertEqual({row["key"] for row in self.skills.choices("code")},
-                         {"code-review", "debugging", "technical-writing", "python-testing"})
+                         {"code-review", "debugging", "technical-writing", "python-testing", "skill-creator"})
         with self.assertRaisesRegex(ValueError, "unavailable"):
             self.skills.command("/skill", ["debugging"], "chat")
         self.skills.command("/skill", ["debugging"], "code")

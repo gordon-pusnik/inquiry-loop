@@ -1,0 +1,180 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from inquiry_loop import agent, cli
+from inquiry_loop.interactive_models import InteractiveModels
+from inquiry_loop.skills import discover
+from inquiry_loop.skills.manual import ManualSkills
+from inquiry_loop.web.controller import Controller
+
+
+DEFINITION = """---
+name: python-review
+description: Review Python diffs for regressions.
+metadata:
+  version: "1"
+---
+Check the [checklist](references/check.md) before reviewing.
+"""
+DRAFT = dict(definition=DEFINITION, activate="Review my Python diff", skip="Explain slicing",
+             files=["references/check.md\nVerify exception boundaries."])
+READ = ("read_skill_file", {"name": "python-review", "path": "references/check.md"})
+
+
+class Model:
+    tool_schemas = agent.TOOL_SCHEMAS
+
+    def __init__(self, *calls):
+        self.calls = iter(calls)
+        self.schemas = []
+        self.prompts = []
+
+    def respond(self, messages, **kwargs):
+        self.schemas.append({s["function"]["name"] for s in self.tool_schemas})
+        self.prompts.append(str(messages))
+        call = next(self.calls, None)
+        if not call:
+            return [], "Done"
+        name, args = call
+        return [{"id": str(len(self.schemas)), "function": {"name": name,
+                 "arguments": json.dumps(args)}}], ""
+
+
+class ManagementTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.enterContext(contextlib.chdir(self.root))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), INQUIRY_DEV_IMAGE="", INQUIRY_SKILL_PATH=""))
+        self.skills = ManualSkills(self.root)
+        self.manager = self.skills.manager
+        self.folder = self.root / ".skills/python-review"
+
+    def apply(self):
+        self.manager.command(["apply", self.manager.pending.token])
+
+    def test_round_trip(self):
+        model = Model(("draft_skill", DRAFT), None, ("load_skill", {"name": "python-review"}), None, READ)
+        output = io.StringIO()
+        commands = iter(["$skill-creator Create a Python review skill", "/skill test", "apply",
+                         "$python-review Review my diff", "/quit"])
+
+        def answer(*args):
+            cmd = next(commands)
+            if cmd == "apply":
+                self.assertFalse(self.folder.exists())
+                token = re.search(r"/skill apply ([0-9a-f]{12})", output.getvalue())
+                self.assertIsNotNone(token, output.getvalue()[-900:])
+                return token.group()
+            return cmd
+
+        with (patch("builtins.input", side_effect=answer), contextlib.redirect_stdout(output),
+              patch("inquiry_loop.cli.create_model", return_value=model)):
+            self.assertEqual(cli.main(["--llm=mlx", "--interactive"]), 0)
+        self.assertIn("PASS · activate", output.getvalue())
+        self.assertIn("PASS · skip", output.getvalue())
+        self.assertIn("draft_skill", model.schemas[0])
+        self.assertNotIn("write_file", model.schemas[0])
+        self.assertEqual(model.schemas[2:4], [{"load_skill"}] * 2)
+        self.assertIn("Verify exception boundaries", model.prompts[-1])
+        browser = Model(READ)
+        web = Controller(db=None, workspace=self.root, backend="mlx", model=None,
+                         model_path=None, base_url=None, max_steps=6)
+        self.addCleanup(web.close)
+        web.models = InteractiveModels(None, "mlx", browser)
+        emit = Mock()
+        web.dispatch("/code", emit)
+        web.dispatch("$python-review Review this Python diff", emit)
+        self.assertIn("Verify exception boundaries", browser.prompts[-1])
+        exports = self.root / "portable skills"
+        exports.mkdir()
+        web.dispatch("/skill export python-review 'portable skills/python-review'", emit)
+        change = web.state()["skill_change"]
+        self.assertIn("references/check.md", change["preview"])
+        web.dispatch("/skill apply " + change["token"], emit)
+        self.assertIsNone(web.state()["skill_change"])
+        skill = discover(extra_roots=[exports]).resolve("python-review")
+        self.assertEqual(skill.path.read_text(), DEFINITION)
+        self.assertEqual((skill.path.parent / "references/check.md").read_text(), "Verify exception boundaries.")
+        self.assertFalse((skill.path.parent / ".inquiry-loop-managed").exists())
+
+    def test_auto_creator_cannot_write_even_in_load_batch(self):
+        class MixedBatch(Model):
+            def respond(self, messages, **kwargs):
+                calls, text = super().respond(messages, **kwargs)
+                if len(self.prompts) == 1:
+                    calls.insert(0, {"id": "other", "function": {"name": "write_file",
+                                     "arguments": json.dumps({"path": "unexpected", "content": "oops"})}})
+                return calls, text
+
+        model = MixedBatch(("load_skill", {"name": "skill-creator"}), ("draft_skill", DRAFT))
+        self.skills.command("/skill", ["auto"], "code")
+        task, workflow = self.skills.prepare("Create a Python review skill", "code", agent.run_agent, Mock())
+        workflow(task, model, workspace_root=self.root, verbose=False, max_steps=6)
+        self.assertFalse((self.root / "unexpected").exists())
+        self.assertFalse(self.folder.exists())
+        self.assertIn("draft_skill", model.schemas[1])
+        self.assertNotIn("write_file", model.schemas[1])
+        self.assertEqual(self.manager.pending.name, "python-review")
+
+    def test_failed_activation_checks_never_dispatch_tools(self):
+        self.manager.draft(**DRAFT)
+        model = Model(None, ("write_file", {"path": "unexpected", "content": "oops"}))
+        report = self.skills.command("/skill", ("test",), "code", model=model)
+        self.assertEqual(report.count("FAIL"), 2)
+        self.assertFalse((self.root / "unexpected").exists())
+        self.assertFalse(self.folder.exists())
+
+    def test_import_update_and_archive(self):
+        source = self.root / ".claude/skills/test"
+        (source / "references").mkdir(parents=True)
+        (source / "SKILL.md").write_text(DEFINITION)
+        (source / "references/check.md").write_text("Original")
+        self.skills.refresh()
+        self.manager.command(["import", "@python-review"])
+        self.apply()
+        original = self.folder / "SKILL.md"
+        (source / "SKILL.md").write_text(DEFINITION + "New")
+        self.manager.command(["update", "python-review", str(source)])
+        self.apply()
+        self.assertTrue(original.read_text().endswith("New"))
+        for action in ("disable", "enable", "remove"):
+            self.manager.command([action, "python-review"])
+            self.apply()
+            self.assertEqual(original.exists(), action == "enable")
+            self.assertEqual(self.manager.inventory(), [] if action == "remove" else [
+                {"name": "python-review", "disabled": action == "disable"}])
+        self.assertEqual((source / "SKILL.md").read_text(), DEFINITION + "New")
+        self.assertTrue(list(self.folder.parent.glob(".removed-*/SKILL.md")))
+
+    def test_rejects_unsafe_or_stale_changes(self):
+        self.manager.draft(**DRAFT)
+        with self.assertRaises(ValueError):
+            self.manager.apply("wrong")
+        self.apply()
+        path = self.folder / "SKILL.md"
+        for definition in ("invalid", DEFINITION + "[missing](references/missing.md)"):
+            with self.assertRaises(ValueError):
+                self.manager.draft(**{**DRAFT, "definition": definition})
+            self.assertIsNone(self.manager.pending)
+            self.assertEqual(path.read_text(), DEFINITION)
+        self.manager.draft(**{**DRAFT, "definition": DEFINITION + "Changed"})
+        path.write_text(DEFINITION + "Concurrent")
+        with self.assertRaisesRegex(ValueError, "changed since"):
+            self.apply()
+        self.assertTrue(path.read_text().endswith("Concurrent"))
+        (self.folder / "link").symlink_to(path)
+        with self.assertRaises(ValueError):
+            self.manager.command(["remove", "python-review"])
+        with self.assertRaises(ValueError):
+            self.manager.command(["import", "../outside"])
+        with self.assertRaises(ValueError):
+            self.skills.command("/skill", ["manage"], "chat")

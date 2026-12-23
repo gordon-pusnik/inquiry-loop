@@ -128,3 +128,11 @@ summary { cursor: pointer; }
 #skill-choice { flex: 1 1 10rem; }
 #skill-description { overflow-wrap: anywhere; max-height: 5rem; overflow: auto; }
 .results .result { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+#skill-manager, #skill-review { width: min(42rem, 94vw); border: 1px solid var(--line); border-radius: .8rem;
+  background: var(--panel); color: inherit; padding: 1.25rem; }
+#skill-manager::backdrop, #skill-review::backdrop { background: #060b12b8; }
+#manager-form { display: grid; gap: 1rem; }
+#manager-form .button-row, #skill-review .button-row { justify-content: flex-end; flex-wrap: wrap; }
+#skill-diff { overflow: auto; max-height: 60vh; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#review-skill { color: var(--accent); justify-self: start; }

@@ -135,7 +135,7 @@ def _require_image_support(model, mode):
 
 def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS,
                     runner: SessionRunner | None = None, *, backend: str, model_options=None, dev_image=None,
-                    attachment=None) -> None:
+                    attachment=None, auto_skills=False) -> None:
     """Own the interactive models and keep traced sessions tied to their model."""
     factory = partial(create_model, development_tools=True) if dev_image else create_model
     models = InteractiveModels(factory, backend, model, model_options)
@@ -143,15 +143,18 @@ def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS
                       if backend in ('strata', 'moe') and key in ('model', 'base_url') and value is not None}
     try:
         with ExitStack() as stack:
-            _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image, attachment, stack=stack)
+            _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image,
+                              attachment, stack=stack, auto_skills=auto_skills)
     finally:
         models.close()
 
 
-def _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image, attachment=None, *, stack):
+def _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image,
+                      attachment=None, *, stack, auto_skills=False):
     moe_options = endpoint_options if models.backend == 'moe' else {}
     strata_options = endpoint_options if models.backend == 'strata' else {}
     skills = ManualSkills(Path.cwd())
+    skills.auto = auto_skills
     read_request = input
     if sys.stdin.isatty() and sys.stdout.isatty():
         from prompt_toolkit import PromptSession
@@ -223,12 +226,14 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
     stack.enter_context(monitor.publish("cli", current))
     try:
         while True:
+            model_key = (models.backend, _model_identity(models.model, models.backend)) if models.model is not None else None
+            skills.connect(runner, mode, model_key, _print_skill, store=store)
             request = pending
             pending = ""
             if not request:
                 print()
                 label = skills.status(mode)
-                prompt = f"[{label}] You> " if mode in skills.pins or not skills.enabled else "You> "
+                prompt = f"[{label}] You> " if mode in skills.pins or skills.auto or not skills.enabled else "You> "
                 request = read_request(prompt).strip()
             if request.lower() in ("/quit", "/exit", "quit", "exit"):
                 break
@@ -238,7 +243,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                 command, *arguments = request.split()
                 try:
                     if command in ('/skills', '/skill'):
-                        _print_skill(skills.command(command, arguments, mode))
+                        _print_skill(skills.command(command, shlex.split(request)[1:], mode, model=models.model))
                         continue
                     if command == '/help' and not arguments:
                         print(SKILL_HELP)
@@ -378,8 +383,8 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         if models.model is None:
                             raise ValueError('No active model. Choose an engine with /model.')
                         discard_attachment()
+                        skills.new_conversation(mode)
                         mode = 'code'
-                        skills.pins.clear()
                         runners.clear()
                         runner = select_runner()
                         print('New conversation (Code mode).')
@@ -455,6 +460,8 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                     if research_workflow is None:
                         research_workflow = _research_workflow(evidence_checks.append, 'shadow')
                     run_fn = research_workflow if show_tool_calls else partial(research_workflow, show_tool_calls=False)
+                # A second client may have changed the saved selection while input was pending.
+                skills.connect(runner, mode, model_key, _print_skill, store=store)
                 request, run_fn = skills.prepare(request, mode, run_fn, _print_skill)
                 if attachment is not None:
                     _require_image_support(models.model, mode)
@@ -508,6 +515,8 @@ def main(argv=None) -> int:
     parser.add_argument("--model-path", help="Local model directory for AirLLM/MLX, or GGUF file for --llm=llama")
     parser.add_argument("--base-url", help="Strata or MoE Engine API base URL")
     parser.add_argument("--model", help="OpenAI, Strata or MoE Engine API model ID, or MLX-LM model repository")
+    parser.add_argument("--auto-skills", action="store_true",
+                        help="Allow tool-capable Code models to select eligible skills")
     parser.add_argument("--stub", action="store_true", help="Use the scripted offline backend")
     parser.add_argument("-i", "--interactive", action="store_true",
                         help="Keep the backend loaded; retain conversation in a traced session")
@@ -599,7 +608,8 @@ def main(argv=None) -> int:
             print(f"Initialized backend in {time.perf_counter() - started:.2f} seconds.")
             try:
                 run_interactive(model, " ".join(args.request), max_steps=args.max_steps, runner=runner,
-                                backend=backend, model_options=options, dev_image=args.dev_image, attachment=attachment)
+                                backend=backend, model_options=options, dev_image=args.dev_image, attachment=attachment,
+                                auto_skills=args.auto_skills)
             finally:
                 model = None  # The interactive loop owns backend cleanup.
         else:
@@ -612,8 +622,12 @@ def main(argv=None) -> int:
             elif args.resume and runner.mode == 'research':
                 run_fn = _research_workflow(evidence_checks.append, 'shadow')
                 run_settings = _research_settings('shadow')
-            if request.startswith("$"):
-                request, run_fn = ManualSkills(Path.cwd()).prepare(request, mode, run_fn, _print_skill)
+            if request.startswith("$") or args.auto_skills or args.resume:
+                skills = ManualSkills(Path.cwd())
+                skills.auto = args.auto_skills
+                if runner:
+                    skills.connect(runner, mode, (runner.backend, runner.model), _print_skill)
+                request, run_fn = skills.prepare(request, mode, run_fn, _print_skill)
             if attachment is not None:
                 run_fn = partial(run_fn, user_image=attachment.url)
             if runner is None:

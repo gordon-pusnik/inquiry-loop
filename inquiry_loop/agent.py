@@ -18,6 +18,7 @@ from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.engine import create_model as create_engine_model
 from inquiry_loop.history_summaries import prepare_working_note
 from inquiry_loop.providers.web_search import search_web
+from inquiry_loop.prompt_usage import prior_skill_receipts
 from inquiry_loop.line_edits import (CompactionPlaceholder, EditRejected, LineEditor,
                                      check_write_content, numbered_page, revision)
 from inquiry_loop.overview import OVERVIEW_GUIDANCE, project_overview, read_progress
@@ -519,7 +520,8 @@ def _read_scope_note(reads) -> str:
 
 def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = True,
               metrics: RequestMetrics | None = None, context: RunContext | None = None, *,
-              tools=None, user_image=None, workspace_root=None, workspace_db=None, skill_prompt="") -> str:
+              tools=None, user_image=None, workspace_root=None, workspace_db=None, skill_prompt="",
+              auto_skills=None, selected_skill=None, skill_runner=None, skill_author=None) -> str:
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
     context = context if context is not None else RunContext()
@@ -572,11 +574,16 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             " Prefer edit_lines after read_file(numbered=true). Omit prefixes. Reread after edits.")
     if "run_workspace" in tools:
         messages[0]["content"] += (
-            " Always use run_workspace for Python scripts, tests, compilers and builds including rustc and cargo. "
+            " For workspace files, use run_workspace for Python scripts, tests, compilers and builds including rustc and cargo. "
             "Never use run_shell for these. For python3 path/script.py call run_workspace with "
             '{"program":"python3","args":["path/script.py"]}. '
             "Pass a bare program name and separate arguments without shell redirection. "
             "Use run_workspace again for the resulting ./executable in this request."
+        )
+    if selected_skill or auto_skills is not None:
+        messages[0]["content"] += (
+            " For active skill files use read_skill_file. Only run a skill helper through "
+            "run_skill_script when available. Never substitute a workspace path or shell command."
         )
     rules, status = read_workspace_instructions(os.getcwd() if workspace_root is None else workspace_root)
     if rules:
@@ -592,11 +599,44 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         elif verbose:
             print(status)
     messages[0]["content"] += skill_prompt
+    history_end = 1 + len(context.previous_messages)
+    history = messages[1:history_end]
+    visible_history = prior_skill_receipts(history)
+
+    def visible_messages():
+        # Keep the full checkpoint for finish(), including original tool results and replay indexes.
+        if visible_history is history:
+            return messages
+        return [messages[0], *visible_history, *messages[history_end:]]
+
+    extra_schemas = []
+    active_skills = {selected_skill.name: selected_skill.skill} if selected_skill else {}
+    auto_budget = None
+    if auto_skills is not None and not skill_prompt and max_steps > 1:
+        from inquiry_loop.skills.automatic import SCHEMA
+
+        scoped = auto_skills.attach(model, messages, visible_messages)
+        if scoped is not None:
+            model = scoped
+            tools = {**tools, "load_skill": auto_skills.load}
+            extra_schemas.append(SCHEMA)
+            active_skills = auto_skills.loaded
+            auto_budget = auto_skills
+    resources = None
+    if selected_skill or auto_budget:
+        from inquiry_loop.skills.resources import SkillResources
+
+        runner = skill_runner if "run_workspace" in tools else None
+        resources = SkillResources(active_skills, workspace_db, runner, auto_budget)
+        extra_schemas.extend(resources.schemas)
+    if skill_author:
+        from inquiry_loop.skills.creator import CREATOR, DRAFT, authoring
+        extra_schemas.append(DRAFT)
     recovery = None
     if context.budget and context.budget.retries:
         from inquiry_loop.development import DEVELOPMENT_SCHEMA
 
-        recovery = ToolRecovery([*TOOL_SCHEMAS, DEVELOPMENT_SCHEMA])
+        recovery = ToolRecovery([*TOOL_SCHEMAS, DEVELOPMENT_SCHEMA, *extra_schemas])
     checks = recovery.discovery if recovery else DiscoveryGuard()
     discovery = None
     discovery_only = True
@@ -638,8 +678,17 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                                   messages)
         if final_turn:
             messages.append(final_instruction)
+        if skill_author and any(s.path == CREATOR for s in active_skills.values()):
+            model, tools = authoring(model, tools, *skill_author)
+            resources = skill_author = None
+            messages[0] = {**messages[0], "content": messages[0]["content"] +
+                           "\nAuthoring is read-only. Use draft_skill to preview. The user must apply changes."}
+        if resources is not None and not final_turn:
+            model, tools = resources.attach(model, tools)
         # Attach replay items at their original transcript indexes before trimming.
-        prompt = omit_turns(context.model_messages(model, messages), omitted_turns)
+        prompt = omit_turns(context.model_messages(model, visible_messages()), omitted_turns)
+        if turn == 0 and skill_prompt:
+            context.check_skill_budget(model, prompt, allow_tools=True)
         if rejected_messages and getattr(model, "preserves_replay_items", False) is not True:
             # Keep the original calls in the trace, but don't demonstrate the failed edit again.
             prompt = [m for m in prompt if id(m) not in rejected_messages]
@@ -758,6 +807,18 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         # A compiler diagnostic shares the triggering step, but gets a distinct
         # tool event and observation. Never modify the recorded model response.
         pending = [(_normalize(raw), False) for raw in reversed(tool_calls)]
+        # Loading the creator changes tool permissions on the next turn.
+        creator_batch = False
+        if skill_author and auto_budget and len(pending) > 1:
+            for candidate, _ in pending:
+                if candidate["name"] != "load_skill":
+                    continue
+                try:
+                    key = json.loads(candidate["arguments"])["name"]
+                    if auto_skills.catalog[key].path == CREATOR:
+                        creator_batch = True
+                except (KeyError, TypeError, ValueError):
+                    continue
         while pending:
             context.check_cancelled()
             call, automatic = pending.pop()
@@ -776,6 +837,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
 
             if call["name"] == "run_workspace" and isinstance(args, dict):
                 args.setdefault("args", [])
+
+            if creator_batch and call["name"] != "load_skill":
+                observation = {"error": "Load skill-creator separately before authoring."}
 
             # Check again at dispatch, including later calls in the same batch.
             guard_blocked = (observation is None and unchanged_guard is not None

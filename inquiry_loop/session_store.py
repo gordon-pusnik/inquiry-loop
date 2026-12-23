@@ -11,6 +11,7 @@ from uuid import uuid4
 from inquiry_loop.auto_compaction import manual_plan
 from inquiry_loop.cancellation import RequestCancelled
 from inquiry_loop.history_summaries import prepare_summaries
+from inquiry_loop.prompt_usage import prior_skill_receipts
 from inquiry_loop.response_types import RunContext, RunResult, RunStatus
 
 from inquiry_loop.paths import STATE_DIR
@@ -63,12 +64,12 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS runs_session ON runs(session_id, started_at);
             CREATE INDEX IF NOT EXISTS events_run ON events(run_id, id);
         '''
-        if self.db.execute('PRAGMA user_version').fetchone()[0] == 5:
+        if self.db.execute('PRAGMA user_version').fetchone()[0] == 6:
             return
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             version = self.db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5):
+            if version not in (0, 1, 2, 3, 4, 5, 6):
                 raise ValueError(f'Unsupported session database schema: {version}')
             if version == 0:
                 for statement in schema.strip().rstrip(';').split(';'):
@@ -82,7 +83,10 @@ class SessionStore:
                 self.db.execute('ALTER TABLE sessions ADD COLUMN title_customized INTEGER NOT NULL DEFAULT 0')
             if 'compact_through' not in columns:
                 self.db.execute('ALTER TABLE sessions ADD COLUMN compact_through INTEGER NOT NULL DEFAULT 0')
-            self.db.execute('PRAGMA user_version=5')
+            self.db.execute('''CREATE TABLE IF NOT EXISTS session_skill_pins (
+                session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+                source TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL)''')
+            self.db.execute('PRAGMA user_version=6')
 
     @contextmanager
     def session_lock(self, sid):
@@ -121,7 +125,7 @@ class SessionStore:
     def close(self):
         self.db.close()
 
-    def create_session(self, backend, model, cwd=None, *, mode='code'):
+    def create_session(self, backend, model, cwd=None, *, mode='code', skill_pin=None):
         sid = uuid4().hex
         stamp = now()
         with self.db:
@@ -129,7 +133,26 @@ class SessionStore:
                             'VALUES(?,?,?,?,?,?,?,?,?)',
                             (sid, stamp, stamp, 'New session', backend, model,
                              os.path.realpath(cwd or os.getcwd()), '[]', mode))
+            if skill_pin:
+                self.db.execute("INSERT INTO session_skill_pins VALUES(?,?,?,?)", (sid, *skill_pin))
         return sid
+
+    def skill_pin(self, sid):
+        row = self.db.execute("SELECT source,name,digest FROM session_skill_pins WHERE session_id=?",
+                              (sid,)).fetchone()
+        return tuple(row) if row else None
+
+    def set_skill_pin(self, sid, pin):
+        with self.session_lock(sid), self.db:
+            if pin is None:
+                self.db.execute("DELETE FROM session_skill_pins WHERE session_id=?", (sid,))
+            else:
+                self.db.execute("INSERT OR REPLACE INTO session_skill_pins VALUES(?,?,?,?)", (sid, *pin))
+
+    def revoke_skill(self, cwd, source):
+        with self.db:
+            self.db.execute("""DELETE FROM session_skill_pins WHERE source=? AND session_id IN
+                               (SELECT id FROM sessions WHERE cwd=?)""", (source, os.path.realpath(cwd)))
 
     def get_session(self, prefix):
         # Prefixes are matched literally, never as SQL LIKE patterns.
@@ -246,12 +269,24 @@ class SessionRunner:
         self.store, self.backend, self.model = store, backend, model
         self.mode = mode
         self.cwd = cwd
+        self.pending_skill = None
         self.sid = None
         if sid:
             self.resume(sid, legacy_model=legacy_model)
 
+    def skill_pin(self):
+        return self.store.skill_pin(self.sid) if self.sid else self.pending_skill
+
+    def set_skill_pin(self, pin):
+        if self.sid:
+            self.store.set_skill_pin(self.sid, pin)
+        else:
+            self.pending_skill = pin
+
     def new(self):
-        self.sid = self.store.create_session(self.backend, self.model, cwd=self.cwd, mode=self.mode)
+        self.sid = self.store.create_session(self.backend, self.model, cwd=self.cwd, mode=self.mode,
+                                             skill_pin=self.pending_skill)
+        self.pending_skill = None
         return self.sid
 
     def resume(self, prefix, *, legacy_model=None):
@@ -262,6 +297,7 @@ class SessionRunner:
             raise ValueError(f"Session uses {session['backend']} / {session['model']}; restart with that backend/model or use /new.")
         if session['cwd'] != os.path.realpath(self.cwd or os.getcwd()):
             raise ValueError(f"Session working directory differs: {session['cwd']}; restart there or use /new.")
+        self.pending_skill = None
         self.sid = session['id']
         self.mode = session['mode']
         return self.sid
@@ -280,7 +316,7 @@ class SessionRunner:
                 boundary, notice = 0, "Manual compaction cleared. Configured automatic settings still apply."
             else:
                 context = RunContext(replay_items=json.loads(session["replay_items_json"]), budget=None)
-                history = context.model_messages(model, json.loads(session["history_json"]))
+                history = context.model_messages(model, prior_skill_receipts(json.loads(session["history_json"])))
                 boundary, notice = manual_plan(history, through)
             if boundary != through:
                 self.store.db.execute("UPDATE sessions SET compact_through=? WHERE id=?", (boundary, self.sid))

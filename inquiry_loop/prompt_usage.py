@@ -123,6 +123,27 @@ def _completed_turns(messages, continuation):
     return list(zip(starts[:count], starts[1:count + 1]))
 
 
+def prior_skill_receipts(messages):
+    """Keep replay IDs and original checkpoints, but expire previous skill tool data."""
+    result = messages
+    for index in range(1, len(messages)):
+        message = messages[index]
+        if message.get("role") != "tool":
+            continue
+        calls = messages[index - 1].get("tool_calls") or []
+        if len(calls) != 1 or not isinstance(calls[0], dict):
+            continue
+        call = calls[0]
+        function = call.get("function")
+        if (call.get("id") != message.get("tool_call_id") or not isinstance(function, dict)
+                or function.get("name") not in ("load_skill", "read_skill_file", "run_skill_script")):
+            continue
+        if result is messages:
+            result = list(messages)
+        result[index] = {**message, "content": '{"expired":true,"scope":"previous request"}'}
+    return result
+
+
 def compact_observations(messages, *, continuation=False, tighter=None, manual=False,
                          active_start=None, keep_reads=1, active_chars=None):
     """Shorten completed answers and tool exchanges in a prompt-only copy."""

@@ -249,10 +249,11 @@ assert.equal(secondVariant.children[2].dataset.command, "/download 'fixture/mode
 // Finish the cancellation above and exercise the composer and saved-history render.
 Element.prototype.querySelector = () => null;
 const view = {mode: 'chat', backend: 'openai', accepts_images: true, sessions: [], history: [], evidence: {}};
-render({...view, skills_enabled: true, skill_status: "Pinned skill: technical-writing",
+render({...view, skills_enabled: true, skill_pin: "technical-writing", skill_status: "Pinned skill: technical-writing",
         skills: [{key: "technical-writing", description: "Write", path: "SKILL.md", warnings: []}]});
 assert.equal(get("skill-status").textContent, "Pinned skill: technical-writing");
-assert.equal(get("skill-choice").children[0].value, "technical-writing");
+assert.equal(get("skill-choice").value, "technical-writing");
+assert.equal(get("skill-pin").hidden, true);
 get("message").value = "$tech";
 get("message").listeners.input();
 const suggestions = get("skill-suggestions");
@@ -261,6 +262,41 @@ suggestions.children[0].onclick();
 assert.equal(get("message").value, "$technical-writing ");
 assert.equal(suggestions.hidden, true);
 get("message").value = "";
+for (const trust of ["trusted", "untrusted", "manual only"]) {
+  render({...view, mode: "code", skills_enabled: true, skills_auto: true,
+          skills: [{key: "local", description: "Check", path: "SKILL.md", warnings: [], trust}]});
+  get("skill-choice").value = "local";
+  get("skill-choice").onchange();
+  assert.equal(get("skill-pin").hidden, false);
+  assert.equal(get("skill-auto").dataset.command, "/skill manual");
+  assert.equal(get("skill-trust").hidden, trust === "manual only");
+  if (trust !== "manual only") {
+    const action = trust === "trusted" ? "untrust" : "trust";
+    assert.equal(get("skill-trust").dataset.command, "/skill '" + action + "' 'local'");
+  }
+}
+const codeSkills = [{key: "local", description: "Check", path: "SKILL.md", warnings: []},
+                    {key: "debugging", description: "Debug", path: "SKILL.md", warnings: []}];
+render({...view, mode: "code", session: "a", skills_enabled: true, skills: codeSkills, skill_pin: "debugging"});
+assert.equal(get("skill-choice").value, "debugging");
+render({...view, mode: "code", session: "b", skills_enabled: true, skills: codeSkills, skill_pin: null});
+assert.equal(get("skill-choice").value, "");
+assert.equal(get("skill-pin").hidden, true);
+assert.equal(get("manage-skills").hidden, true);
+render({...view, mode: "code", workspace: "/project", skills_enabled: true, skills: codeSkills,
+        managed_skills: [{name: "local", disabled: false}],
+        skill_change: {token: "abc", examples: true, preview: "+ <script>"}});
+assert.equal(get("manage-skills").hidden, false);
+get("manager-action").value = "disable";
+get("manager-action").onchange();
+assert.equal(get("manager-key").children[0].textContent, "local");
+assert.equal(get("manager-path").disabled, true);
+assert.equal(get("review-skill").hidden, false);
+assert.equal(get("skill-diff").textContent, "+ <script>");
+assert.equal(get("review-apply").dataset.command, "/skill 'apply' 'abc'");
+assert.equal(get("review-test").hidden, false);
+render(view);
+assert.equal(get("review-skill").hidden, true);
 const getState = async () => ({ok: true, json: async () => ({state: view})});
 globalThis.fetch = getState;
 await eventSource.listeners.done();

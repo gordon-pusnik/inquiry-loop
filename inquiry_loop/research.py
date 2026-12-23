@@ -315,6 +315,8 @@ def run_research(request, model, *, max_steps=2, metrics=None, context=None, jud
     data["answer_format"] = (f"Answer with inline source citations using {citation_ids}. "
                              "If the excerpts support no material finding, reply INSUFFICIENT_EVIDENCE.")
     prompt.append({"role": "user", "content": json.dumps(data)})
+    if skill_prompt:
+        context.check_skill_budget(model, prompt, allow_tools=False)
     response = _respond(model, prompt, step, context, metrics, synthesis=True, retry_allowed=step < max_steps)
     if response.tool_calls or response.finish_reason in ("tool_calls", "function_call"):
         raise ValueError("Research synthesis returned a tool call. No tool was executed.")

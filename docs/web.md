@@ -202,7 +202,7 @@ flush the engine cache. Launch the engine with --cache-mib 0 to disable it.
 
 ## Skills
 
-Expand **Manual skills** above the composer to choose a skill for the current mode. Check the source and warnings, then use **Preview** to read the instructions in the activity area. **Pin** keeps the selection active. **Clear pin** removes it. For one request, type `$` at the beginning of a message and choose a suggestion, or press Tab when only one match remains.
+Expand **Manual skills** above the composer to choose a skill for the current mode. Check the source and warnings, then use **Preview** to read the instructions in the activity area. Choose **Pin** to apply the selection. The heading confirms the active pin. When you reopen a conversation, the picker selects its saved skill or shows **Choose a skill…** if no skill is pinned. **Clear pin** removes it. For one request, type `$` at the beginning of a message and choose a suggestion, or press Tab when only one match remains.
 
 The running web controller shares its selections across connected browser tabs. Use **Refresh list** after editing or adding skills on the server.
 
@@ -213,10 +213,20 @@ The running web controller shares its selections across connected browser tabs. 
 | `/skill debugging` | Pin one skill in Code. Use `/skill` to check the current selection. |
 | `$python-testing Test the parser` | Override a pin for one request. The next request uses the pin again. |
 | `/skill clear` | Clear the current mode’s pin. |
-| `/skill off` | Clear all pins and treat mentions as ordinary text. |
+| `/skill off` | Clear pins in open conversations and treat mentions as ordinary text. |
 | `/skill manual` | Re-enable manual selection. |
 
-Manual selection is the default. Pins live in memory per mode across model and session switches. Starting a new conversation with `/new` clears all pins. Code includes `code-review`, `debugging` and `python-testing`. Research includes `deep-research`, which guides synthesis without changing the search query. All modes support `technical-writing`.
+Manual selection is the default. Pins follow individual conversations. From a saved conversation, `/new` leaves the previous pin intact and starts unpinned. With tracing on, if you pin a Code skill before sending the first message, `/new` keeps that draft selection. Code includes `code-review`, `debugging` and `python-testing`. Research includes `deep-research`, which guides synthesis without changing the search query. All modes support `technical-writing`.
+
+### Resuming pinned skills
+
+Choose a saved session in the sidebar or enter `/resume ID`. The skills panel shows the restored pin. Opening the session database upgrades it to schema version 6. Older builds limited to version 5 or earlier cannot reopen it. With tracing enabled, a pin selected before the first request is saved when the conversation starts. Changing or clearing a pin in an existing session takes effect immediately. The CLI and web app can resume the same pin when they share the database, workspace, backend, model and mode. With tracing disabled, pins stay in memory per model and mode.
+
+The pin stores the exact file path, skill name and fingerprint. On resume, Inquiry Loop checks the original source against the current registry. If the definition or policy changed, went missing or became unreadable, the pin stays inactive and Auto pauses for that conversation. Use `/skills` to refresh, then preview and reselect the skill or use `/skill clear`. A same-named copy at another path cannot replace it.
+
+A one-shot mention overrides a pin for one request. Auto selections and trust grants expire independently of the pin. Revoking trust with `/skill untrust NAME` also clears pins for that source across saved conversations in the current workspace and database.
+
+Active instructions appear once in the request’s system prompt. Compaction preserves them. When a known context window appears too small even after removing prior turns, shorten the request or skill, or clear the pin. Previous skill tool results are represented by receipts in later prompts. The checkpoint and traces retain original observations.
 
 ### Using your own skills
 
@@ -232,4 +242,41 @@ Group changes by user impact. Include migration steps only when supported by the
 
 To use existing directories in place, set `INQUIRY_SKILL_PATH` before launching Inquiry Loop. For example, use `export INQUIRY_SKILL_PATH="$HOME/.codex/skills:$HOME/.claude/skills"` on macOS or Linux. Use the exact identifier from `/skills` for duplicate names. Refresh and reselect a changed skill.
 
-Preview unfamiliar skills before use. Selected instructions go to the active model, including hosted backends. They grant no additional tools. External hooks, scripts and companion files are not loaded as part of manual activation.
+Preview unfamiliar skills before use. Selected instructions go to the active model, including hosted backends. Discovery and activation never run scripts or hooks. See [supporting files and helpers](#supporting-files-and-helpers) for on-demand access in Code.
+
+### Automatic skill selection
+
+Open the skills panel and choose **Enable Auto in Code**. Use **Preview** to inspect a local skill, then **Trust for Auto** to allow the model to select that version. **Revoke trust** removes it from future catalogs. **Use manual** returns to explicit selection. These settings apply to all tabs sharing this web controller.
+
+Auto is opt-in. In Code, a tool-capable model receives a limited list of eligible names and descriptions. It can call `load_skill` for a matching workflow or answer without one. A pin or a leading `$NAME` overrides Auto. Use `/skill clear` to resume Auto after pinning. Chat, Research and models without a supported tool interface retain manual selection.
+
+Only the bundled Code skills are eligible by default. To allow another skill, review the path, instructions and warnings first. For example, with a local skill named `release-notes`, run these commands.
+
+```text
+/skills
+/skills release-notes
+/skill trust release-notes
+/skill auto
+```
+
+Use `/skill untrust release-notes` to revoke access. Trust lives in memory and covers one path and revision. After editing, refresh with `/skills`, preview and trust the new version. Skills with unsupported metadata or invocation rules stay manual. Trust allows sharing the description, selected instructions and requested companion data with the active model, including hosted models. Trust covers the definition and its policy sidecar. Companion files are read at use time, so review their source and any changes before use.
+
+The catalog uses up to 512 estimated tokens. The schema, catalog and loaded instructions together use up to 2,048 estimated tokens or one eighth of a known context window, whichever is smaller. Costs use roughly three UTF-8 bytes per token. Oversized entries can be omitted. Repeated loads add no duplicate instructions. Activity shows the source, activation method and estimated cost. Automatic instructions expire after the request. Tool history records a receipt.
+
+### Supporting files and helpers
+
+In Code, try `$code-review Check this migration against the compatibility checklist`. The bundled reviewer can read its [checklist](../inquiry_loop/skills/bundled/code-review/references/compatibility.md) on demand. Manual and Auto selections use the same tools. Chat and Research cannot call them.
+
+- `read_skill_file` reads UTF-8 text in pages of 3,000 characters. Use `next_offset` for another page. In Auto, the tool definitions and returned pages count toward the skill budget.
+- `run_skill_script` runs a standalone Python helper from `scripts/` only when Code has the offline development runner enabled. Use `--dev-image inquiry-loop-dev:local` with an installed image. Use `--no-dev-image` to disable execution.
+- Both tools require the active skill identifier and a relative path named in its `SKILL.md`. Files must be regular, at most 64 KiB and free of links. Hidden paths, parent traversal and session storage are blocked. Tool results can appear in conversation history and traces.
+
+Enable **Show tool calls** to inspect requested paths and helper output. Helpers run in the server’s offline workspace copy and can read that copy. Output files stay inside the request container. See the [authoring example and runner details](cli.md#supporting-files-and-helpers).
+
+### Creating and managing skills
+
+In **Code** with a workspace, expand the skills panel and choose **Manage skills**. Select **Create or improve with skill-creator**, then **Start in composer**. Describe the workflow, or ask the model to turn the preceding successful task into a skill. Use a tool-capable model.
+
+Open **Review pending skill change** to inspect the destination and diff. **Test examples** checks a matching request and a near miss with the selected model. It sends the examples and description to that model and runs no returned tools. Check the results in activity, reopen the preview and choose **Apply change** or **Discard**. A new preview replaces the pending one across connected tabs.
+
+The same menu supports import, export, update, disable, enable and removal. Folder paths refer to the server workspace. To import a registered external skill, enter `@KEY` using its exact key from `/skills`. Export to a new folder under an existing directory. Only managed copies can be changed. Removal archives the copy and leaves the original alone. See [CLI commands, package limits and approval behavior](cli.md#creating-and-managing-skills).

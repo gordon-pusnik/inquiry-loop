@@ -70,6 +70,7 @@ def _run_chat(request, model, *, max_steps, metrics, context=None, user_image=No
     messages = [*context.previous_messages, user_message(request, user_image)]
     if skill_prompt:
         messages.insert(0, {"role": "system", "content": skill_prompt.strip()})
+        context.check_skill_budget(model, messages, allow_tools=False)
     context.emit('model_started', {'step': 1, 'message_count': len(messages)})
     started = time.monotonic()
     response = chat(messages, model, context=context, metrics=metrics, retry_allowed=max_steps > 1)

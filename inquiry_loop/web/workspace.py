@@ -38,7 +38,8 @@ def run_development_agent(request, model, *, root, image, db=None, context=None,
     tools.update(run_workspace=development.run, write_file=mutating(tools["write_file"]),
                  delete_file=mutating(tools["delete_file"]))
     try:
-        return agent.run_agent(request, model, context=context, tools=tools, workspace_root=root, **options)
+        return agent.run_agent(request, model, context=context, tools=tools, workspace_root=root,
+                               workspace_db=db, skill_runner=development, **options)
     finally:
         development.close()
 

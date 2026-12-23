@@ -238,7 +238,7 @@ class SessionTests(unittest.TestCase):
             db.execute('INSERT INTO events VALUES(?,?,?,?,?)',
                        (1, 'legacy-run', 'date', 'run_finished', '{}'))
         with contextlib.closing(SessionStore(path)) as migrated:
-            self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 5)
+            self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 6)
             runner = SessionRunner(migrated, 'mlx', 'test-model', 'legacy-session')
             self.assertEqual(runner.mode, 'code')
             self.assertEqual(json.loads(migrated.get_session(runner.sid)['history_json']), checkpoint)

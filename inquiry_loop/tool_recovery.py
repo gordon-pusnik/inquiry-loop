@@ -26,7 +26,7 @@ _LONG_RESPONSE_INSTRUCTION = (
     "Work in small sections. Read existing files before editing, then use edit_lines for a short "
     "replacement or append. Never reconstruct the discarded response or overwrite saved progress."
 )
-_EFFECTS = {"write_file", "edit_lines", "delete_file", "run_shell", "run_workspace"}
+_EFFECTS = {"write_file", "edit_lines", "delete_file", "run_shell", "run_workspace", "run_skill_script"}
 
 
 def _effect_key(name, args):
@@ -35,6 +35,8 @@ def _effect_key(name, args):
         return name, os.path.normpath(args["path"])
     if name == "run_shell":
         return name, tuple(shlex.split(args["command"]))
+    if name == "run_skill_script":
+        return name, args["name"], os.path.normpath(args["path"]), tuple(args.get("args", ()))
     if name == "run_workspace":
         return name, args["program"], tuple(args.get("args", ())), os.path.normpath(args.get("cwd", "."))
     # Do not keep a second copy of a potentially large file in the guard.
@@ -132,8 +134,8 @@ class ToolRecovery:
         if (not isinstance(result, dict) or "error" in result or result.get("timed_out")
                 or result.get("output_limit_exceeded")
                 or (name == "run_shell" and result.get("exit_code") != 0)
-                or (name == "run_workspace" and (type(result.get("exit_code")) is not int
-                                                  or result["exit_code"] < 0))
+                or (name in ("run_workspace", "run_skill_script")
+                    and (type(result.get("exit_code")) is not int or result["exit_code"] < 0))
                 or (name == "delete_file" and result.get("deleted") is not True)
                 or (name in ("write_file", "edit_lines") and type(result.get("bytes_written")) is not int)):
             self.uncertain = name

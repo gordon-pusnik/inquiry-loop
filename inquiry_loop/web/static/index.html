@@ -61,11 +61,15 @@
             <button type="button" id="skill-preview">Preview</button>
             <button type="button" id="skill-pin">Pin</button>
             <button type="button" data-command="/skill clear">Clear pin</button>
+            <button type="button" id="skill-auto" hidden>Enable Auto</button>
+            <button type="button" id="skill-trust" hidden>Trust for Auto</button>
             <button type="button" id="skill-toggle">Turn off</button>
             <button type="button" data-command="/skills">Refresh list</button>
+            <button type="button" id="manage-skills" hidden>Manage skills</button>
           </div>
           <p class="muted" id="skill-description"></p>
         </details>
+        <button type="button" id="review-skill" hidden>Review pending skill change</button>
         <div id="skill-suggestions" aria-label="Skill suggestions" hidden></div>
         <label for="message" class="visually-hidden">Message or slash command</label>
         <textarea id="message" rows="2" maxlength="64000" placeholder="Write a message or type /help"></textarea>
@@ -112,6 +116,40 @@
       </form>
     </aside>
   </div>
+  <dialog id="skill-manager" aria-labelledby="manager-title">
+    <form id="manager-form">
+      <h2 id="manager-title">Workspace skills</h2>
+      <label>Action
+        <select id="manager-action">
+          <option value="create">Create or improve with skill-creator</option>
+          <option value="import">Import a folder</option>
+          <option value="export">Export a copy</option>
+          <option value="update">Update from a folder</option>
+          <option value="disable">Disable</option><option value="enable">Enable</option>
+          <option value="remove">Remove</option>
+        </select>
+      </label>
+      <label id="manager-key-label">Skill<select id="manager-key"></select></label>
+      <label id="manager-path-label"><span id="manager-path-text">Folder</span>
+        <input id="manager-path" placeholder="Workspace-relative path">
+      </label>
+      <p id="manager-help" class="muted"></p>
+      <div class="button-row">
+        <button type="button" id="manager-close">Cancel</button>
+        <button type="submit" class="primary" id="manager-submit">Preview</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="skill-review" aria-labelledby="review-title">
+    <h2 id="review-title">Review skill change</h2>
+    <pre id="skill-diff"></pre>
+    <div class="button-row">
+      <button id="review-close">Close</button>
+      <button id="review-discard" data-command="/skill discard">Discard</button>
+      <button id="review-test" data-command="/skill test">Test examples</button>
+      <button id="review-apply" class="primary">Apply change</button>
+    </div>
+  </dialog>
   <dialog id="rename-session" aria-labelledby="rename-heading">
     <form id="rename-form" method="dialog">
       <h2 id="rename-heading">Rename saved session</h2>
