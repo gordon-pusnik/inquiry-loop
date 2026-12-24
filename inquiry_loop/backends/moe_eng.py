@@ -134,7 +134,7 @@ class MoeModel(LocalChatModel):
             selected = next(row for row in rows if getattr(row, "id", None) == self.model)
             # The Gemma gateway rejects undeclared calls before local dispatch.
             self.stable_edit_schemas = "gemma" in self.model.lower()
-            self.inspect_after_write = "qwen" in self.model.lower()
+            self.inspect_after_write = "qwen" in self.model.lower() or self.model == "gemma-4-26b-a4b-it-mlx-4bit-moe"
             self.supports_user_images = _advertises_images(selected)
             ceiling = getattr(selected, "max_output_tokens", None)
             if type(ceiling) is int and ceiling > 0:
@@ -145,6 +145,11 @@ class MoeModel(LocalChatModel):
                 if thinking not in ("true", "false"):
                     raise ValueError("MOE_GEMMA_THINKING must be true or false.")
                 self.enable_thinking = thinking == "true"
+                budget = os.getenv("MOE_GEMMA_THINKING_BUDGET", "").strip()
+                if self.enable_thinking and budget:
+                    if not budget.isdecimal() or not 0 < int(budget) < self.max_tokens:
+                        raise ValueError("MOE_GEMMA_THINKING_BUDGET must be positive and below the output limit.")
+                    self.thinking_budget = int(budget)
                 if self.enable_thinking and getattr(selected, "supports_thinking", None) is not True:
                     raise ValueError("Restart the updated MoE gateway to enable Gemma thinking, "
                                      "or set MOE_GEMMA_THINKING=false.")

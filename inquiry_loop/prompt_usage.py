@@ -9,7 +9,7 @@ from inquiry_loop.token_budget import omit_turns, prior_turns
 from inquiry_loop.tool_recovery import _unique_object
 
 
-_READ_ONLY = {"list_dir", "read_file", "search_file", "search_web"}
+_READ_ONLY = {"list_dir", "list_tree", "read_file", "search_file", "search_web"}
 _KNOWN_TOOLS = _READ_ONLY | {"write_file", "edit_lines", "read_file_image", "run_shell", "run_workspace"}
 _MIN_WRITE_CHARS = 1024
 _RECEIPT = json.dumps({"duplicate": "Identical result retained at the latest matching call."})
@@ -88,8 +88,8 @@ def _older_observation(name, text, keep, *, active=False):
                 or not isinstance(data.get("stderr"), str)):
             return None
         field = "stdout"
-    elif name in ("read_file", "list_dir", "search_file") and isinstance(data.get("path"), str):
-        field = {"read_file": "content", "list_dir": "entries", "search_file": "matches"}[name]
+    elif name in ("read_file", "list_dir", "list_tree", "search_file") and isinstance(data.get("path"), str):
+        field = {"read_file": "content", "list_dir": "entries", "list_tree": "entries", "search_file": "matches"}[name]
     else:
         return None
 
@@ -188,7 +188,7 @@ def compact_observations(messages, *, continuation=False, tighter=None, manual=F
                 compact_call = {**call, "function": {**function, "arguments": receipt}}
                 prompt[index - 1] = {**action, "tool_calls": [compact_call]}
             continue
-        eligible = index in historical and name in ("read_file", "list_dir", "search_file", "run_shell", "run_workspace")
+        eligible = index in historical and name in ("read_file", "list_dir", "list_tree", "search_file", "run_shell", "run_workspace")
         if active_start is not None and index >= active_start and name == "read_file" and keep >= 2:
             recent_reads += 1
             eligible = recent_reads > keep_reads

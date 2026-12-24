@@ -10,7 +10,7 @@ from inquiry_loop import agent
 from inquiry_loop.line_edits import LineEditor
 from inquiry_loop.development import PROGRAMS, DevelopmentRunner
 from inquiry_loop.response_types import RunContext
-from inquiry_loop.workspace_files import database_path, deletion_tool, protected, session_file
+from inquiry_loop.workspace_files import database_path, deletion_tool, protected, session_file, inventory
 
 
 _GIT_LOG_PRETTY = {"oneline", "short", "medium", "full", "fuller", "reference", "email", "raw"}
@@ -181,6 +181,7 @@ def workspace_tools(root, *, db=None):
         return agent.run_shell(prepared, cwd=root, env=environment)
 
     tools = {
+        "list_tree": lambda path=".": inventory(root, path, db),
         "list_dir": lambda path=".": invoke("list_dir", path),
         "read_file": lambda path, offset=0, limit=agent.FILE_PREVIEW_LIMIT, numbered=False:
             invoke("read_file", path, offset=offset, limit=limit, numbered=numbered),

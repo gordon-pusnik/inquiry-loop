@@ -463,7 +463,7 @@ Deletion takes effect immediately. If a session targeted for deletion is running
 
 With `/tool_calls off`, tools continue to run and their events are saved when tracing is enabled. Answers, run outcomes, and Jev verdicts stay visible.
 
-Each run’s timing summary starts with the selected backend (for example, `mlx processed request in …`) and reports elapsed time and tokens per second when available. Interactive mode reports model initialization separately. Local decode speed and API request throughput use different timing bases.
+Each run’s timing summary starts with the selected backend (for example, `mlx processed request in …`) and reports elapsed time and tokens per second when available. Interactive mode reports model initialization separately. Local decode speed and API request throughput use different timing bases. If timing is missing for some calls, the CLI, web summary and /stats label the rate with the measured fraction. The rate uses total measured tokens divided by total compatible measurement time. Elapsed time includes retries. N/A means no usable rate. Gemma Code completeness checks ask for evidence from files and explicit limits on verification.
 
 The token summary shows the latest attempt’s prompt and generated tokens, output cap, context size and remaining space when available. Recovery attempts and omitted turns are counted across the request. A warning appears when the remaining space is smaller than the output cap. Future messages and tool results can use more space. Use `/stats` to inspect individual attempts in saved runs.
 
@@ -651,7 +651,7 @@ From Inquiry Loop, use `python3 agent.py --llm moe -i`. The interactive
 commands are `/models moe [TERM]`, `/model moe [MODEL_ID]` and `/model NUMBER`.
 Use `/chat` for text, `/code` for tools or `/research` for research.
 
-For the Gemma 4 26B worker, set `MOE_GEMMA_THINKING=true` in Inquiry Loop’s `.env` to enable reasoning. The default is false. Restart Inquiry Loop after changing it. The updated moe-profiler gateway must advertise thinking support. Short calls with explicit output limits (including working notes) keep thinking off. Gemma shares its 2,048-token worker ceiling between reasoning and the visible answer. Inquiry Loop uses the lower of the advertised ceiling and `MOE_MAX_TOKENS`. If the gateway rejects a malformed tool call, Code mode disables thinking for the correction attempt only. If Gemma fails before any tool runs, that retry offers only `list_dir` and `read_file`. The next normal turn restores the full tool list and configured thinking setting. Other MoE models ignore the Gemma switch.
+For the Gemma 4 26B worker, set `MOE_GEMMA_THINKING=true` in Inquiry Loop’s `.env` to enable reasoning. The default is false. Restart Inquiry Loop after changing it. The updated moe-profiler gateway must advertise thinking support. Short calls with explicit output limits (including working notes) keep thinking off. Gemma Code mode requests inspection after writes. Optional MOE_GEMMA_THINKING_BUDGET limits reasoning to a positive token count below the output limit. Leave it unset for automatic reasoning length. Gemma shares its 4,096-token M20.9 worker ceiling between reasoning and the visible answer. Inquiry Loop uses the lower of the advertised ceiling and `MOE_MAX_TOKENS`. If the gateway rejects a malformed tool call, Code mode disables thinking for the correction attempt only. If Gemma fails before any tool runs, that retry offers only `list_dir` and `read_file`. The next normal turn restores the full tool list and configured thinking setting. Other MoE models ignore the Gemma switch.
 
 MoE Engine has separate settings. MOE_BASE_URL defaults to
 http://127.0.0.1:8091/v1. Set MOE_MODEL to override single-model discovery.
@@ -788,3 +788,10 @@ Use `/skill manage` to list managed copies. Each operation below prepares a prev
 The registry refreshes after approval. Only copies created or imported through the manager can be replaced, disabled or removed. External originals stay in place and may still appear in discovery. When names overlap, use the qualified key from `/skills` for selection and export, and the managed folder name for changes. Updates, disabling and removal clear affected pins and trust.
 
 Packages use UTF-8 text, up to 512 KiB total, 128 entries and ten levels. The definition can be up to 128 KiB and individual companion files up to 64 KiB. Hidden files, links and protected workspace paths are rejected. Review the entire package for private data before exporting. Portable copies include metadata and companions and omit the local management marker.
+
+
+### Directory audits in Code mode
+
+The CLI and web agent can use `list_tree` for a recursive inventory. Paths are relative to the requested folder. The tool skips symlinks, protected metadata, virtual environments, node_modules, Python caches and .DS_Store. It limits output to 400 entries, 12,000 path characters, eight levels and 4,096 scanned names. Check the skipped count and truncation flag. For a partial tree, request a narrower folder. File presence alone does not establish functionality.
+
+For explicit completeness questions such as “Is the go folder learning path complete?”, Code can automatically inventory the named folder, read up to 12,000 characters of README.md, and sample up to 2,000 characters each from one source file and one test. Similar filenames are review hints only. These reads do not execute code.

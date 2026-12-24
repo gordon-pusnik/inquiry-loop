@@ -7,6 +7,7 @@ import copy
 import inspect
 import json
 import os
+import re
 import shlex
 import stat
 import subprocess
@@ -39,6 +40,11 @@ MAX_FILE_READ_LIMIT = 12000
 # ---------------------------------------------------------------------------
 # 1. Tools: what the model is allowed to do
 # ---------------------------------------------------------------------------
+
+def list_tree(path="."):
+    from inquiry_loop.workspace_files import inventory
+    return inventory(os.getcwd(), path)
+
 
 def list_dir(path: str = ".") -> Dict[str, Any]:
     entries = sorted(os.listdir(path))
@@ -325,6 +331,7 @@ def delete_file(path: str) -> Dict[str, Any]:
 TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "search_web": search_web,
     "list_dir": list_dir,
+    "list_tree": list_tree,
     "read_file": read_file,
     "read_file_image": read_file_image,
     "search_file": search_file,
@@ -349,6 +356,15 @@ TOOL_SCHEMAS = [
                 },
                 "required": ["query"],
             },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_tree",
+            "description": "Recursively list files and directories under a workspace folder in one call. Paths relative to folder. Check truncated and skipped. No file contents.",
+            "parameters": {"type": "object", "properties": {"path": {"type": "string"}},
+                           "required": ["path"]},
         },
     },
     {
@@ -532,12 +548,37 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     if isinstance(tools.get("edit_lines"), LineEditor):
         tools = tools["edit_lines"].bind(tools)
     overview = project_overview(request)
+    check_scope = re.search(r"\b(?:is|are|check|verify|assess|review|audit)\b.*\b(?:complete|completeness|missing|fully implemented)\b|\bcompleteness\b", request, re.I | re.S)
+    audit_folder = None
+    if check_scope:
+        overview = False
+        target = re.search(r"(?i)\b([\w.-]+(?:/[\w.-]+)*)\s+(?:folder|directory)\b", request)
+        if target and "list_tree" in tools and ".." not in target[1].split("/"):
+            candidate = target[1]
+            if os.path.isdir(os.path.join(workspace_root or os.getcwd(), candidate)):
+                audit_folder = candidate
     if metrics is not None:
         metrics.overview_guidance = overview
     paging = OVERVIEW_GUIDANCE if overview else (
         "Use read_file(offset, limit) to page through source: when truncated is true, continue at next_offset. "
         "For reviews of larger files, use limit=12000 to reduce tool turns, and search_file to locate relevant code. "
     )
+    if audit_folder:
+        paging = ("For a structural completeness question, sampled excerpts are intentional. "
+                  "Do not page through samples or audit each lesson unless asked for a full review. ")
+    if "list_tree" in tools:
+        paging += (" For folder audits, start with list_tree on the requested folder. Use its relative paths "
+                   "instead of listing each child. Narrow the scope if truncated. Read the README with limit=12000. "
+                   "Compare filenames directly and flag spelling differences. Avoid searching an already read file "
+                   "once per filename. Search only to resolve a specific uncertainty. ")
+    if audit_folder:
+        paging += (f" Use the inventory from list_tree(path={json.dumps(audit_folder)}). Stay within this directory. "
+                   "Use the tree as the inventory for all child folders. Sample one representative "
+                   "implementation and one test, then report unless specific gaps require more evidence. ")
+    if check_scope:
+        paging += (" For completeness checks, compare requirements with actual directory listings "
+                   "and inspect relevant source or tests. Before concluding, read representative implementation and test files. State what you inspected. Distinguish "
+                   "files present from working functionality. Report gaps and what remains unverified. ")
     messages: List[Dict[str, Any]] = [
         {
             "role": "system",
@@ -665,6 +706,61 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         "This is the final response turn. Do not request more tools. Give a concise assessment "
         "using the observations already available, explicitly noting unread content, errors, "
         "and any work you could not complete.")}
+    sampled_audit = False
+    if audit_folder and not selected_skill and not user_image and not re.search(
+            r"\b(?:only|without|avoid|skip|exclude|never|do not|don't|no|every|exhaustive|full review)\b", request, re.I):
+        from uuid import uuid4
+
+        def audit_read(name, **args):
+            context.check_cancelled()
+            call = {"id": "call_" + uuid4().hex, "name": name, "arguments": json.dumps(args)}
+            context.emit("tool_started", {"step": 1, "call": call, "automatic": True})
+            started = time.monotonic()
+            try:
+                result = tools[name](**args)
+            except (ValueError, OSError, UnicodeError) as exc:
+                result = {"error": str(exc)}
+            if name == "read_file" and result.get("truncated"):
+                result = {**result, "scope": "Intentional preview. More text exists on disk. The preview boundary is not a file defect. Do not report it as an issue."}
+            context.emit("tool_result", {"step": 1, "call_id": call["id"], "name": name,
+                                         "observation": result, "elapsed": time.monotonic() - started})
+            messages.extend([{"role": "assistant", "content": None, "tool_calls": [
+                {"id": call["id"], "type": "function",
+                 "function": {"name": name, "arguments": call["arguments"]}}]},
+                {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)}])
+            return result
+
+        tree = audit_read("list_tree", path=audit_folder)
+        entries = tree.get("entries", [])
+        if "README.md" in entries and "read_file" in tools:
+            doc = audit_read("read_file", path=audit_folder + "/README.md", limit=12000)
+            if "content" in doc:
+                if metrics is not None:
+                    metrics.file_reads += 1
+                if not tree.get("truncated"):
+                    import difflib
+                    names = {os.path.basename(item) for item in entries if not item.endswith("/")}
+                    refs = set(re.findall(r"`([a-zA-Z0-9_-]+\.[a-zA-Z0-9_]+)`", doc["content"]))
+                    near = [(ref, matches[0]) for ref in sorted(refs - names)[:64]
+                            if (matches := difflib.get_close_matches(ref, sorted(names), n=1, cutoff=0.86))]
+                    if near:
+                        messages[-1]["content"] = json.dumps({**doc, "possible_filename_mismatches": near[:10]})
+        if "read_file" in tools:
+            sources = [item for item in entries if re.search(r"\.(go|py|rs|js|ts|java|cpp|cs|rb|swift)$", item)]
+            tests = [item for item in sources if re.search(r"(^|/)(tests?/|test_)|(_test|Test|[.]test|[.]spec)[.]", item)]
+            implementations = [item for item in sources if item not in tests]
+            if tests:
+                paired = re.sub(r"(_test|Test|[.]test|[.]spec)(?=[.])", "", tests[0])
+                implementations.sort(key=lambda x: (x != paired, os.path.dirname(x) != os.path.dirname(tests[0])))
+            for item in implementations[:1] + tests[:1]:
+                sample = audit_read("read_file", path=audit_folder + "/" + item, limit=2000)
+                if "content" in sample and not tree.get("truncated") and "README.md" in entries and doc.get("eof"):
+                    sampled_audit = True
+                if metrics is not None and "content" in sample:
+                    metrics.file_reads += 1
+        messages[0]["content"] += (" The automatic inventory and any README page are already supplied as tool results. "
+                                   "Use them directly. Check possible filename mismatches. Cite sampled files and clarify that samples do not prove all lessons work. "
+                                   "Do not claim tests passed without execution. Avoid enumerating lessons individually.")
     note_steps = 0
     for turn in range(max_steps):
         step = turn + context.recovery_calls + note_steps
@@ -693,6 +789,12 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             # Keep the original calls in the trace, but don't demonstrate the failed edit again.
             prompt = [m for m in prompt if id(m) not in rejected_messages]
         hints = []
+        if sampled_audit:
+            hints.append("The requested structural inventory and source sampling have been completed. "
+                         "Answer now from those results, noting filename mismatches and limits of verification. "
+                         "Only use another tool for a specific unresolved requirement.")
+        elif check_scope and reads and len(reads) == 1 and any(_fully_read(v) for v in reads.values()):
+            hints.append("Use the evidence already read. Avoid repeated filename searches. Verify a representative source or test file before making claims about implementation.")
         if awaiting_read:
             targets = [saved_paths[p] for p in saved_paths if p in awaiting_read]
             hints.append("Already saved this request (paths only): " + json.dumps(targets[-8:]) +
@@ -985,7 +1087,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                             discovery_only = False
                 elif call["name"] in ("write_file", "edit_lines", "delete_file", "run_shell") and not unchanged:
                     workspace_passed = False
-                if success and call["name"] in ("list_dir", "search_file", "run_workspace", "run_shell"):
+                if success and call["name"] in ("list_dir", "list_tree", "search_file", "run_workspace", "run_shell"):
                     if previous_operation == (operation, observation):
                         verified_operation = operation
                     previous_operation = (operation, observation)

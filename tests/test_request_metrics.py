@@ -97,7 +97,7 @@ class RequestMetricsTests(unittest.TestCase):
         metrics.record({"generation_tokens": 50, "generation_seconds": 10, "speed_kind": "request"})
         self.assertEqual(metrics.summary(35, "openai"), "openai processed request in 35.00 seconds, tokens per second = 5.00 (includes prompt processing and request overhead)")
 
-    def test_missing_invalid_or_partial_stats_do_not_invent_a_rate(self):
+    def test_missing_or_invalid_stats_label_partial_coverage(self):
         for stats in (None, {}, {"generation_tokens": 5, "generation_tps": 0},
                       {"generation_tokens": 5, "generation_tps": float("nan")},
                       {"generation_tokens": 5, "generation_tps": float("inf")},
@@ -106,7 +106,7 @@ class RequestMetricsTests(unittest.TestCase):
                 metrics = RequestMetrics()
                 metrics.record({"generation_tokens": 50, "generation_tps": 10})
                 metrics.record(stats)
-                self.assertTrue(metrics.summary(35, "openai").endswith("= N/A"))
+                self.assertTrue(metrics.summary(35, "openai").endswith("= 10.00 (1/2 calls measured)"))
 
     @patch.dict('os.environ', INQUIRY_DEV_IMAGE='')
     def test_cli_keeps_answer_and_appends_one_summary(self):

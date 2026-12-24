@@ -67,7 +67,21 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("backend", choices=MODELS)
     parser.add_argument("--thinking", action="store_true")
+    parser.add_argument("--extended", action="store_true")
     args = parser.parse_args()
+    if args.extended:
+        CASES.update({
+            "pagination": (
+                "def page(rows, number, size):\n    start = number * size\n    return rows[start:size]\n\ndef count(rows):\n    return len(rows)\n",
+                "Make page numbers one-based. Use start = (number - 1) * size and return rows[start:start + size]. Preserve everything else exactly.",
+                "start = number * size\n    return rows[start:size]",
+                "start = (number - 1) * size\n    return rows[start:start + size]"),
+            "defaults": (
+                "def collect(value, items=[]):\n    items.append(value)\n    return items\n\ndef reset(items):\n    items.clear()\n",
+                "Fix the mutable default in collect. Use items=None and an if items is None: guard assigning items = [] before append. Preserve caller lists, spacing and all other lines.",
+                "items=[]):\n    items.append(value)",
+                "items=None):\n    if items is None:\n        items = []\n    items.append(value)"),
+        })
     if args.thinking and args.backend != "gemma":
         parser.error("--thinking only applies to Gemma")
     os.environ["MOE_GEMMA_THINKING"] = str(args.thinking).lower()

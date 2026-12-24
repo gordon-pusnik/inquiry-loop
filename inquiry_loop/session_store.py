@@ -395,6 +395,8 @@ class SessionRunner:
             elapsed = f"{run['elapsed']:.2f}s" if run['elapsed'] is not None else 'unfinished'
             rate = stats.get('tokens_per_second')
             rate = f'{rate:.2f}' if rate is not None else 'N/A'
+            if 0 < stats.get('measured_calls', 0) < stats.get('calls', 0):
+                rate += f" ({stats['measured_calls']}/{stats['calls']} calls measured)"
             lines.append(f"{run['id']} [{run['status']}] {elapsed}, tokens/s={rate}, "
                          f"kind={stats.get('speed_kind') or 'unknown'}, model calls={stats.get('calls', 0)}")
             if stats.get("file_reads"):

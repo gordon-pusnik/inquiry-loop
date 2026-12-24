@@ -172,10 +172,13 @@ class LocalChatModel:
         tools = ({"tools": self.tool_schemas, "tool_choice": "auto", "parallel_tool_calls": False}
                  if allow_tools else {})
         options = {"timeout": retry_timeout} if retry_timeout is not None else {}
+        template = {"enable_thinking": self.enable_thinking and output_limit is None}
+        if template["enable_thinking"] and getattr(self, "thinking_budget", None):
+            template["thinking_budget"] = self.thinking_budget
         response = _request(lambda: self.client.chat.completions.create(
             model=self.model, messages=messages, stream=False, **tools, **options,
             max_tokens=limit,
-            extra_body={"chat_template_kwargs": {"enable_thinking": self.enable_thinking and output_limit is None}},
+            extra_body={"chat_template_kwargs": template},
         ), max_tokens=limit, label=self.label, prefix=self.prefix)
         choices = getattr(response, "choices", None)
         if not isinstance(choices, list) or not choices:

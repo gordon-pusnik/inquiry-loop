@@ -56,3 +56,74 @@ def deletion_tool(root, db=None):
         return {"path": str(target), "deleted": True}
 
     return delete_file
+
+
+def inventory(root, path=".", db=None):
+    """Bounded, read-only listing. Never descend through symlinks."""
+    root = Path(root).resolve()
+    database = database_path(db)
+    if not isinstance(path, str) or not path.strip() or '..' in Path(path).parts:
+        raise ValueError("Choose a directory inside the workspace.")
+    relative = (root / path).relative_to(root)
+    if protected(relative.parts) or session_file(root / relative, database):
+        raise ValueError("Reserved workspace path.")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    entries = []
+    used = scanned = skipped = 0
+    truncated = False
+
+    def visit(fd, prefix, depth):
+        nonlocal used, scanned, skipped, truncated
+        with os.scandir(fd) as stream:
+            names = []
+            for entry in stream:
+                scanned += 1
+                if scanned > 4096:
+                    truncated = True
+                    break
+                names.append(entry.name)
+        for name in sorted(names):
+            child = prefix / name
+            if protected((name,)) or session_file(root / relative / child, database):
+                continue
+            if name in {'.venv', 'node_modules', '__pycache__', '.DS_Store'}:
+                skipped += 1
+                continue
+            try:
+                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                directory = stat.S_ISDIR(mode)
+                if not directory and not stat.S_ISREG(mode):
+                    skipped += 1
+                    continue
+                label = str(child) + ('/' if directory else '')
+                if len(entries) >= 400 or used + len(label) > 12000:
+                    truncated = True
+                    return
+                entries.append(label)
+                used += len(label)
+                if directory:
+                    if depth >= 8:
+                        truncated = True
+                        continue
+                    sub = os.open(name, flags, dir_fd=fd)
+                    try:
+                        visit(sub, child, depth+1)
+                    finally:
+                        os.close(sub)
+                    if len(entries) >= 400 or scanned > 4096:
+                        truncated = True
+                        return
+            except OSError:
+                skipped += 1
+                truncated = True
+
+    fd = os.open(root, flags)
+    try:
+        for part in relative.parts:
+            nxt = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+        visit(fd, Path(), 1)
+    finally:
+        os.close(fd)
+    return dict(path=str(relative), entries=entries, truncated=truncated, skipped=skipped)

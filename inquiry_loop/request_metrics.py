@@ -45,6 +45,7 @@ class RequestMetrics:
         self.kind = None
         self.complete = True
         self.calls = 0
+        self.measured_calls = 0
         self.file_reads = 0
         self.overlapping_reads = 0
         self.redundant_reads = 0
@@ -224,6 +225,7 @@ class RequestMetrics:
                 or self.kind is not None and kind != self.kind):
             self.complete = False
             return
+        self.measured_calls += 1
         self.kind = kind
         self.tokens += tokens
         self.seconds += seconds
@@ -234,10 +236,12 @@ class RequestMetrics:
                 "redundant_reads": self.redundant_reads, "overview_guidance": self.overview_guidance,
                 "calls": self.calls, "attempts": list(self.attempts), "recoveries": self.recoveries,
                 "history_turns_omitted": self.history_turns_omitted, "complete": self.complete, "speed_kind": self.kind,
-                "measured_tokens": self.tokens, "measurement_seconds": self.seconds,
-                "tokens_per_second": self.tokens / self.seconds if self.complete and self.calls and self.seconds else None}
+                "measured_calls": self.measured_calls, "measured_tokens": self.tokens, "measurement_seconds": self.seconds,
+                "tokens_per_second": self.tokens / self.seconds if self.measured_calls and self.seconds else None}
 
     def summary(self, elapsed, backend):
-        rate = f"{self.tokens / self.seconds:.2f}" if self.complete and self.calls and self.seconds else "N/A"
+        rate = f"{self.tokens / self.seconds:.2f}" if self.measured_calls and self.seconds else "N/A"
         suffix = " (includes prompt processing and request overhead)" if rate != "N/A" and self.kind == "request" else ""
+        if self.measured_calls and not self.complete:
+            suffix += f" ({self.measured_calls}/{self.calls} calls measured)"
         return f"{backend} processed request in {elapsed:.2f} seconds, tokens per second = {rate}{suffix}"

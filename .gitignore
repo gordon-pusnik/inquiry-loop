@@ -14,3 +14,5 @@ __pycache__/
 /docs/qwen-moe-plan.md
 /docs/skill-plan.md
 /docs/performance-improvements.md
+/desktop/target/
+/desktop/gen/
