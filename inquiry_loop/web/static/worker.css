@@ -1,0 +1,8 @@
+body { background: #10181e; color: #eff6f6; font: 1rem/1.5 system-ui, sans-serif; }
+main { max-width: 46rem; margin: 8vh auto; padding: 1rem; }
+a { color: #83e6be; text-underline-offset: .25em; }
+h1 { margin-bottom: 0; }
+p, dt { color: #b1c3cd; }
+dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(18rem, 100%), 1fr)); gap: 1rem; margin: 2rem 0; }
+dl div { background: #19262f; border: 1px solid #33464e; border-radius: .75rem; padding: 1.25rem; }
+dd { margin: .5rem 0 0; font-size: 1.35rem; font-weight: 600; font-variant-numeric: tabular-nums; }

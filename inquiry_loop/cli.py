@@ -506,10 +506,13 @@ def _code_workflow(dev_image, db):
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "--worker-status":
+        from inquiry_loop import worker_monitor
+        return worker_monitor.main(argv[1:])
     if argv and argv[0] == "--dashboard":
         return monitor.main(argv[1:])
     parser = argparse.ArgumentParser(description="Run the tool-using agent.",
-                                     epilog="Monitor running instances: python3 agent.py --dashboard [--help]")
+                                     epilog="Monitor running instances: python3 agent.py --dashboard [--help] or python3 agent.py --worker-status")
     parser.add_argument("--llm", choices=("openai", "airllm", "strata", "moe", "mlx", "llama"), default="openai",
                         help="LLM backend (default: openai)")
     parser.add_argument("--model-path", help="Local model directory for AirLLM/MLX, or GGUF file for --llm=llama")

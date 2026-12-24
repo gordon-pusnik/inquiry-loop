@@ -123,6 +123,7 @@ In `/code`, ask the agent to read a PNG, JPEG, GIF, or WebP file. In the browser
 - [Local web interface](docs/web.md)
 - [CLI and configuration](docs/cli.md): backends, research modes, interactive sessions, and data handling
 - [Architecture](docs/architecture.md): workflows and repository layout
+- [Optional Go worker](docs/worker.md) for local llama.cpp or fixture monitoring via `--worker-status` and `/worker`
 - [Private AI platform roadmap](docs/platform-plan.md) with planned Go infrastructure, Rust and Tauri desktop development, and milestone checks
 - [Tests and benchmarks](docs/benchmarks.md): commands, findings, and recorded results
 

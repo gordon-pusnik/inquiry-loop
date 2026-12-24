@@ -1,5 +1,7 @@
 # Local web interface
 
+Open [/worker](http://127.0.0.1:8765/worker) for the [optional Go worker preview](worker.md) in loopback mode. Refresh for a new reading.
+
 Run from the repository root with Python 3.11 or newer.
 
 ```bash

@@ -1,5 +1,7 @@
 # CLI guide
 
+Run `python3 agent.py --worker-status` to check the [optional local Go worker](worker.md) without loading a model.
+
 Run these commands from the repository root. See the [Getting Started](../README.md#getting-started) for installation, or run `python3 agent.py --help` for all options.
 
 ## Configuration

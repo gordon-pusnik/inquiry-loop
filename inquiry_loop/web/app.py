@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from hashlib import sha256
 import hmac
+from html import escape
 from ipaddress import ip_address, ip_network
 import json
 from pathlib import Path
@@ -15,7 +16,7 @@ from threading import Lock
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 from inquiry_loop.token_budget import configured_max_steps
@@ -247,9 +248,29 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
 
     @app.get("/assets/{name}")
     async def asset(name: str):
-        if name not in {"app.js", "style.css", "favicon.png", "dashboard.js", "dashboard.css"}:
+        if name not in {"app.js", "style.css", "favicon.png", "dashboard.js", "dashboard.css", "worker.css"}:
             raise HTTPException(404)
         return FileResponse(STATIC / name)
+
+    @app.get("/worker")
+    def worker_page(request: Request):
+        from inquiry_loop.worker_monitor import status_rows
+
+        try:
+            local = request.client is not None and ip_address(request.client.host).is_loopback
+        except ValueError:
+            local = False
+        if lan_host is not None or not local:
+            raise HTTPException(404)
+        cards = "".join(f"<div><dt>{escape(k)}</dt><dd>{escape(v)}</dd></div>"
+                        for k, v in status_rows().items())
+        return HTMLResponse(f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Worker status · Inquiry Loop</title><link rel="stylesheet" href="/assets/worker.css">
+</head><body><main><a href="/">Inquiry Loop</a>
+<h1>Worker status</h1><p>Local snapshot · Refresh to probe the runtime again.</p>
+<dl>{cards}</dl><a href="/worker">Refresh status</a></main></body></html>""")
 
     @app.get("/dashboard")
     async def dashboard_page():

@@ -1410,3 +1410,26 @@ class WebTests(unittest.TestCase):
             run("head -10 ../outside.txt")
         with self.assertRaises(ValueError):
             run("head -n invalid agent.py")
+
+
+class WorkerPreviewTests(unittest.TestCase):
+    @patch("inquiry_loop.worker_monitor.status_rows")
+    def test_local_only(self, rows):
+        rows.return_value = {"Worker": "Online", "Active requests": "3"}
+        with TemporaryDirectory() as folder:
+            db = Path(folder) / "worker.sqlite3"
+            peer = ("127.0.0.1", 4567)
+            with TestClient(create_app(db=db), base_url=ORIGIN, client=peer) as client:
+                self.assertEqual(client.get("/").status_code, 200)
+                rows.assert_not_called()
+                page = client.get("/worker")
+                self.assertIn("<dd>3</dd>", page.text)
+                self.assertEqual(page.headers["Cache-Control"], "no-store")
+                self.assertEqual(client.get("/assets/worker.css").status_code, 200)
+            with TestClient(create_app(db=db), base_url=ORIGIN, client=("192.168.1.2", 4567)) as client:
+                self.assertEqual(client.get("/worker").status_code, 404)
+            password = "local-test-password"
+            app = create_app(db=db, lan_host="192.168.1.1", lan_password=password)
+            with TestClient(app, base_url="http://192.168.1.1:8765", client=("192.168.1.2", 4567)) as client:
+                self.assertEqual(client.get("/worker", auth=("inquiry", password)).status_code, 404)
+            rows.assert_called_once()
