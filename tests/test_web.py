@@ -38,7 +38,7 @@ def updates(response):
 
 class WebTests(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.dict(os.environ, INQUIRY_DEV_IMAGE=''))
+        self.enterContext(patch.dict(os.environ, INQUIRY_DEV_IMAGE='', INQUIRY_GMAIL_CLIENT_FILE=''))
         scratch = Path(self.enterContext(TemporaryDirectory()))
         self.workspace = scratch / "workspace"
         self.workspace.mkdir()
@@ -66,6 +66,43 @@ class WebTests(unittest.TestCase):
         stream = client.get(f"/api/commands/{identifier}/events")
         self.assertIn("event: done", stream.text)
         return updates(stream)
+
+    def test_web_gmail_stop_does_not_save_grant(self):
+        from inquiry_loop.connectors import Registry
+        from inquiry_loop.connectors.gmail import Gmail
+
+        started, release = Event(), Event()
+        oauth, storage = Mock(), Mock()
+        storage.load.return_value = None
+
+        def sign_in(cancellation):
+            started.set()
+            release.wait(5)
+            cancellation.check()
+
+        oauth.authorize.side_effect = sign_in
+        registry = Registry()
+        registry.register(Gmail(oauth=oauth, store=storage))
+        with patch("inquiry_loop.web.controller.configured_registry", return_value=registry):
+            client = self.open_client(db=None)
+        identifier, result = self.post("/connectors gmail connect", client=client)
+        self.assertEqual(result.status_code, 202)
+        try:
+            self.assertTrue(started.wait(5))
+            response = client.post(f"/api/commands/{identifier}/cancel", headers={"Origin": ORIGIN})
+            self.assertTrue(response.json()["accepted"])
+        finally:
+            release.set()
+        events = updates(client.get(f"/api/commands/{identifier}/events"))
+        self.assertIn("Gmail sign-in cancelled", str(events))
+        self.assertEqual(self.state(client)["connectors"][0]["state"], "unconfigured")
+        self.assertIsNone(self.state(client)["session"])
+        storage.save.assert_not_called()
+
+    def test_empty_connector_status(self):
+        self.assertEqual(self.state()["connectors"], [])
+        self.assertIn("No connectors registered.", str(self.run_command("/connectors")))
+        self.assertIsNone(self.state()["session"])
 
     def test_manage_workspace_skill_from_browser(self):
         source = self.workspace / "incoming skill"

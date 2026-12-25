@@ -136,3 +136,6 @@ summary { cursor: pointer; }
 #manager-form .button-row, #skill-review .button-row { justify-content: flex-end; flex-wrap: wrap; }
 #skill-diff { overflow: auto; max-height: 60vh; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 #review-skill { color: var(--accent); justify-self: start; }
+
+#gmail-controls .button-row { flex-wrap: wrap; gap: .35rem; }
+#gmail-account { overflow-wrap: anywhere; }

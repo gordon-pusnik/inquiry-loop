@@ -381,6 +381,8 @@ class SessionTests(unittest.TestCase):
                 INQUIRY_CONTEXT_LIMIT="2000", INQUIRY_COMPACT_THRESHOLD="0.5", INQUIRY_COMPACT_TARGET="0.4",
                 INQUIRY_HISTORY_PREVIEW_CHARS="1024", INQUIRY_COMPACT_KEEP_TURNS="0")
     def test_cli_auto_compaction_reports_unmet_target_without_dropping_request(self):
+        # Keep workspace instructions out of this fixed prompt budget.
+        self.enterContext(contextlib.chdir(self.directory.name))
         model = Model([ModelResponse([], "answer " * 200), ModelResponse([], "Done.")])
         request = "Preserve this. " * 200
         with (patch("inquiry_loop.cli.create_model", return_value=model),

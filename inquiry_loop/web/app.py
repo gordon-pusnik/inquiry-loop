@@ -25,6 +25,7 @@ from inquiry_loop.development import configured_image
 from inquiry_loop import monitor
 from inquiry_loop.attachments import MAX_IMAGE_BYTES, ImageTooLarge, prepare_image
 from inquiry_loop.cancellation import Cancellation
+from inquiry_loop.connectors import Registry
 from inquiry_loop.paths import STATE_DIR
 from inquiry_loop.web.controller import Controller, is_prompt
 
@@ -102,7 +103,8 @@ class Jobs:
             if len(self.items) >= 32:
                 del self.items[next(iter(self.items))]
             self.requests[identifier] = fingerprint
-            cancellation = Cancellation() if is_prompt(text) else None
+            cancellable = is_prompt(text) or text.split() == ["/connectors", "gmail", "connect"]
+            cancellation = Cancellation() if cancellable else None
             self.items[identifier] = {"events": [], "done": False, "cancellation": cancellation}
             self.active = identifier
             self.executor.submit(self._execute, identifier, text, cancellation, image)
@@ -182,7 +184,8 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
         raise ValueError("The development runner requires --workspace.")
     dev_image = configured_image(dev_image) if workspace is not None else None
     controller = Controller(db=db, workspace=workspace, backend=backend, model=model,
-                            model_path=model_path, base_url=base_url, max_steps=max_steps, dev_image=dev_image)
+                            model_path=model_path, base_url=base_url, max_steps=max_steps, dev_image=dev_image,
+                            connectors=Registry() if lan_host is not None else None)
     jobs = Jobs(controller)
     token = secrets.token_urlsafe(32)
 

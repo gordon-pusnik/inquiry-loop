@@ -407,6 +407,12 @@ function renderSkills(state) {
 
 function render(state, preserveThread = false) {
   renderSkills(state);
+  const gmail = state.connectors?.find(item => item.name === "gmail");
+  get("gmail-controls").hidden = !gmail;
+  const connected = gmail?.state === "enabled";
+  get("gmail-account").textContent = connected ? gmail.account + " · Read only" : gmail?.state || "";
+  get("gmail-connect").hidden = connected;
+  for (const action of ["refresh", "disconnect", "revoke"]) get("gmail-" + action).hidden = !connected;
   const fields = {
     Host: state.host,
     Engine: ((state.backend || state.default_backend) === "moe" ? "MoE Engine" : (state.backend || state.default_backend))
@@ -694,6 +700,8 @@ function watch(id, isRunningPrompt = false) {
 
 async function send(text, confirmModel = false, image = null) {
   if (submitting || !text.trim()) return;
+  if (text.trim() === "/connectors gmail revoke" &&
+      !window.confirm("Disconnect locally and revoke Google access for this app, including other installations?")) return;
   const deletion = /^\/session\s+(?:"delete"|'delete'|delete)(?:\s|$)/.test(text.trim());
   if (deletion && !window.confirm("Delete the selected saved session or sessions and their run traces?")) return;
   setBusy(true);
@@ -726,7 +734,7 @@ async function submit(pending) {
     error.rejected = true;
     throw error;
   }
-  watch(pending.id, isPrompt(pending.text));
+  watch(pending.id, isPrompt(pending.text) || /^\/connectors\s+gmail\s+connect$/.test(pending.text.trim()));
 }
 
 document.addEventListener("click", (event) => {
@@ -794,7 +802,7 @@ try {
     setBusy(true);
     thinkingStatus.hidden = !isPrompt(pending.text);
     // Reattach to the command by ID. A missing stream after restart is not a resubmission.
-    watch(pending.id, isPrompt(pending.text));
+    watch(pending.id, isPrompt(pending.text) || /^\/connectors\s+gmail\s+connect$/.test(pending.text.trim()));
   } else if (active) {
     setBusy(true);
     watch(active);

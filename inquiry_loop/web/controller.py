@@ -8,6 +8,7 @@ import socket
 import time
 from uuid import uuid4
 
+from inquiry_loop.connectors import HELP as CONNECTOR_HELP, configured_registry
 from inquiry_loop.skills.manual import HELP as SKILL_HELP, ManualSkills
 from inquiry_loop import agent
 from inquiry_loop.actions import (
@@ -30,7 +31,8 @@ from inquiry_loop.web.workspace import run_development_agent, workspace_tools
 
 HELP = [
     ("/skills", SKILL_HELP),
-    ("/chat", "Chat without tools"),
+    ("/connectors", CONNECTOR_HELP),
+    ("/chat", "Chat with optional connector reads"),
     ("/code", "Run the coding agent in the selected workspace"),
     ("/research [off|shadow|enforce [threshold]]", "Research a public question"),
     ("/models openai|strata|moe|mlx|llama [TERM]", "List available or cached models"),
@@ -60,10 +62,11 @@ def is_prompt(text):
 
 
 class Controller:
-    def __init__(self, *, db, workspace, backend, model, model_path, base_url, max_steps, dev_image=None):
+    def __init__(self, *, db, workspace, backend, model, model_path, base_url, max_steps, dev_image=None, connectors=None):
         load_recovery_settings()
         self.db = db
         self.workspace = workspace
+        self.connectors = connectors if connectors is not None else configured_registry()
         self.skills = ManualSkills(workspace)
         self.backend = backend
         self.options = {"model": model, "model_path": model_path, "base_url": base_url}
@@ -143,6 +146,7 @@ class Controller:
                         if checks:
                             answer["evidence_checks"] = [format_evidence_check(check) for check in checks]
         return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
+                "connectors": self.connectors.status(),
                 "skills": self.skills.choices(self.mode),
                 "skills_enabled": self.skills.enabled,
                 "skills_auto": self.skills.auto,
@@ -283,7 +287,7 @@ class Controller:
                                           self.evidence.get("supported_cutoff"), verbose=False,
                                           warn=lambda message: emit("notice", {"message": message}))
         else:
-            workflow = _run_chat
+            workflow = partial(_run_chat, connectors=self.connectors)
         workflow = self.skills.bind(workflow, self.mode, guidance,
                                     lambda message: emit("notice", {"message": message}))
         if image:
@@ -417,7 +421,11 @@ class Controller:
             self._request(text, emit, cancellation, image)
             return
         command, *args = shlex.split(text)
-        if command in ("/skills", "/skill"):
+        if command == "/connectors":
+            if args == ["gmail", "connect"]:
+                emit("notice", {"message": "Complete Gmail sign-in in the system browser on this Mac."})
+            emit("notice", {"message": self.connectors.command(args, cancellation=cancellation)})
+        elif command in ("/skills", "/skill"):
             emit("notice", {"message": self.skills.command(command, args, self.mode, model=self.models.model)})
         elif command in {"/quit", "/exit", "quit", "exit"} and not args:
             self.skills = ManualSkills(self.workspace)

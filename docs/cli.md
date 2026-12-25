@@ -10,6 +10,7 @@ Run these commands from the repository root. See the [Getting Started](../README
 | --- | --- |
 | `INQUIRY_TOKEN_RECOVERY`, `INQUIRY_RECOVERY_CALLS`, `INQUIRY_MALFORMED_TOOL_RETRIES`, `INQUIRY_TOKEN_MARGIN` | [Optional context budgeting](#context-budgeting) for CLI and web. Off by default. |
 | `INQUIRY_CONTEXT_COMPACTION`, `INQUIRY_AUTO_COMPACT`, `INQUIRY_COMPACT_TARGET` | [Automatic context compaction](#automatic-context-compaction) for CLI and web. Off by default. |
+| `INQUIRY_GMAIL_CLIENT_FILE` | Absolute path to a Google Desktop app JSON file. Export before starting the [local Gmail connector](#gmail-sign-in-on-macos). |
 | `OPENAI_API_KEY` | OpenAI model requests. `AGENT_MODEL` overrides the default `gpt-4o-mini`. |
 | `OPENAI_REASONING_EFFORT` | Initial reasoning effort for supported OpenAI Responses models, including GPT-6 Luna. Values are `low`, `medium`, `high`, and `max`. Defaults to `medium`. |
 | `LLAMA_MODEL_PATH` | Default local GGUF file for `--llm=llama`. `--model-path` overrides it for one run. |
@@ -362,7 +363,7 @@ python3 agent.py --image "$HOME/Desktop/My screenshot.png" "Explain this dashboa
 
 For Strata, use a served model with image input. If the server's model list does not advertise that capability, set `STRATA_VISION_MODELS=MODEL_ID` in `.env`. Use comma-separated exact IDs for multiple models. For llama.cpp, see [vision GGUF setup](#vision-ggufs). Restart Inquiry Loop after editing `.env`.
 
-For tool-free Chat, start `python3 agent.py -i`, then enter:
+For Chat, start `python3 agent.py -i`, then enter:
 
 ```text
 You> /chat
@@ -432,7 +433,8 @@ At `You>`, paste a multiline prompt, review it with the arrow keys, then press E
 | `/model openai\|strata\|mlx\|llama` | Switch to that engine's configured model and keep the active research settings. |
 | `/effort [low\|medium\|high\|max]` | Show or set reasoning effort for a supported OpenAI model. |
 | `/tool_calls on\|off` | Show or hide tool activity and skipped-source notices in the current CLI process. Defaults to on. |
-| `/chat` | Enter tool-free Chat and restore its conversation for the current model. Chat makes one model call per turn. |
+| `/chat` | Restore Chat for the current model. Chat is tool-free by default. |
+| `/connectors [NAME]` | List registered connectors or inspect one account and its permitted reads. |
 | `/attach [PATH]` | [Attach an image](#attach-an-image) for the next Chat or Code prompt, or inspect the pending image. |
 | `/paste` | Attach an image from the macOS clipboard. |
 | `/detach` | Remove the pending image. |
@@ -687,6 +689,41 @@ the backend, model ID and endpoint. Model switching does not stop the server.
 HTTP errors from Strata and MoE include the server's error code and message
 when provided, and emit a warning to the Inquiry Loop process log. The warning
 omits request content, headers and the full response body.
+
+## Connectors
+
+Enter `/connectors` in any interactive mode. The default installation reports `No connectors registered.` Set up Gmail below to enable account management. Installing a skill cannot register a connector or grant account access.
+
+For an explicitly registered adapter, `/connectors NAME` shows the public account label, connection state and reads permitted by the account. These commands work without a loaded model. A tool-capable model must also be allowed by the connector before it can use those reads in Chat. Code and Research receive no connector tools.
+
+Chat with enabled reads allows one read per model turn and reserves the final step for an answer. With `--max-steps 1` it stays tool-free. A changed account or revoked permission blocks pending calls. Raw tool exchanges are temporary. The selected model receives results and the saved answer may include information from them. Write operations are disabled.
+
+### Gmail sign-in on macOS
+
+This release connects one account per Desktop client and macOS login. It fetches the account email address to verify sign-in. No mailbox tools are available to models yet, so `Chat tools: none` is expected even after successful sign-in.
+
+1. In a dedicated Google Cloud project, enable the Gmail API. Configure Google Auth Platform branding, audience and the [read-only Gmail scope](https://developers.google.com/workspace/gmail/api/auth/scopes). If your external app is in testing, add your address as a test user.
+2. Under **Clients**, create a **Desktop app** client. Follow [Google’s setup guide](https://developers.google.com/workspace/gmail/api/quickstart/python) through client creation. Save its JSON outside the repository, for example at `~/.config/inquiry-loop/gmail-desktop.json`. Keep the file private. Inquiry Loop handles sign-in itself.
+3. In the Python environment you use for Inquiry Loop, install the updated dependencies. Export the path in the shell that launches each interface.
+
+```sh
+python3 -m pip install -r requirements.txt
+export INQUIRY_GMAIL_CLIENT_FILE="$HOME/.config/inquiry-loop/gmail-desktop.json"
+python3 agent.py -i
+```
+
+Enter `/connectors gmail connect`. Complete consent in the Mac's browser, then check the terminal for the confirmed email address. Press Ctrl+C while waiting to cancel. The callback listens on a temporary loopback port for up to three minutes. The [desktop OAuth flow](https://developers.google.com/identity/protocols/oauth2/native-app) uses PKCE and checks the returned state.
+
+| Command | Effect |
+|---|---|
+| `/connectors gmail` | Show local account status without contacting Google. |
+| `/connectors gmail refresh` | Ask Google for a fresh access token. This also checks whether the grant is still valid. |
+| `/connectors gmail disconnect` | Delete the local grant. Google authorization remains in place. Use this before switching accounts. |
+| `/connectors gmail revoke` | Delete the local grant and ask Google to revoke authorization. This can affect other clients in the same Google project. |
+
+The CLI and local web app share the **Inquiry Loop Gmail** Keychain entry for that client ID. It contains the email, authorization revision and refresh token. Access tokens stay in memory and refresh on demand. Restart with the same client file to reuse the grant. Unsetting the variable hides the connector and leaves the grant intact. Use disconnect or revoke first to remove it.
+
+If Keychain is unavailable, check that the login keychain is unlocked, the current interpreter has `keyring` installed and access is allowed. There is no plaintext fallback. Check [Keychain access controls](https://keyring.readthedocs.io/en/latest/#security-considerations) when sharing a Python interpreter with other programs. If Google reports an expired or revoked grant, reconnect. If revocation fails or you already disconnected locally, remove the app under [Google Account connections](https://myaccount.google.com/connections).
 
 ## Skills
 

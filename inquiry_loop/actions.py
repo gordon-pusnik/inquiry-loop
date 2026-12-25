@@ -65,12 +65,16 @@ def _research_settings(mode, cutoff=None):
     return settings
 
 
-def _run_chat(request, model, *, max_steps, metrics, context=None, user_image=None, skill_prompt=""):
+def _run_chat(request, model, *, max_steps, metrics, context=None, user_image=None, skill_prompt="", connectors=None):
     context = context if context is not None else RunContext()
     messages = [*context.previous_messages, user_message(request, user_image)]
+    tools = connectors.bind("chat", model) if connectors and max_steps > 1 else None
     if skill_prompt:
         messages.insert(0, {"role": "system", "content": skill_prompt.strip()})
-        context.check_skill_budget(model, messages, allow_tools=False)
+        context.check_skill_budget(tools.model if tools else model, messages, allow_tools=bool(tools))
+    if tools:
+        from inquiry_loop.connectors.chat import run
+        return run(messages, tools, context, metrics, max_steps)
     context.emit('model_started', {'step': 1, 'message_count': len(messages)})
     started = time.monotonic()
     response = chat(messages, model, context=context, metrics=metrics, retry_allowed=max_steps > 1)

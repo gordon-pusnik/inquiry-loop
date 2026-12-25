@@ -21,6 +21,16 @@
         <button data-command="/code" data-mode="code">Code</button>
         <button data-command="/research" data-mode="research">Research</button>
       </nav>
+      <details id="gmail-controls" hidden>
+        <summary>Gmail</summary>
+        <p class="muted" id="gmail-account"></p>
+        <div class="button-row">
+          <button data-command="/connectors gmail connect" id="gmail-connect">Connect</button>
+          <button data-command="/connectors gmail refresh" id="gmail-refresh">Refresh</button>
+          <button data-command="/connectors gmail disconnect" id="gmail-disconnect">Disconnect</button>
+          <button data-command="/connectors gmail revoke" id="gmail-revoke">Revoke</button>
+        </div>
+      </details>
       <div class="section-heading"><h2>Saved sessions</h2><button data-command="/sessions" class="quiet">Refresh</button></div>
       <div id="sessions"><p class="muted">Load your saved conversations.</p></div>
       <button class="quiet danger" data-command="/session delete all">Delete all sessions</button>

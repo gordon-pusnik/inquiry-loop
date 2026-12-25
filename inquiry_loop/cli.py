@@ -11,6 +11,7 @@ import shlex
 import sqlite3
 import time
 
+from inquiry_loop.connectors import HELP as CONNECTOR_HELP, configured_registry
 from inquiry_loop.skills.manual import HELP as SKILL_HELP, ManualSkills
 from inquiry_loop.actions import (
     _evidence_threshold, _hub_models, _legacy_model_identity, _model_identity,
@@ -135,7 +136,7 @@ def _require_image_support(model, mode):
 
 def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS,
                     runner: SessionRunner | None = None, *, backend: str, model_options=None, dev_image=None,
-                    attachment=None, auto_skills=False) -> None:
+                    attachment=None, auto_skills=False, connectors=None) -> None:
     """Own the interactive models and keep traced sessions tied to their model."""
     factory = partial(create_model, development_tools=True) if dev_image else create_model
     models = InteractiveModels(factory, backend, model, model_options)
@@ -144,13 +145,14 @@ def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS
     try:
         with ExitStack() as stack:
             _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image,
-                              attachment, stack=stack, auto_skills=auto_skills)
+                              attachment, stack=stack, auto_skills=auto_skills, connectors=connectors)
     finally:
         models.close()
 
 
 def _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image,
-                      attachment=None, *, stack, auto_skills=False):
+                      attachment=None, *, stack, auto_skills=False, connectors=None):
+    connectors = connectors if connectors is not None else configured_registry()
     moe_options = endpoint_options if models.backend == 'moe' else {}
     strata_options = endpoint_options if models.backend == 'strata' else {}
     skills = ManualSkills(Path.cwd())
@@ -242,11 +244,17 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
             if request.startswith('/'):
                 command, *arguments = request.split()
                 try:
+                    if command == '/connectors':
+                        if arguments == ["gmail", "connect"]:
+                            print("Complete Gmail sign-in in the system browser. Ctrl+C cancels.", flush=True)
+                        _print_skill(connectors.command(arguments))
+                        continue
                     if command in ('/skills', '/skill'):
                         _print_skill(skills.command(command, shlex.split(request)[1:], mode, model=models.model))
                         continue
                     if command == '/help' and not arguments:
                         print(SKILL_HELP)
+                        print(CONNECTOR_HELP)
                         print('/models openai|strata|moe|mlx|llama [TERM]: list available or cached models')
                         print('/model NUMBER: select from the latest /models list')
                         print('/model openai|strata|moe [MODEL_ID], /model mlx|llama [PATH]: load a model or use the configured default')
@@ -261,7 +269,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         print('/attach [PATH]: attach an image for the next prompt or show the pending image')
                         print('/paste: attach an image from the macOS clipboard')
                         print('/detach: remove the pending image')
-                        print('/chat: chat without tools')
+                        print('/chat: chat with optional connector reads')
                         print('/code: general agent with tools')
                         print('/research [off|shadow [threshold]|enforce [threshold]]: switch to research')
                         print('/new: start a fresh conversation in Code mode and save it on the first request')
@@ -455,7 +463,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
             try:
                 run_fn = code_workflow if show_tool_calls else partial(code_workflow, verbose=False)
                 if mode == 'chat':
-                    run_fn = _run_chat
+                    run_fn = partial(_run_chat, connectors=connectors)
                 elif mode == 'research':
                     if research_workflow is None:
                         research_workflow = _research_workflow(evidence_checks.append, 'shadow')

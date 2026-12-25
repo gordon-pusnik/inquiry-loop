@@ -35,7 +35,7 @@ Separately, in Code mode, enable **Show tool calls** and expand a successful `re
 
 Build the [development image](cli.md#compile-and-run-workspace-code), set `INQUIRY_DEV_IMAGE=inquiry-loop-dev:local` in Inquiry Loop’s `.env`, and restart with `--workspace /path/to/project` to enable Python, C/C++, Rust, Cargo, Go, and Make in Code mode. Without a workspace the default stays disabled. Use `--dev-image NAME` to override the default or `--no-dev-image` to disable it for one launch. Check **Development tools** in the status panel or enter `/status` to see the configured image. Commands run in an offline scratch copy. **Stop** cancels the active command and cleans up its container. [Run Inquiry Loop tests from the browser](#run-inquiry-loop-tests-from-the-browser).
 
-- **Chat** is tool-free. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. For existing lines and table rows, the agent can use numbered reads and [`edit_lines`](cli.md#general-agent). It must reread the affected lines after a change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Targeted edits require one exact match and different replacement text. Code mode blocks repeated unchanged edits within the request. If an edit matches only after decoding JSON escapes, Code mode rejects it and recommends a literal excerpt. When MoE rejects a malformed Qwen call, the correction prompt illustrates the expected JSON structure and asks for one short operation. The suggested 25-line write size is guidance, not an enforced limit. With Qwen on MoE, read a file again before replacing it in full a second time in the same request. After a saved edit, an interrupted tool call or code response that reaches the output limit gets an inspection-only retry when recovery is available. The full tool list returns on the next normal turn.
+- **Chat** is tool-free by default. **Code** uses the existing agent loop and displays tool calls and results. Start with `--workspace PATH` to enable Code. Ask the agent to edit a file and save the change. For existing lines and table rows, the agent can use numbered reads and [`edit_lines`](cli.md#general-agent). It must reread the affected lines after a change. It can use `write_file` for a targeted replacement or to create a complete UTF-8 file. Targeted edits require one exact match and different replacement text. Code mode blocks repeated unchanged edits within the request. If an edit matches only after decoding JSON escapes, Code mode rejects it and recommends a literal excerpt. When MoE rejects a malformed Qwen call, the correction prompt illustrates the expected JSON structure and asks for one short operation. The suggested 25-line write size is guidance, not an enforced limit. With Qwen on MoE, read a file again before replacing it in full a second time in the same request. After a saved edit, an interrupted tool call or code response that reaches the output limit gets an inspection-only retry when recovery is available. The full tool list returns on the next normal turn.
 
 Code rejects `write_file` and `edit_lines` content containing a standalone write or line-edit placeholder from compacted history. The agent can still match a previously saved placeholder with `old_text` to repair it.
 
@@ -201,6 +201,26 @@ First-token time includes processing the remaining prompt. System GPU
 memory and process memory overlap. Temperature and power are optional.
 Starting a new chat clears the message history for that chat. It does not
 flush the engine cache. Launch the engine with --cache-mib 0 to disable it.
+
+## Connectors
+
+Type `/connectors` in the composer to list connectors registered on the server. Use `/connectors NAME` for the public account label, state and permitted reads. Results appear in activity and do not start a conversation. The default server reports `No connectors registered.` Configure Gmail below to enable sign-in.
+
+Only Chat can use connector reads, and only when both the account and model allow them. The server checks permission again before each call. Code and Research retain their existing tools. See [connector permissions and history](cli.md#connectors).
+
+### Gmail sign-in on macOS
+
+Follow the [Google client and Keychain setup](cli.md#gmail-sign-in-on-macos) and use the same Desktop client as the CLI. Launch the local server from the shell where you exported the path.
+
+```sh
+python3 -m pip install -r requirements-web.txt
+export INQUIRY_GMAIL_CLIENT_FILE="$HOME/.config/inquiry-loop/gmail-desktop.json"
+python3 -m inquiry_loop.web --workspace .
+```
+
+Expand **Gmail** in the sidebar and choose **Connect**. Complete consent in the Mac’s system browser. **Stop** cancels a pending sign-in. Check the email address shown in the sidebar. **Refresh** renews access, **Disconnect** removes the local grant, and **Revoke** also requests removal at Google. Revocation may affect other installations. The same [account commands](cli.md#gmail-sign-in-on-macos) work from the composer.
+
+Gmail is disabled in LAN mode. Local tabs and the CLI share one Keychain grant per client ID. After changing accounts in another interface, use **Refresh status**. Sign-in verifies the account with read-only permission. Searching, reading and replying to messages are separate milestones.
 
 ## Skills
 
