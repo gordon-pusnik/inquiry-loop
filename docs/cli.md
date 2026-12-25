@@ -379,7 +379,18 @@ The CLI reads the selected file directly, even outside a `--dev-image` workspace
 
 ## Standalone terminal dashboard
 
-Run this in a separate terminal. You can start the monitor before or after the CLI or web server. Restart any instances launched before this update once to enable discovery.
+When a Fedora desktop client uses an inference server on a Mac over SSH, run the dashboard **on the Mac** with the engine selected. No local chat session is needed.
+
+```bash
+python3 agent.py --dashboard --engine moe
+python3 agent.py --dashboard --engine strata
+```
+
+Choose the matching command. The dashboard reads the engine's metrics using the settings on the machine running the monitor, including `MOE_BASE_URL` or `STRATA_BASE_URL`. Use `--base-url http://127.0.0.1:8091/v1` with `--engine moe` to override the address for this run. Use the server's listening port on the Mac, even if the tunnel uses another port on Fedora.
+
+The **SERVER** view includes requests from all clients of that engine. It cannot identify which requests came from Fedora or show a remote session's mode or PID. Live monitoring retries after an outage. Use `--once` or `--json` for one reading. The `--pid` filter applies only to local discovery.
+
+For local session details, run the following command on the machine running the CLI, web app or desktop client. You can start the monitor before or after the client. The desktop client appears as WEB because its local Python process publishes the snapshot.
 
 ```bash
 python3 agent.py --dashboard

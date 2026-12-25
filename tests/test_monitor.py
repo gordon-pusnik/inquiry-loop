@@ -18,6 +18,33 @@ from inquiry_loop.web.app import create_app
 
 
 class MonitorTests(unittest.TestCase):
+    def test_direct_engine_without_local_session(self):
+        for engine in ("moe", "strata"):
+            with (patch.object(monitor, "discover") as find,
+                  patch("inquiry_loop.dashboard.engine_metrics", return_value={
+                      "engine": {"model": "shared"}, "live": {"active": 1},
+                      "requests": [{"output_tokens": 12, "text": "private"}]}) as fetch,
+                  redirect_stdout(io.StringIO()) as out):
+                cli.main(["--dashboard", "--engine", engine, "--base-url", "http://localhost:8091/v1", "--json"])
+            fetch.assert_called_once_with(engine, None, "http://localhost:8091/v1")
+            find.assert_not_called()
+            item, = json.loads(out.getvalue())
+            self.assertEqual(item, {"backend": engine, "source": "server", "model": "shared",
+                                    "live": {"active": 1}, "requests": [{"output_tokens": 12}]})
+            self.assertIn("SERVER", monitor.panel(item, 100)[0])
+
+    def test_direct_server_watch_retries_after_outage(self):
+        out = io.StringIO()
+        with (redirect_stdout(out), patch.object(out, "isatty", return_value=True),
+              patch("sys.stdin", io.StringIO()),
+              patch("inquiry_loop.dashboard.engine_metrics", side_effect=[
+                  TimeoutError(), {"engine": {"model": "reconnected"}}]),
+              patch.object(monitor.time, "sleep", side_effect=[None, KeyboardInterrupt])):
+            self.assertEqual(cli.main(["--dashboard", "--engine", "moe"]), 0)
+        self.assertIn("Metrics unavailable", out.getvalue())
+        self.assertIn("reconnected", out.getvalue())
+        self.assertNotIn("Unloaded", out.getvalue())
+
     def test_entry_does_not_load_a_model_or_open_a_database(self):
         with (patch.object(cli, "create_model") as create, patch.object(cli, "SessionStore") as store,
               patch.object(monitor, "discover", return_value=[]) as find, redirect_stdout(io.StringIO()) as out):

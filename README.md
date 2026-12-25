@@ -7,7 +7,7 @@
 ![TypeSafe Jev](https://img.shields.io/badge/Evidence%20Checks-Jev-purple)
 ![SQLite](https://img.shields.io/badge/Run%20Tracing-SQLite-blue)
 
-Inquiry Loop is a Python CLI, local FastAPI web app, and [Tauri desktop client for Fedora](docs/desktop.md) for chat, coding, and cited web research. Use `/chat` for a conversation, `/code` for an agent that can read and edit files, inspect Git history and changes, and use tool results to decide what to do next, or `/research` for answers grounded in Tavily search results. Switch between local MLX models, GGUFs running in llama.cpp, models served by Strata, and hosted OpenAI models from the same prompt. SQLite checkpoints let you resume each model and mode’s conversation. For research, TypeSafe Jev’s shadow mode reports how well the retrieved evidence covers the question. Enforce mode can trigger one focused follow-up search when coverage falls short.
+Inquiry Loop is a Python CLI, local FastAPI web app, and [Tauri desktop client for macOS and Fedora](docs/desktop.md) for chat, coding, and cited web research. Use `/chat` for a conversation, `/code` for an agent that can read and edit files, inspect Git history and changes, and use tool results to decide what to do next, or `/research` for answers grounded in Tavily search results. Switch between local MLX models, GGUFs running in llama.cpp, models served by Strata, and hosted OpenAI models from the same prompt. SQLite checkpoints let you resume each model and mode’s conversation. For research, TypeSafe Jev’s shadow mode reports how well the retrieved evidence covers the question. Enforce mode can trigger one focused follow-up search when coverage falls short.
 
 ## Getting Started
 
@@ -33,7 +33,7 @@ python3 -m inquiry_loop.web --workspace .
 
 Open `http://127.0.0.1:8765`. Use the controls or enter `/help` in the composer to see the [browser commands](docs/web.md#workflows).
 
-In a second terminal, run `python3 agent.py --dashboard` to [monitor running CLI and web instances](docs/cli.md#standalone-terminal-dashboard) on this machine. The monitor follows engine changes and uses no additional model.
+In a second terminal, run `python3 agent.py --dashboard` to [monitor running CLI and web instances](docs/cli.md#standalone-terminal-dashboard) on this machine. The monitor follows engine changes and uses no additional model. On an inference host serving remote clients, use `python3 agent.py --dashboard --engine moe` or `--engine strata` to read server metrics directly.
 
 With Strata or llama.cpp selected, open the [engine dashboard](docs/web.md#engine-dashboard) in a second tab to follow inference activity, token speeds, and recent requests. The tiles change with the active backend. Strata can also report hardware usage.
 
@@ -120,7 +120,7 @@ In `/code`, ask the agent to read a PNG, JPEG, GIF, or WebP file. In the browser
 ## Documentation
 
 - [Known limitations and image support](docs/limitations.md)
-- [Fedora desktop client and SSH inference](docs/desktop.md)
+- [macOS and Fedora desktop client and SSH inference](docs/desktop.md)
 - [Local web interface](docs/web.md)
 - [CLI and configuration](docs/cli.md): backends, research modes, interactive sessions, and data handling
 - [Architecture](docs/architecture.md): workflows and repository layout

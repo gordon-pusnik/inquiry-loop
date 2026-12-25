@@ -14,7 +14,7 @@ import sys
 from threading import Event, Thread
 import time
 
-from inquiry_loop.dashboard import label
+from inquiry_loop.dashboard import label, snapshot
 from inquiry_loop.terminal_overview import identity, overview, update_history
 
 
@@ -170,7 +170,7 @@ def context_bar(item, width):
 
 
 def panel(item, width):
-    head = f"{item['source'].upper()} {item['pid']}  {item.get('backend', '')}  {item.get('mode', '')}"
+    head = f"{item['source'].upper()} {item.get('pid', '')}  {item.get('backend', '')}  {item.get('mode', '')}"
     if item.get("session"):
         head += "  #" + item["session"]
     if "busy" in item:
@@ -236,7 +236,17 @@ def keyboard():
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
 
-def watch_instances(pid, read):
+def collect(args):
+    if not args.engine:
+        return discover(args.pid)
+    item = snapshot(args.engine, None, "", False, base_url=args.base_url)
+    # A shared engine has no local session, client model or process status.
+    for field in ("loaded", "mode", "busy", "session"):
+        del item[field]
+    return [dict(item, source="server")]
+
+
+def watch_instances(poll, read):
     history = {}
     items = []
     selected = None
@@ -245,7 +255,7 @@ def watch_instances(pid, read):
     color = "NO_COLOR" not in os.environ and os.environ.get("TERM") != "dumb"
     while True:
         if refresh:
-            items = discover(pid)
+            items = poll()
             history = update_history(items, history)
             stamp = time.strftime("%H:%M:%S")
         width, height = shutil.get_terminal_size()
@@ -257,7 +267,7 @@ def watch_instances(pid, read):
             item = items[index]
             lines = overview(item, history[identity(item)], width, max(1, height - 3), clock_time, color)
         else:
-            lines = ["Waiting for local CLI or web instances. Restart older processes to enable monitoring."[:width]]
+            lines = ["Waiting for local CLI or web instances. Try --engine moe or --engine strata."[:width]]
         status = "PAUSED" if paused else "LIVE"
         switch = f"{index + 1}/{len(items)}   Tab next   " if len(items) > 1 else ""
         footer = f"[{status}]  {stamp}   {switch}Space {'resume' if paused else 'pause'}   r refresh   q quit"
@@ -276,29 +286,35 @@ def watch_instances(pid, read):
 
 
 def main(argv):
-    parser = argparse.ArgumentParser(prog="agent.py --dashboard", description="Watch local Inquiry Loop instances.")
-    parser.add_argument("--pid", type=int, help="Only monitor this process")
+    parser = argparse.ArgumentParser(prog="agent.py --dashboard", description="Watch local Inquiry Loop instances or a shared inference server.")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--engine", choices=("moe", "strata"), help="Read server metrics directly")
+    parser.add_argument("--base-url", help="Override the selected engine URL (requires --engine)")
+    target.add_argument("--pid", type=int, help="Only monitor this process")
     parser.add_argument("--once", action="store_true", help="Print one snapshot")
     parser.add_argument("--json", action="store_true", help="Print one JSON snapshot")
     args = parser.parse_args(argv)
+    if args.base_url is not None and not args.engine:
+        parser.error("--base-url requires --engine")
     watch = sys.stdout.isatty() and not (args.once or args.json)
     try:
         if watch:
             print("\033[?1049h\033[?25l", end="", flush=True)
             with keyboard() as read:
-                watch_instances(args.pid, read)
+                watch_instances(lambda: collect(args), read)
         else:
-            items = discover(args.pid)
+            items = collect(args)
             if args.json:
                 print(json.dumps(items))
                 return 0
             width = shutil.get_terminal_size().columns - 1
-            print(f"Inquiry Loop  |  {time.strftime('%H:%M:%S')}  |  {len(items)} local instance(s)")
+            scope = "Shared engine" if args.engine else f"{len(items)} local instance(s)"
+            print(f"Inquiry Loop  |  {time.strftime('%H:%M:%S')}  |  {scope}")
             print("-" * width)
             for item in items:
                 print(*panel(item, width), "", sep="\n")
             if not items:
-                print("Waiting for local CLI or web instances. Restart older processes to enable monitoring.")
+                print("Waiting for local CLI or web instances. Try --engine moe or --engine strata.")
         return 0
     except KeyboardInterrupt:
         return 0

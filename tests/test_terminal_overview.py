@@ -96,7 +96,7 @@ class OverviewTests(unittest.TestCase):
         with (patch.object(monitor, "discover", return_value=[first, second]) as poll,
               patch.object(monitor.shutil, "get_terminal_size", return_value=(100, 25)),
               patch.dict(os.environ, NO_COLOR="1"), redirect_stdout(io.StringIO()) as out):
-            monitor.watch_instances(None, keys)
+            monitor.watch_instances(poll, keys)
         self.assertEqual(poll.call_count, 2)
         self.assertIn("CLI 123", out.getvalue())
         self.assertIn("[PAUSED]", out.getvalue())

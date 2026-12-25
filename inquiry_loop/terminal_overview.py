@@ -36,7 +36,7 @@ def update_history(items, previous):
 
 
 def identity(item):
-    return item["source"], item["pid"], item.get("backend"), item.get("model")
+    return item["source"], item.get("pid"), item.get("backend"), item.get("model")
 
 
 def sparkline(samples, width):
@@ -119,12 +119,14 @@ def overview(item, history, width, height, clock, color=False):
     last = item.get("last", {})
     requests = item.get("requests", [])
     state = live.get("phase") or live.get("state") or ("Busy" if item.get("busy") else "Idle")
+    if item["source"] == "server" and not (live.get("phase") or live.get("state")):
+        state = "Active" if live.get("active") else "Idle" if "active" in live else "Unknown"
     if item.get("unavailable"):
         state = "Metrics unavailable"
     elif item.get("loaded") is False and not live:
         state = "Unloaded"
     backend = item.get("backend", "Inquiry Loop").upper()
-    source = f"{item['source'].upper()} {item['pid']}"
+    source = f"{item['source'].upper()} {item.get('pid', '')}".rstrip()
     mode = item.get("mode", "")
     name = label(item.get("model"))
     title = f"{backend}   {source}   {mode}   {name}"

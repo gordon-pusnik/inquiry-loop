@@ -1,11 +1,14 @@
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 
 fn main() {
-    let port = std::env::args()
+    let Some(port) = std::env::args()
         .nth(1)
         .and_then(|arg| arg.parse::<u16>().ok())
         .filter(|port| *port > 0)
-        .expect("Launch through inquiry-loop-desktop");
+    else {
+        eprintln!("Start Inquiry Loop using the desktop launcher.");
+        return;
+    };
     let url: tauri::Url = format!("http://127.0.0.1:{port}/").parse().unwrap();
     let origin = url.origin();
     tauri::Builder::default()
