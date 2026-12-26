@@ -406,6 +406,7 @@ function renderSkills(state) {
 }
 
 function render(state, preserveThread = false) {
+  get("skill-picker").hidden = !!state.windows_preview;
   renderSkills(state);
   const gmail = state.connectors?.find(item => item.name === "gmail");
   get("gmail-controls").hidden = !gmail;
@@ -444,11 +445,14 @@ function render(state, preserveThread = false) {
   }
   get("mode-title").textContent = {chat: "Chat", code: "Code", research: "Public research"}[state.mode];
   get("mode-description").textContent = {
-    chat: "Conversation with the selected model.",
+    chat: state.windows_preview
+      ? "Windows preview · Chat is temporary. Workspace tools are unavailable."
+      : "Conversation with the selected model.",
     code: state.workspace ? "The model can read and edit files in your workspace." : "Start the server with --workspace to enable Code.",
     research: "Questions go to Tavily. Evidence checks can send excerpts to Jev.",
   }[state.mode];
   for (const control of document.querySelectorAll("[data-mode]")) {
+    if (control.dataset.mode === "code") control.hidden = !!state.windows_preview;
     control.setAttribute("aria-pressed", String(control.dataset.mode === state.mode));
   }
   get("research-settings").hidden = state.mode !== "research";

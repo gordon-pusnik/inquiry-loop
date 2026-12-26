@@ -4,6 +4,8 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 
+from inquiry_loop import paths
+
 from .loader import Skill, open_directory, read_skill
 
 BUNDLED = Path(__file__).parent / "bundled"
@@ -36,6 +38,8 @@ class Registry:
 
 def discover(workspace=None, *, extra_roots=(), home=None):
     """Scan immediate skill folders. A missing default location is normal."""
+    if paths.WINDOWS:
+        return Registry((), ())
     roots = [BUNDLED,
              (Path.home() if home is None else Path(home)) / ".inquiry-loop/skills"]
     if workspace is not None:

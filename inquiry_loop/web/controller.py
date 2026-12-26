@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from inquiry_loop.connectors import HELP as CONNECTOR_HELP, configured_registry
 from inquiry_loop.skills.manual import HELP as SKILL_HELP, ManualSkills
-from inquiry_loop import agent
+from inquiry_loop import agent, paths
 from inquiry_loop.actions import (
     _evidence_threshold, _hub_models, _legacy_model_identity, _model_identity,
     _research_settings, _research_workflow, _run_chat, _snapshot_root, _switch_model, model_entries,
@@ -66,7 +66,7 @@ class Controller:
         self.db = db
         self.workspace = workspace
         self.connectors = connectors if connectors is not None else configured_registry()
-        self.skills = ManualSkills(workspace)
+        self.skills = ManualSkills(None if paths.WINDOWS else workspace)
         self.backend = backend
         self.options = {"model": model, "model_path": model_path, "base_url": base_url}
         endpoint_options = {key: value for key, value in self.options.items()
@@ -144,7 +144,8 @@ class Controller:
                     for answer, checks in zip(answers, checks_by_answer):
                         if checks:
                             answer["evidence_checks"] = [format_evidence_check(check) for check in checks]
-        return {"mode": self.mode, "backend": backend, "default_backend": self.backend, "model": label,
+        return {"windows_preview": paths.WINDOWS, "mode": self.mode, "backend": backend,
+                "default_backend": self.backend, "model": label,
                 "connectors": self.connectors.status(),
                 "skills": self.skills.choices(self.mode),
                 "skills_enabled": self.skills.enabled,
@@ -421,6 +422,8 @@ class Controller:
             self._request(text, emit, cancellation, image)
             return
         command, *args = shlex.split(text)
+        if paths.WINDOWS and command in {"/code", "/skill", "/skills"}:
+            raise ValueError("Code and skills are unavailable in the Windows preview. Use /chat.")
         if command == "/connectors":
             if args == ["gmail", "connect"]:
                 emit("notice", {"message": "Complete Gmail sign-in in the system browser on this Mac."})
@@ -428,7 +431,7 @@ class Controller:
         elif command in ("/skills", "/skill"):
             emit("notice", {"message": self.skills.command(command, args, self.mode, model=self.models.model)})
         elif command in {"/quit", "/exit", "quit", "exit"} and not args:
-            self.skills = ManualSkills(self.workspace)
+            self.skills = ManualSkills(None if paths.WINDOWS else self.workspace)
             self.models.close()
             self.runners.clear()
             self.listed_models = []
@@ -449,7 +452,9 @@ class Controller:
             if command == "/new":
                 self.skills.new_conversation(self.mode)
                 self.runners.clear()
-            self.mode = "code" if command == "/new" else command[1:]
+                self.mode = "chat" if paths.WINDOWS else "code"
+            else:
+                self.mode = command[1:]
             self.volatile = []
         elif command == "/research":
             mode, *threshold = args or ["shadow"]

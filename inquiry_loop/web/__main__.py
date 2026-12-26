@@ -5,6 +5,7 @@ from getpass import getpass
 import os
 import sys
 
+from inquiry_loop import paths
 from inquiry_loop.startup import add_backend_option, startup_backend
 from inquiry_loop.agent import MAX_STEPS
 from inquiry_loop.development import add_development_options
@@ -31,6 +32,10 @@ def main(*, desktop=False):
                         help=f"Model responses per request (default: INQUIRY_MAX_STEPS or {MAX_STEPS})")
     args = parser.parse_args()
     args.llm = startup_backend(parser, args.llm)
+    if paths.WINDOWS:
+        # Windows file locking and workspace tools are not available in M1.
+        args.no_trace = True
+        args.dev_image = ""
     if desktop:
         args.lan_host = None
     elif not 1 <= args.port <= 65535:

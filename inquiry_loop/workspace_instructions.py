@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import stat
 
+from inquiry_loop import paths
 
 MAX_BYTES = 16 * 1024
 
@@ -12,6 +13,8 @@ def read_workspace_instructions(root):
     """Return instructions and a short status suitable for the CLI and web."""
     if root is None:
         return "", "No workspace configured"
+    if paths.WINDOWS:
+        return "", "Workspace tools are unavailable in the Windows preview"
     path = Path(root) / "AGENTS.md"
     try:
         # Open directly so a symlink cannot point the loader outside the workspace.

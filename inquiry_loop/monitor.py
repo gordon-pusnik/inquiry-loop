@@ -8,17 +8,23 @@ from pathlib import Path
 import re
 import secrets
 import shutil
-from socket import AF_UNIX, socket
+import socket as sockets
+from socket import socket
 import stat
 import sys
 from threading import Event, Thread
 import time
 
+from inquiry_loop import paths
 from inquiry_loop.dashboard import label, snapshot
 from inquiry_loop.terminal_overview import identity, overview, update_history
 
+AF_UNIX = getattr(sockets, "AF_UNIX", None)
+
 
 def directory():
+    if paths.WINDOWS:
+        raise OSError("Local socket monitoring is unavailable on Windows.")
     # Short enough for macOS sockaddr_un even with long login names.
     path = Path("/tmp") / f"inquiry-loop-{os.getuid()}"
     path.mkdir(mode=0o700, exist_ok=True)
@@ -31,6 +37,9 @@ def directory():
 @contextmanager
 def publish(source, collect):
     """Serve one snapshot per connection. No polling or model access without a reader."""
+    if paths.WINDOWS:
+        yield
+        return
     stop = Event()
     listener = None
     bound = None

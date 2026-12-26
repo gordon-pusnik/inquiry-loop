@@ -7,6 +7,7 @@ import subprocess
 
 import uvicorn
 
+from inquiry_loop import paths
 from inquiry_loop.paths import PROJECT_ROOT
 
 
@@ -41,8 +42,11 @@ class DesktopServer(uvicorn.Server):
 
 def run_window(build_app, parser):
     executable = PROJECT_ROOT / "desktop/target/release/inquiry-loop-window"
+    if paths.WINDOWS:
+        executable = executable.with_suffix(".exe")
     if not os.access(executable, os.X_OK):
-        parser.error("Build the desktop window with desktop/install.sh first.")
+        installer = "install.ps1" if paths.WINDOWS else "install.sh"
+        parser.error(f"Build the desktop window with desktop/{installer} first.")
     with socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         host, port = listener.getsockname()

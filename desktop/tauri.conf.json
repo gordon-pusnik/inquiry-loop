@@ -3,5 +3,5 @@
   "version": "0.1.0",
   "identifier": "dev.inquiryloop.desktop",
   "app": { "windows": [] },
-  "bundle": { "active": false, "icon": ["../inquiry_loop/web/static/favicon.png"] }
+  "bundle": { "active": false, "icon": ["../inquiry_loop/web/static/favicon.png", "icons/icon.ico"] }
 }

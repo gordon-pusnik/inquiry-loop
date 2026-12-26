@@ -1,10 +1,38 @@
-# Inquiry Loop desktop on macOS and Fedora
+# Inquiry Loop desktop
 
-The Rust/Tauri window displays the [web interface](web.md) served by a Python process on this computer. Each launch reserves a loopback port. Closing the window shuts down that server. The desktop uses the checkout's `.env` and the web session database by default. Use `--no-trace` or a separate `--db PATH` if desired.
+The Rust/Tauri window displays the [web interface](web.md) served by a Python process on this computer. Each launch reserves a loopback port. Closing the window shuts down that server. The desktop uses the checkout's `.env` and, on macOS and Linux, the web session database by default. Use `--no-trace` or a separate `--db PATH` if desired.
 
 ## Rust toolchain
 
 The locked dependencies require Rust and Cargo 1.97 or newer. Older Cargo versions may report a failed download of `cargo-platform v0.3.5` when they cannot parse its manifest. On macOS and Fedora, `./desktop/install.sh` checks both versions before installing Python dependencies. If either is too old, the installer uses rustup to install a minimal Rust 1.101.0 toolchain once and selects it for this build. Existing defaults stay unchanged. Without rustup, install a compatible Rust and Cargo first.
+
+## Windows 11 x64 preview
+
+M1 covers the Start menu launcher, native folder picker, Tauri window, temporary Chat and shutdown. The folder appears in the status panel. Code, skills, Docker tools, local socket monitoring and saved conversations are unavailable on Windows in this preview. Remote inference and other model integrations have separate validation milestones.
+
+### Prerequisites
+
+Use a writable checkout on a local drive, preferably a short path such as `C:\src\inquiry-loop`. Keep it in place after installation. Install the following before building.
+
+- 64-bit Python 3.11 or newer with pip, venv and Tcl/Tk. The python.org installer includes these options.
+- Microsoft C++ Build Tools with **Desktop development with C++**, the Windows SDK, and the Edge WebView2 Runtime. See [Tauri's Windows prerequisites](https://v2.tauri.app/start/prerequisites/).
+- Current stable Rust and Cargo (1.97 or newer) for `x86_64-pc-windows-msvc`.
+
+### Install and test
+
+In PowerShell, as the user who will run the app, open the repository root and run:
+
+```powershell
+.\desktop\install.ps1 -Offline
+.\desktop\.venv\Scripts\python.exe -m unittest tests.test_windows_desktop
+.\desktop\smoke-windows.ps1
+```
+
+If necessary pass `-Python 'C:\path to Python\python.exe'` to the installer. The initial install downloads dependencies. `-Offline` selects the scripted stub for the Start menu shortcut, overriding `DEFAULT_LLM`. Re-run the installer without `-Offline` to use the checkout's `.env` and the usual MoE fallback. Close existing windows before rebuilding.
+
+The unit test runs the server with a simulated window. The smoke test must run in the signed-in Windows desktop session. It opens the installed shortcut. Choose a folder or cancel to continue without one. Send **Hello** in Chat, confirm **Offline stub reply.** and one taskbar icon, close the window, then answer the PowerShell prompt. The test checks the request log and process shutdown. For subsequent launches use **Start → Inquiry Loop**.
+
+Logs are in `%LOCALAPPDATA%\Inquiry Loop\desktop.log` and are replaced on launch. The shortcut lives in the current user's Start menu Programs folder. To uninstall, remove the shortcut. The virtual environment and compiled binaries are under `desktop\.venv` and `desktop\target` in this checkout. No background service is installed.
 
 ## Install on a Mac
 
@@ -34,7 +62,7 @@ sudo dnf install gcc gcc-c++ make pkgconf-pkg-config python3 python3-pip zenity 
 ./desktop/install.sh
 ```
 
-## Using either client
+## Using the macOS and Linux clients
 
 Keep the checkout in place. The installer creates a virtual environment and release build under `desktop/`, a launcher in `~/.local/bin`, and a menu entry in `~/.local/share/applications`. Rerun it after updates.
 

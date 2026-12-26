@@ -7,7 +7,7 @@
 ![TypeSafe Jev](https://img.shields.io/badge/Evidence%20Checks-Jev-purple)
 ![SQLite](https://img.shields.io/badge/Run%20Tracing-SQLite-blue)
 
-Inquiry Loop is a Python CLI, local FastAPI web app, and [Tauri desktop client for macOS and Fedora](docs/desktop.md) for chat, coding, and cited web research. Use `/chat` for a conversation, `/code` for an agent that can read and edit files, inspect Git history and changes, and use tool results to decide what to do next, or `/research` for answers grounded in Tavily search results. Switch between local MLX models, GGUFs running in llama.cpp, models served by Strata, and hosted OpenAI models from the same prompt. SQLite checkpoints let you resume each model and mode’s conversation. For research, TypeSafe Jev’s shadow mode reports how well the retrieved evidence covers the question. Enforce mode can trigger one focused follow-up search when coverage falls short.
+Inquiry Loop is a Python CLI, local FastAPI web app, and [Tauri desktop client for macOS and Linux](docs/desktop.md) for chat, coding, and cited web research. Use `/chat` for a conversation, `/code` for an agent that can read and edit files, inspect Git history and changes, and use tool results to decide what to do next, or `/research` for answers grounded in Tavily search results. Switch between local MLX models, GGUFs running in llama.cpp, models served by Strata, and hosted OpenAI models from the same prompt. SQLite checkpoints let you resume each model and mode’s conversation. For research, TypeSafe Jev’s shadow mode reports how well the retrieved evidence covers the question. Enforce mode can trigger one focused follow-up search when coverage falls short.
 
 ## Getting Started
 
@@ -120,7 +120,8 @@ In `/code`, ask the agent to read a PNG, JPEG, GIF, or WebP file. In the browser
 ## Documentation
 
 - [Known limitations and image support](docs/limitations.md)
-- [macOS and Fedora desktop client and SSH inference](docs/desktop.md)
+- [macOS and Linux desktop client and SSH inference](docs/desktop.md)
+- [Windows 11 x64 desktop preview (M1)](docs/desktop.md#windows-11-x64-preview)
 - [Local web interface](docs/web.md)
 - [CLI and configuration](docs/cli.md): backends, research modes, interactive sessions, and data handling
 - [Architecture](docs/architecture.md): workflows and repository layout
