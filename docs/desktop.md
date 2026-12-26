@@ -8,6 +8,8 @@ The locked dependencies require Rust and Cargo 1.97 or newer. Older Cargo versio
 
 ## Windows 11 x64 preview
 
+See the [Windows handoff and remaining milestones](windows.md) for native test results and M2 setup.
+
 M1 covers the Start menu launcher, native folder picker, Tauri window, temporary Chat and shutdown. The folder appears in the status panel. Code, skills, Docker tools, local socket monitoring and saved conversations are unavailable on Windows in this preview. Remote inference and other model integrations have separate validation milestones.
 
 ### Prerequisites
