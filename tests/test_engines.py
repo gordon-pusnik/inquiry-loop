@@ -28,8 +28,8 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     @patch.dict('os.environ', INQUIRY_DEV_IMAGE='', INQUIRY_MAX_STEPS=str(agent.MAX_STEPS))
-    def test_cli_defaults_to_openai_and_selects_airllm(self):
-        for argv, backend, path in ((["hello"], "openai", None),
+    def test_cli_selects_openai_and_airllm(self):
+        for argv, backend, path in ((["--llm=openai", "hello"], "openai", None),
                                     (["--llm=airllm", "--model-path", "/model", "hello"], "airllm", "/model")):
             with self.subTest(backend=backend), patch("inquiry_loop.cli.create_model") as factory, \
                     patch("inquiry_loop.cli.run_agent", return_value="done") as run, \
@@ -39,7 +39,7 @@ class BackendTests(unittest.TestCase):
                 run.assert_called_once_with("hello", factory.return_value, max_steps=agent.MAX_STEPS, metrics=ANY, context=ANY)
 
     def test_cli_rejects_invalid_backend_and_irrelevant_path(self):
-        for argv in (["--llm=unknown"], ["--model-path", "/model"]):
+        for argv in (["--llm=unknown"], ["--llm=moe", "--model-path", "/model"]):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 cli.main(argv)
             self.assertEqual(error.exception.code, 2)

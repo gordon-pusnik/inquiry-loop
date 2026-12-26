@@ -429,7 +429,7 @@ class StrataTests(unittest.TestCase):
             factory.assert_called_once_with("strata", stub=False, model_path=None,
                                             base_url="http://localhost:9000/v1", model="gyro-s")
             factory.return_value.close.assert_called_once()
-        for argv in (["--base-url=http://localhost/v1"], ["--llm=airllm", "--model=gyro-s"],
+        for argv in (["--llm=openai", "--base-url=http://localhost/v1"], ["--llm=airllm", "--model=gyro-s"],
                      ["--llm=strata", "--model-path=/model"], ["--llm=strata", "--stub", "--model=gyro-s"]):
             with self.subTest(argv=argv), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                 cli.main(argv)

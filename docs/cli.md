@@ -8,6 +8,7 @@ Run these commands from the repository root. See the [Getting Started](../README
 
 | Setting | Used by |
 | --- | --- |
+| `DEFAULT_LLM` | Startup backend for CLI, web and desktop. Choose `moe` (default), `strata`, `llama`, `mlx`, `openai`, `airllm` or `stub`. An unset or blank value selects MoE. Explicit `--llm` or CLI `--stub` overrides the setting. |
 | `INQUIRY_TOKEN_RECOVERY`, `INQUIRY_RECOVERY_CALLS`, `INQUIRY_MALFORMED_TOOL_RETRIES`, `INQUIRY_TOKEN_MARGIN` | [Optional context budgeting](#context-budgeting) for CLI and web. Off by default. |
 | `INQUIRY_CONTEXT_COMPACTION`, `INQUIRY_AUTO_COMPACT`, `INQUIRY_COMPACT_TARGET` | [Automatic context compaction](#automatic-context-compaction) for CLI and web. Off by default. |
 | `INQUIRY_GMAIL_CLIENT_FILE` | Absolute path to a Google Desktop app JSON file. Export before starting the [local Gmail connector](#gmail-sign-in-on-macos). |
@@ -562,7 +563,7 @@ Outside Inquiry Loop, use `hf models ls --search TERM --filter mlx --limit 5` (o
 
 | Backend | Run command | Setup |
 | --- | --- | --- |
-| **OpenAI** | `python3 agent.py --llm=openai -i` | Set `OPENAI_API_KEY`. This is the default backend. |
+| **OpenAI** | `python3 agent.py --llm=openai -i` | Set `OPENAI_API_KEY`. |
 | **MLX-LM** | `python3 agent.py --llm=mlx -i` | Apple Silicon with compatible weights. Code mode requires a tokenizer with native tool calling. Use `--model` for a model repository or `--model-path` for a local directory. |
 | **llama.cpp** | `python3 agent.py --llm=llama --model-path /path/to/model.gguf -i` | Install the unified `llama` CLI or `llama-server` and use a local instruct GGUF with a tool-aware chat template. |
 | **Strata** | `python3 agent.py --llm=strata -i` | Start Strata and load a model. Copy the serving URL and model ID from its Serving screen. |

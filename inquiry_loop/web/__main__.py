@@ -5,6 +5,7 @@ from getpass import getpass
 import os
 import sys
 
+from inquiry_loop.startup import add_backend_option, startup_backend
 from inquiry_loop.agent import MAX_STEPS
 from inquiry_loop.development import add_development_options
 from inquiry_loop.paths import STATE_DIR
@@ -20,7 +21,7 @@ def main(*, desktop=False):
         parser.add_argument("--lan-host", help="Private IPv4 address on this machine. Requires password authentication.")
     parser.add_argument("--workspace", help="Directory for Code mode")
     add_development_options(parser)
-    parser.add_argument("--llm", choices=("stub", "openai", "mlx", "llama", "strata", "moe", "airllm"), default="stub")
+    add_backend_option(parser)
     parser.add_argument("--model")
     parser.add_argument("--model-path")
     parser.add_argument("--base-url")
@@ -29,6 +30,7 @@ def main(*, desktop=False):
     parser.add_argument("--max-steps", type=int,
                         help=f"Model responses per request (default: INQUIRY_MAX_STEPS or {MAX_STEPS})")
     args = parser.parse_args()
+    args.llm = startup_backend(parser, args.llm)
     if desktop:
         args.lan_host = None
     elif not 1 <= args.port <= 65535:

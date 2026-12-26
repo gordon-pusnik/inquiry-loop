@@ -28,7 +28,7 @@ To try the browser interface with the offline stub:
 
 ```bash
 python3 -m pip install -r requirements-web.txt
-python3 -m inquiry_loop.web --workspace .
+python3 -m inquiry_loop.web --llm stub --workspace .
 ```
 
 Open `http://127.0.0.1:8765`. Use the controls or enter `/help` in the composer to see the [browser commands](docs/web.md#workflows).
@@ -44,7 +44,7 @@ python3 -m pip install -r requirements.txt
 [ -f .env ] || cp .env.example .env
 ```
 
-Set `OPENAI_API_KEY` for the default backend, then try a one-shot task or start an interactive session:
+The CLI, web app and desktop default to MoE. Start the MoE server or [configure your SSH tunnel](docs/desktop.md#remote-inference-with-local-edits). To use OpenAI instead, set `DEFAULT_LLM=openai` and `OPENAI_API_KEY` in `.env`. Use `--llm` to override the setting for one launch.
 
 ```bash
 python3 agent.py "List the files here and summarize requirements.txt"
@@ -53,7 +53,7 @@ python3 agent.py --interactive
 
 At the interactive prompt, use `/chat` for text chat, `/code` for the general agent with tools, or `/research` for cited web research. Type `/status` to see the engine, model, mode, and reasoning effort. Use `/model openai`, `/model strata`, `/model moe`, `/model mlx`, or `/model llama` to switch engines and stay in the same mode. With tracing enabled, returning to a model restores its conversation for that mode. [Interactive commands](docs/cli.md#interactive-sessions)
 
-Use `/models openai gpt-6.2` to see matching models available to your API project, then `/model openai MODEL_ID` to switch. For startup, pass `--model MODEL_ID` or set the automatic default with `AGENT_MODEL` in `.env`. Use `/effort high` to set reasoning effort for the current supported model. [OpenAI configuration](docs/cli.md#openai-models-and-reasoning-effort)
+Use `/models openai gpt-6.2` to see matching models available to your API project, then `/model openai MODEL_ID` to switch. For startup, pass `--llm openai --model MODEL_ID` or set the automatic default with `AGENT_MODEL` in `.env`. Use `/effort high` to set reasoning effort for the current supported model. [OpenAI configuration](docs/cli.md#openai-models-and-reasoning-effort)
 
 For **MoE Engine**, start the separate moe-profiler server, then run `python3 agent.py --llm moe -i` or select **MoE Engine** in the web model library. [Setup](docs/cli.md#moe-engine) · [Dashboard](docs/web.md#moe-engine)
 

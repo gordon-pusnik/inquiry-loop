@@ -17,7 +17,7 @@ open "$HOME/Applications/Inquiry Loop.app"
 
 In Finder, use **Go → Home → Applications**. Choose a folder on this Mac for Code mode, or cancel for Chat and Research. The folder picker runs without a Dock icon. The green Tauri window icon appears when the client opens. Check `~/Library/Logs/Inquiry Loop.log` if the window does not appear. The launcher is built locally and depends on the checkout. It is not a portable or notarized distribution.
 
-- **Same Mac as the inference server** — Leave the server running. For the default MoE address, set `MOE_BASE_URL=http://127.0.0.1:8091/v1` in this checkout's `.env` and select MoE in Model library.
+- **Same Mac as the inference server** — Leave the server running. For the default MoE address, set `MOE_BASE_URL=http://127.0.0.1:8091/v1` in this checkout's `.env`.
 - **Another Mac** — Follow the [SSH instructions](#remote-inference-with-local-edits) below on the client Mac. For Finder launches set `MOE_BASE_URL=http://127.0.0.1:18091/v1` on that Mac and keep the tunnel open.
 - **Local MLX** — On Apple silicon you can also select MLX directly without a separate inference server.
 
@@ -38,7 +38,7 @@ sudo dnf install gcc gcc-c++ make pkgconf-pkg-config python3 python3-pip zenity 
 
 Keep the checkout in place. The installer creates a virtual environment and release build under `desktop/`, a launcher in `~/.local/bin`, and a menu entry in `~/.local/share/applications`. Rerun it after updates.
 
-Open **Inquiry Loop** from Applications. Choose a local folder for Code or cancel to launch without a workspace. The default stub needs no credentials. Select a model in **Model library**, then enter `/code` to work on files. To see startup errors or choose a backend directly, use the terminal.
+Open **Inquiry Loop** from Applications. Choose a local folder for Code or cancel to launch without a workspace. MoE is the default. Use `DEFAULT_LLM=stub` in `.env` for offline testing. Select a model in **Model library**, then enter `/code` to work on files. To see startup errors or choose a backend directly, use the terminal.
 
 ```bash
 client="$HOME/.local/bin/inquiry-loop-desktop"
@@ -52,7 +52,16 @@ Run one command at a time. Install llama.cpp separately for GGUFs. MoE and Strat
 
 ## Remote inference with local edits
 
-On the client Mac or Fedora machine, forward just the inference service. For MoE listening on port 8091 on the remote host, leave this running in a separate terminal.
+For launches from the desktop menu or Finder, save these settings in the client checkout’s `.env` and restart the app after starting the tunnel. Use your actual local forwarding port.
+
+```dotenv
+DEFAULT_LLM=moe
+MOE_BASE_URL=http://127.0.0.1:18091/v1
+```
+
+The launcher reads the settings on each start. Remove any manually added `--llm` from the desktop shortcut if you want `.env` to control the backend. An exported `DEFAULT_LLM` also takes precedence over the file.
+
+On the client Mac or Linux machine, forward just the inference service. For MoE listening on port 8091 on the remote host, leave this running in a separate terminal.
 
 ```bash
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18091:127.0.0.1:8091 user@inference-host

@@ -436,7 +436,7 @@ class InteractiveTests(unittest.TestCase):
         with patch("inquiry_loop.cli.create_model", return_value=model), \
                 patch("builtins.input", side_effect=["first", "second", "exit"]), \
                 contextlib.redirect_stdout(output):
-            cli.main(["--no-trace", "--interactive"])
+            cli.main(["--llm=openai", "--no-trace", "--interactive"])
         self.assertEqual(model.respond.call_count, 2)
         self.assertIn("Error: bad response", output.getvalue())
         self.assertIn("recovered", output.getvalue())

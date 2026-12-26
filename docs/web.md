@@ -9,7 +9,7 @@ python3 -m pip install -r requirements-web.txt
 python3 -m inquiry_loop.web --workspace .
 ```
 
-Open `http://127.0.0.1:8765`. To use a different port, run `python3 -m inquiry_loop.web --workspace . --port 9000` and open `http://127.0.0.1:9000`. The stub is the default and uses no API credentials. Select a real model in the model library, or start the service with a backend and optional model override.
+Open `http://127.0.0.1:8765`. To use a different port, run `python3 -m inquiry_loop.web --workspace . --port 9000` and open `http://127.0.0.1:9000`. MoE is the default. Set `DEFAULT_LLM` in `.env` and restart to change it. Use `--llm stub` for an offline launch. Select a real model in the model library, or start the service with a backend and optional model override.
 
 ```bash
 python3 -m inquiry_loop.web --llm mlx --workspace /path/to/project

@@ -119,7 +119,7 @@ class ResponsesTests(unittest.TestCase):
               patch("inquiry_loop.cli.create_model",
                     side_effect=lambda backend, **options: agent.create_model(backend, **options) if backend == "openai" else local),
               patch("builtins.input", side_effect=commands), contextlib.redirect_stdout(io.StringIO()) as output):
-            self.assertEqual(cli.main(["--interactive", "--no-trace"]), 0)
+            self.assertEqual(cli.main(["--llm=openai", "--interactive", "--no-trace"]), 0)
         self.assertEqual([request["reasoning"]["effort"] for request in self.requests], ["low", "high"])
         self.assertTrue(all(request["model"] == ASTRA and "tools" not in request for request in self.requests))
         self.assertIn("Reasoning effort is unavailable for the active model.", output.getvalue())

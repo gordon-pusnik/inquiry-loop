@@ -178,7 +178,7 @@ class ResearchTests(unittest.TestCase):
             with (patch("inquiry_loop.cli.create_model", return_value=model), patch("inquiry_loop.providers.jev_eng.JevClient", return_value=judge),
                   patch("inquiry_loop.research.run_research", side_effect=lambda *a, **kw: real_runner(*a, **kw, search_fn=search)),
                   patch("builtins.input", side_effect=commands), contextlib.redirect_stdout(io.StringIO()) as output):
-                self.assertEqual(cli.main(["--interactive", "--db", path]), 0)
+                self.assertEqual(cli.main(["--llm=openai", "--interactive", "--db", path]), 0)
             store = SessionStore(path)
             try:
                 sessions = {session["title"]: session for session in store.list_sessions()}

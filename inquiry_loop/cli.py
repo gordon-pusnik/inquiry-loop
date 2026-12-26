@@ -18,6 +18,7 @@ from inquiry_loop.actions import (
     _research_settings, _research_workflow, _run_chat, _snapshot_root, _switch_model, model_entries,
     numbered_model, preview_model_deletion,
 )
+from inquiry_loop.startup import add_backend_option, startup_backend
 from inquiry_loop.agent import MAX_STEPS, create_model, run_agent
 from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.dashboard import snapshot
@@ -520,8 +521,7 @@ def main(argv=None) -> int:
         return monitor.main(argv[1:])
     parser = argparse.ArgumentParser(description="Run the tool-using agent.",
                                      epilog="Monitor running instances: python3 agent.py --dashboard [--help] or python3 agent.py --worker-status")
-    parser.add_argument("--llm", choices=("openai", "airllm", "strata", "moe", "mlx", "llama"), default="openai",
-                        help="LLM backend (default: openai)")
+    add_backend_option(parser)
     parser.add_argument("--model-path", help="Local model directory for AirLLM/MLX, or GGUF file for --llm=llama")
     parser.add_argument("--base-url", help="Strata or MoE Engine API base URL")
     parser.add_argument("--model", help="OpenAI, Strata or MoE Engine API model ID, or MLX-LM model repository")
@@ -544,6 +544,8 @@ def main(argv=None) -> int:
                         help="Enforce only. Follow up below this supported probability (default: 0.60)")
     parser.add_argument("request", nargs="*", help="Task for the agent")
     args = parser.parse_args(argv)
+    args.llm = "stub" if args.stub else startup_backend(parser, args.llm)
+    args.stub = args.llm == "stub"
     if args.image:
         if len(args.image) != 1:
             parser.error('Use --image only once per prompt')
@@ -603,7 +605,7 @@ def main(argv=None) -> int:
             options.update(model=args.model)
         factory = partial(create_model, development_tools=True) if args.dev_image else create_model
         model = factory(args.llm, **options)
-        backend = 'stub' if args.stub else args.llm
+        backend = args.llm
         runner = None
         if not args.no_trace:
             store = SessionStore(args.db)
