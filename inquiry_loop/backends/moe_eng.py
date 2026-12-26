@@ -136,6 +136,16 @@ class MoeModel(LocalChatModel):
             self.stable_edit_schemas = "gemma" in self.model.lower()
             self.inspect_after_write = "qwen" in self.model.lower() or self.model == "gemma-4-26b-a4b-it-mlx-4bit-moe"
             self.supports_user_images = _advertises_images(selected)
+            if self.model == "qwen4-35b-a3b-instruct-e3-t2-m18":
+                advertised = getattr(selected, "reasoning_efforts", None)
+                level = os.getenv("MOE_QWEN4_REASONING", "off").strip().lower()
+                if isinstance(advertised, list) and "off" in advertised:
+                    self.reasoning_efforts = tuple(x for x in ("off", "low", "high", "xhigh") if x in advertised)
+                    if level not in self.reasoning_efforts:
+                        raise ValueError("MOE_QWEN4_REASONING must be one of " + ", ".join(self.reasoning_efforts))
+                    self.reasoning_effort = level
+                elif level != "off":
+                    raise ValueError("Update the MoE gateway to enable Qwen4 reasoning.")
             ceiling = getattr(selected, "max_output_tokens", None)
             if type(ceiling) is int and ceiling > 0:
                 self.max_tokens = min(self.max_tokens, ceiling)
@@ -172,7 +182,7 @@ class MoeModel(LocalChatModel):
 
     @property
     def retry_tool_without_thinking(self):
-        return self.enable_thinking
+        return self.enable_thinking or getattr(self, "reasoning_effort", "off") != "off"
 
     def respond(self, messages, *, allow_tools=True, retry_timeout=None, output_limit=None):
         if "qwen" in self.model.lower():

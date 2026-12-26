@@ -348,7 +348,7 @@ class SessionRunner:
             'max_tokens', 'max_context_tokens', 'prefill_step_size', 'enable_thinking', 'reasoning_budget',
             'timeout_seconds'
         ) if type(getattr(model, name, None)) in (int, float, bool)}
-        if self.backend == 'openai' and isinstance(getattr(model, 'reasoning_effort', None), str):
+        if self.backend in ('openai', 'moe') and isinstance(getattr(model, 'reasoning_effort', None), str):
             settings['reasoning_effort'] = model.reasoning_effort
         if context.budget:
             settings.update(recovery_calls=context.budget.retries, token_margin=context.budget.margin,

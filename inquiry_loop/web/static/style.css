@@ -139,3 +139,5 @@ summary { cursor: pointer; }
 
 #gmail-controls .button-row { flex-wrap: wrap; gap: .35rem; }
 #gmail-account { overflow-wrap: anywhere; }
+
+#effort-form[hidden] { display: none; }

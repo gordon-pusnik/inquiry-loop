@@ -173,6 +173,9 @@ class LocalChatModel:
                  if allow_tools else {})
         options = {"timeout": retry_timeout} if retry_timeout is not None else {}
         template = {"enable_thinking": self.enable_thinking and output_limit is None}
+        if self.prefix == "MOE" and getattr(self, "reasoning_efforts", None):
+            effort = self.reasoning_effort if output_limit is None else "off"
+            template = {"reasoning_effort": effort, "enable_thinking": effort != "off"}
         if template["enable_thinking"] and getattr(self, "thinking_budget", None):
             template["thinking_budget"] = self.thinking_budget
         response = _request(lambda: self.client.chat.completions.create(

@@ -16,7 +16,6 @@ from inquiry_loop.actions import (
     _research_settings, _research_workflow, _run_chat, _snapshot_root, _switch_model, model_entries,
     local_model_path, numbered_model, preview_model_deletion,
 )
-from inquiry_loop.backends.openai_responses_eng import REASONING_EFFORTS
 from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.cancellation import RequestCancelled
 from inquiry_loop.interactive_models import InteractiveModels
@@ -41,7 +40,7 @@ HELP = [
     ("/model delete NUMBER", "Preview and delete a cached MLX or GGUF model"),
     ("/model delete retry", "Finish the previous partial deletion"),
     ("/model unload", "Close the resident local model"),
-    ("/effort [low|medium|high|max]", "Read or set reasoning effort"),
+    ("/effort [level]", "OpenAI low|medium|high|max, Qwen4 off|low|high|xhigh"),
     ("/search [--mlx|--gguf] TERM", "Find Hugging Face models"),
     ("/download OWNER/REPO [FILENAME]", "Download to the local cache"),
     ("/status", "View model, mode and development tools"),
@@ -161,6 +160,7 @@ class Controller:
                 "revision": revision.name if revision else None, "host": self.host,
                 "accepts_images": accepts_images(model) if model is not None else None,
                 "workspace": str(self.workspace) if self.workspace else None,
+                "effort_options": list(self.models.effort_options),
                 "effort": getattr(model, "reasoning_effort", None), "evidence": self.evidence,
                 "session": runner.sid if runner else None, "tracing": self.db is not None,
                 "sessions": self.store.list_sessions() if self.store is not None else [],
@@ -476,10 +476,10 @@ class Controller:
                 _switch_model(self.models, args, self.listed_models, check_path=self._check_model_path,
                               strata_options=self.strata_options, moe_options=self.moe_options)
             self.volatile = []
-        elif command == "/effort":
+        elif command in ("/effort", "/reasoning"):
             if args:
-                if len(args) != 1 or args[0] not in REASONING_EFFORTS:
-                    raise ValueError("Usage: /effort [low|medium|high|max]")
+                if len(args) != 1:
+                    raise ValueError("Usage: /effort [level]")
                 self.models.set_reasoning_effort(args[0])
         elif command in {"/search", "/download"}:
             downloaded = _hub_models().run_model_command(

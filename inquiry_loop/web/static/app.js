@@ -460,7 +460,15 @@ function render(state, preserveThread = false) {
   get("evidence").value = state.evidence.evidence_check;
   get("cutoff").value = String(state.evidence.supported_cutoff ?? 0.60);
   get("cutoff-label").hidden = get("evidence").value !== "enforce";
-  if (state.effort) get("effort").value = state.effort;
+  const levels = state.effort_options || [];
+  const effortSelect = get("effort");
+  get("effort-form").hidden = !levels.length;
+  if (effortSelect.dataset.levels !== levels.join(",") || effortSelect.dataset.active !== state.effort) {
+    effortSelect.replaceChildren(...levels.map(level => new Option(level, level)));
+    effortSelect.dataset.levels = levels.join(",");
+    effortSelect.dataset.active = state.effort || "";
+    effortSelect.value = state.effort || "";
+  }
   renderSessions(state.sessions);
   if (!preserveThread) {
     const key = JSON.stringify([state.backend, state.model, state.mode, state.session]);

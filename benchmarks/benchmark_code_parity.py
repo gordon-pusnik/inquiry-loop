@@ -58,7 +58,8 @@ def run_case(model, name):
         for key in ("prompt_tokens", "completion_tokens"):
             counts = [a.get(key) for a in metrics.attempts]
             totals[key] = sum(counts) if counts and None not in counts else None
-        return dict(case=name, status=status, exact_edit=correct, calls=metrics.calls,
+        return dict(case=name, status=status, effort=getattr(model, "reasoning_effort", None),
+                    reasoning_tokens=sum(a.get("reasoning_tokens") or 0 for a in metrics.attempts), exact_edit=correct, calls=metrics.calls,
                     tool_errors=errors, repeats=len(calls)-len(set(calls)),
                     seconds=round(time.monotonic()-start, 2), **totals)
 
@@ -68,7 +69,12 @@ def main():
     parser.add_argument("backend", choices=MODELS)
     parser.add_argument("--thinking", action="store_true")
     parser.add_argument("--extended", action="store_true")
+    parser.add_argument("--effort", choices=("off", "low", "high", "xhigh"))
     args = parser.parse_args()
+    if args.effort:
+        if args.backend != "qwen4":
+            parser.error("--effort only applies to Qwen4")
+        os.environ["MOE_QWEN4_REASONING"] = args.effort
     if args.extended:
         CASES.update({
             "pagination": (

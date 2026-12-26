@@ -23,7 +23,6 @@ from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.dashboard import snapshot
 from inquiry_loop.development import add_development_options, configured_image, development_status
 from inquiry_loop import monitor
-from inquiry_loop.backends.openai_responses_eng import REASONING_EFFORTS
 from inquiry_loop.backends.stub_eng import StubModel
 from inquiry_loop.interactive_models import InteractiveModels, close_model
 from inquiry_loop.request_metrics import RequestMetrics
@@ -91,8 +90,8 @@ def _print_model_status(models, mode, research_settings, runner=None, dev_image=
 
 
 def _print_reasoning_effort(models):
-    effort = getattr(models.model, 'reasoning_effort', None) if models.backend == 'openai' else None
-    print(f"Reasoning effort: {effort if effort in REASONING_EFFORTS else 'unavailable'}")
+    effort = getattr(models.model, 'reasoning_effort', None) if models.effort_options else None
+    print(f"Reasoning effort: {effort if effort in models.effort_options else 'unavailable'}")
 
 
 def _list_models(arguments, *, strata_base_url=None, moe_base_url=None):
@@ -261,7 +260,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         print('/model delete NUMBER: preview and delete a cached MLX or GGUF model')
                         print('/model delete retry: finish the previous partial deletion')
                         print('/model unload: close the resident local model')
-                        print('/effort [low|medium|high|max]: show or set the active OpenAI reasoning effort')
+                        print('/effort [level]: OpenAI low|medium|high|max, Qwen4 off|low|high|xhigh')
                         print('/tool_calls on|off: show or hide tool activity in the terminal')
                         print('/search [--mlx|--gguf] TERM: find local models on Hugging Face')
                         print('/download OWNER/REPO [FILENAME]: cache a Hugging Face model or file')
@@ -309,10 +308,10 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         _print_model_status(models, mode, research_settings, runner, dev_image)
                         print(skills.status(mode))
                         continue
-                    if command == '/effort':
+                    if command in ('/effort', '/reasoning'):
                         if arguments:
-                            if len(arguments) != 1 or arguments[0] not in REASONING_EFFORTS:
-                                raise ValueError('Usage: /effort [low|medium|high|max]')
+                            if len(arguments) != 1:
+                                raise ValueError('Usage: /effort [level]')
                             models.set_reasoning_effort(arguments[0])
                         _print_reasoning_effort(models)
                         continue

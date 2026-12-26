@@ -843,3 +843,7 @@ Packages use UTF-8 text, up to 512 KiB total, 128 entries and ten levels. The de
 The CLI and web agent can use `list_tree` for a recursive inventory. Paths are relative to the requested folder. The tool skips symlinks, protected metadata, virtual environments, node_modules, Python caches and .DS_Store. It limits output to 400 entries, 12,000 path characters, eight levels and 4,096 scanned names. Check the skipped count and truncation flag. For a partial tree, request a narrower folder. File presence alone does not establish functionality.
 
 For explicit completeness questions such as “Is the go folder learning path complete?”, Code can automatically inventory the named folder, read up to 12,000 characters of README.md, and sample up to 2,000 characters each from one source file and one test. Similar filenames are review hints only. These reads do not execute code.
+
+### Qwen4 reasoning
+
+Select Qwen4 on MoE and use `/effort off`, `/effort low`, `/effort high` or `/effort xhigh`. The alias `/reasoning` also works. The web and Tauri clients use the same Reasoning effort control. The selection is remembered per model until the client exits. Set `MOE_QWEN4_REASONING=low` in the client .env to change the initial level from off. Reasoning shares the output budget. Explicitly short helper requests and recovery calls run with reasoning off. Older gateways must be updated for this setting.

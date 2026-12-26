@@ -139,3 +139,7 @@ One run per configuration across the attribute and Unicode cases, with the updat
 | Gemma, thinking on | 2/2 | 8 | 0 | 0 | 12,630 | 1,038 | 61.93 |
 
 Gemma without thinking reached the tool error limit on the Unicode case. The same case passed with thinking enabled. Both Gemma runs used the corrected template. We did not isolate the effect of removing the extra instructions. The initial Qwen4 startup rejections were excluded and both cases rerun after readiness. Gemma with thinking ran warm. Model switches, cache state and different tokenizers limit direct comparisons.
+
+### Qwen4 effort comparison
+
+Run `python3 -m benchmarks.benchmark_code_parity qwen4 --extended --effort low` and repeat with off, high and xhigh. Use a loaded worker. The reasoning count includes reported tokens across attempts. Failed requests can lack usage.

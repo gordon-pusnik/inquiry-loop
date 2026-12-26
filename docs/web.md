@@ -302,3 +302,7 @@ In **Code** with a workspace, expand the skills panel and choose **Manage skills
 Open **Review pending skill change** to inspect the destination and diff. **Test examples** checks a matching request and a near miss with the selected model. It sends the examples and description to that model and runs no returned tools. Check the results in activity, reopen the preview and choose **Apply change** or **Discard**. A new preview replaces the pending one across connected tabs.
 
 The same menu supports import, export, update, disable, enable and removal. Folder paths refer to the server workspace. To import a registered external skill, enter `@KEY` using its exact key from `/skills`. Export to a new folder under an existing directory. Only managed copies can be changed. Removal archives the copy and leaves the original alone. See [CLI commands, package limits and approval behavior](cli.md#creating-and-managing-skills).
+
+### Qwen4 effort
+
+Choose the MoE Qwen4 model, select off, low, high or xhigh in Reasoning effort and click Set effort. The same control appears in the desktop app. Use /effort to view the setting. A remote desktop needs both an updated client checkout and an updated gateway.

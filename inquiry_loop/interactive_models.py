@@ -37,18 +37,28 @@ class InteractiveModels:
         backend, overrides = key
         self._loaded[key] = self._create_model(backend, **dict(overrides))
 
+    @property
+    def effort_options(self):
+        if self.backend == "openai":
+            return REASONING_EFFORTS if getattr(self.model, "reasoning_effort", None) in REASONING_EFFORTS else ()
+        choices = getattr(self.model, "reasoning_efforts", ()) if self.backend == "moe" else ()
+        return choices if isinstance(choices, (tuple, list)) else ()
+
     def set_reasoning_effort(self, effort):
         model = self.model
-        if self.backend != "openai" or getattr(model, "reasoning_effort", None) not in REASONING_EFFORTS:
+        if not self.effort_options:
             raise ValueError("Reasoning effort is unavailable for the active model.")
+        if effort not in self.effort_options:
+            raise ValueError("Usage: /effort [" + "|".join(self.effort_options) + "]")
         model.reasoning_effort = effort
-        self._reasoning_efforts[model.model] = effort
+        self._reasoning_efforts[self.backend, model.model] = effort
 
     def _activate(self, key):
         model = self._loaded[key]
-        if key[0] == "openai" and getattr(model, "reasoning_effort", None) in REASONING_EFFORTS:
-            model.reasoning_effort = self._reasoning_efforts.get(model.model, model.reasoning_effort)
         self._active = key
+        saved = self._reasoning_efforts.get((key[0], getattr(model, "model", None)))
+        if saved in self.effort_options:
+            model.reasoning_effort = saved
 
     def _unload(self, key):
         if self._active == key:
