@@ -1,5 +1,6 @@
 """Read a bounded skill definition without following links or running helpers."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import os
@@ -31,13 +32,35 @@ def open_directory(path):
         raise
 
 
-def _read(directory, name, limit, *, raw=False):
-    fd = open_directory(directory)
+@contextmanager
+def directory_handle(path, *, rename_parent=False):
+    if os.name == "nt":
+        from inquiry_loop.windows_workspace import pin
+        with pin(path, rename_parent=rename_parent) as folder:
+            yield folder
+        return
+    fd = open_directory(path)
     try:
-        file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        yield fd
     finally:
         os.close(fd)
+
+
+@contextmanager
+def read_stream(directory, name):
+    if os.name == "nt":
+        from inquiry_loop.windows_workspace import regular
+        with regular(Path(directory).absolute() / name) as stream:
+            yield stream
+        return
+    with directory_handle(directory) as fd:
+        file_fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
     with os.fdopen(file_fd, "rb") as stream:
+        yield stream
+
+
+def _read(directory, name, limit, *, raw=False):
+    with read_stream(directory, name) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError(f"{name} must be a regular file without links")

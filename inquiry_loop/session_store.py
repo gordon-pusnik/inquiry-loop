@@ -95,17 +95,20 @@ class SessionStore:
         if self.path is None:
             yield
             return
-        try:
-            import fcntl
-        except ImportError as exc:
-            raise RuntimeError('Persistent sessions require POSIX file locks on this platform; use --no-trace.') from exc
         lock_dir = self.path.with_name(self.path.name + '.locks')
         lock_dir.mkdir(mode=0o700, exist_ok=True)
         fd = os.open(lock_dir / (sid + '.lock'), os.O_CREAT | os.O_RDWR, 0o600)
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError as exc:
+                if os.name == 'nt':
+                    import msvcrt
+                    # A fresh descriptor starts at zero. Windows permits locking
+                    # beyond EOF, so even an empty lock file needs no writes.
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except (BlockingIOError, PermissionError) as exc:
                 raise ValueError('This session is running in another process; wait or use /new.') from exc
             yield
         finally:

@@ -9,6 +9,7 @@ import hmac
 from html import escape
 from ipaddress import ip_address, ip_network
 import json
+import os
 from pathlib import Path
 import secrets
 import shlex
@@ -177,7 +178,14 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
     origins = {f"{name}:{port}": f"http://{name}{port_suffix}" for name in allowed_names}
     if port == 80:
         origins.update({name: f"http://{name}" for name in allowed_names})
-    workspace = Path(workspace).expanduser().resolve(strict=True) if workspace is not None else None
+    if workspace is not None:
+        workspace = Path(workspace).expanduser()
+        if os.name == "nt":
+            from inquiry_loop.windows_workspace import pin
+            with pin(workspace) as selected:
+                workspace = selected
+        else:
+            workspace = workspace.resolve(strict=True)
     if workspace is not None and not workspace.is_dir():
         raise ValueError("Workspace must be a directory.")
     if dev_image and workspace is None:

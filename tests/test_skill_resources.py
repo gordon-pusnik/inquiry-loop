@@ -46,7 +46,7 @@ class ResourceTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name).resolve()
-        self.enterContext(patch.dict(os.environ, HOME=str(self.root), INQUIRY_SKILL_PATH=""))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.root), USERPROFILE=str(self.root), INQUIRY_SKILL_PATH=""))
         self.skill = self.root / ".inquiry-loop/skills/sample"
         self.project = self.root / "project"
         self.project.mkdir()

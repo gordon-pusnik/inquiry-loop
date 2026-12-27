@@ -1,4 +1,5 @@
 """Request-scoped, revision-checked line edits for Code mode."""
+from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path
@@ -57,10 +58,32 @@ def _covered(ranges, start, end):
     return False
 
 
+@contextmanager
+def edit_stream(root, relative):
+    if os.name == "nt":
+        from inquiry_loop.windows_workspace import regular
+        with regular(root / relative, writable=True) as stream:
+            yield stream, lambda: os.fstat(stream.fileno())
+        return
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(root, flags)
+    try:
+        for part in relative.parts[:-1]:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        fd = os.open(relative.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "r+b") as file:
+            yield file, lambda: os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+    finally:
+        os.close(parent)
+
+
 class LineEditor:
-    def __init__(self, root, db=None, *, reader=None, development=None):
-        self.root = Path(root).resolve()
+    def __init__(self, root, db=None, *, reader=None, development=None, revisions=None):
+        self.root = Path(root).absolute() if os.name == "nt" else Path(root).resolve()
         self.database = database_path(db)
+        self.revisions = revisions
         self.pages = {}
         self.last_edit = {}
         self.reader = reader
@@ -68,7 +91,7 @@ class LineEditor:
 
     def bind(self, tools):
         editor = LineEditor(self.root, self.database, reader=self.reader or tools["read_file"],
-                            development=self.development)
+                            development=self.development, revisions=self.revisions)
 
         def read(path, *args, **options):
             result = editor.reader(path, *args, **options)
@@ -79,7 +102,7 @@ class LineEditor:
         return {**tools, "read_file": read, "edit_lines": editor}
 
     def observe(self, result):
-        path = Path(result["path"]).resolve()
+        path = Path(result["path"]).absolute() if os.name == "nt" else Path(result["path"]).resolve()
         stamp = result["revision"]
         if path not in self.pages or self.pages[path][0] != stamp:
             self.pages[path] = (stamp, [])
@@ -89,7 +112,7 @@ class LineEditor:
     def __call__(self, path, content, start_line=None, end_line=None, operation="replace"):
         check_write_content(content)
         relative = Path(path)
-        if not relative.parts or relative.is_absolute() or ".." in relative.parts or protected(relative.parts):
+        if not relative.parts or relative.anchor or ".." in relative.parts or protected(relative.parts):
             raise EditRejected("Use a non-reserved workspace-relative file path.")
         target = self.root / relative
         if self.database and session_file(Path(str(target).casefold()), Path(str(self.database).casefold())):
@@ -97,42 +120,35 @@ class LineEditor:
         if target not in self.pages:
             raise EditRejected("Read the file with read_file in this request before editing lines.")
         stamp, ranges = self.pages[target]
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        parent = os.open(self.root, flags)
-        try:
-            for part in relative.parts[:-1]:
-                child = os.open(part, flags, dir_fd=parent)
-                os.close(parent)
-                parent = child
-            fd = os.open(relative.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            with os.fdopen(fd, "r+b") as file:
-                info = os.fstat(fd)
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise EditRejected("Line edits require a regular file without links.")
-                if revision(info) != stamp:
-                    raise EditRejected("File changed since read_file. Read it again before editing.")
-                key = (operation, start_line, end_line, hashlib.sha256(content.encode()).digest()) if isinstance(content, str) else None
-                if self.last_edit.get(target) == (stamp, key):
-                    raise EditRejected("This line edit already succeeded. Do not repeat it.")
-                original = file.read().decode("utf-8")
-                updated, first, removed, added = _edit(
-                    original, ranges, operation, start_line, end_line, content,
-                    markdown=target.suffix.lower() in {".md", ".markdown"},
-                )
-                if updated == original:
-                    raise EditRejected("No edit made. Replacement is identical to the current lines.")
-                data = updated.encode("utf-8")
-                if (revision(os.fstat(fd)) != stamp or
-                        revision(os.stat(relative.name, dir_fd=parent, follow_symlinks=False)) != stamp):
-                    raise EditRejected("File changed during the edit. Read it again.")
-                file.seek(0)
-                file.write(data)
-                file.truncate()
-                file.flush()
-                self.last_edit[target] = (revision(os.fstat(fd)), key)
-        finally:
-            os.close(parent)
+        with edit_stream(self.root, relative) as (file, current):
+            fd = file.fileno()
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise EditRejected("Line edits require a regular file without links.")
+            if revision(info) != stamp:
+                raise EditRejected("File changed since read_file. Read it again before editing.")
+            key = (operation, start_line, end_line, hashlib.sha256(content.encode()).digest()) if isinstance(content, str) else None
+            if self.last_edit.get(target) == (stamp, key):
+                raise EditRejected("This line edit already succeeded. Do not repeat it.")
+            original = file.read().decode("utf-8")
+            updated, first, removed, added = _edit(
+                original, ranges, operation, start_line, end_line, content,
+                markdown=target.suffix.lower() in {".md", ".markdown"},
+            )
+            if updated == original:
+                raise EditRejected("No edit made. Replacement is identical to the current lines.")
+            data = updated.encode("utf-8")
+            if (revision(os.fstat(fd)) != stamp or
+                    revision(current()) != stamp):
+                raise EditRejected("File changed during the edit. Read it again.")
+            file.seek(0)
+            file.write(data)
+            file.truncate()
+            file.flush()
+            self.last_edit[target] = (revision(os.fstat(fd)), key)
         del self.pages[target]
+        if self.revisions is not None:
+            self.revisions.pop(target, None)
         if self.development is not None:
             self.development.dirty = True
         return {"path": str(target), "start_line": first, "lines_removed": removed,

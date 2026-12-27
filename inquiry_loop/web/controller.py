@@ -66,7 +66,7 @@ class Controller:
         self.db = db
         self.workspace = workspace
         self.connectors = connectors if connectors is not None else configured_registry()
-        self.skills = ManualSkills(None if paths.WINDOWS else workspace)
+        self.skills = ManualSkills(workspace)
         self.backend = backend
         self.options = {"model": model, "model_path": model_path, "base_url": base_url}
         endpoint_options = {key: value for key, value in self.options.items()
@@ -422,8 +422,6 @@ class Controller:
             self._request(text, emit, cancellation, image)
             return
         command, *args = shlex.split(text)
-        if paths.WINDOWS and command in {"/code", "/skill", "/skills"}:
-            raise ValueError("Code and skills are unavailable in the Windows preview. Use /chat.")
         if command == "/connectors":
             if args == ["gmail", "connect"]:
                 emit("notice", {"message": "Complete Gmail sign-in in the system browser on this Mac."})
@@ -431,7 +429,7 @@ class Controller:
         elif command in ("/skills", "/skill"):
             emit("notice", {"message": self.skills.command(command, args, self.mode, model=self.models.model)})
         elif command in {"/quit", "/exit", "quit", "exit"} and not args:
-            self.skills = ManualSkills(None if paths.WINDOWS else self.workspace)
+            self.skills = ManualSkills(self.workspace)
             self.models.close()
             self.runners.clear()
             self.listed_models = []
@@ -452,7 +450,7 @@ class Controller:
             if command == "/new":
                 self.skills.new_conversation(self.mode)
                 self.runners.clear()
-                self.mode = "chat" if paths.WINDOWS else "code"
+                self.mode = "chat" if paths.WINDOWS and not self.workspace else "code"
             else:
                 self.mode = command[1:]
             self.volatile = []

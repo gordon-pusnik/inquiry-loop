@@ -33,8 +33,7 @@ def main(*, desktop=False):
     args = parser.parse_args()
     args.llm = startup_backend(parser, args.llm)
     if paths.WINDOWS:
-        # Windows file locking and workspace tools are not available in M1.
-        args.no_trace = True
+        # Docker workspace tools remain disabled in the Windows preview.
         args.dev_image = ""
     if desktop:
         args.lan_host = None

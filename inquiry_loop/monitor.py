@@ -1,7 +1,7 @@
-"""Read-only, on-demand snapshots over per-user Unix sockets. No inference or session database."""
+"""Read-only, on-demand snapshots over per-user sockets or Windows named pipes."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import json
 import os
 from pathlib import Path
@@ -24,7 +24,8 @@ AF_UNIX = getattr(sockets, "AF_UNIX", None)
 
 def directory():
     if paths.WINDOWS:
-        raise OSError("Local socket monitoring is unavailable on Windows.")
+        from inquiry_loop import windows_monitor
+        return windows_monitor.directory()
     # Short enough for macOS sockaddr_un even with long login names.
     path = Path("/tmp") / f"inquiry-loop-{os.getuid()}"
     path.mkdir(mode=0o700, exist_ok=True)
@@ -37,8 +38,20 @@ def directory():
 @contextmanager
 def publish(source, collect):
     """Serve one snapshot per connection. No polling or model access without a reader."""
+    def payload():
+        try:
+            return json.dumps(collect(), allow_nan=False).encode()
+        except Exception:
+            return b'{"unavailable":true}'
+
     if paths.WINDOWS:
-        yield
+        with ExitStack() as stack:
+            try:
+                from inquiry_loop import windows_monitor
+                stack.enter_context(windows_monitor.publish(directory(), source, payload))
+            except (OSError, RuntimeError, ImportError):
+                pass
+            yield
         return
     stop = Event()
     listener = None
@@ -56,13 +69,8 @@ def publish(source, collect):
                 if stop.is_set():
                     return
                 try:
-                    data = collect()
-                    payload = json.dumps(data, allow_nan=False).encode()
-                except Exception:
-                    payload = b'{"unavailable":true}'
-                try:
                     client.settimeout(1)
-                    client.sendall(payload)
+                    client.sendall(payload())
                 except OSError:
                     pass
 
@@ -93,28 +101,34 @@ def publish(source, collect):
 def read_instance(path):
     pid, source, _ = path.stem.split("-", 2)
     try:
-        with socket(AF_UNIX) as client:
-            client.settimeout(6)
-            client.connect(str(path))
-            with client.makefile("rb") as stream:
-                data = json.loads(stream.read(65536))
+        if paths.WINDOWS:
+            from inquiry_loop import windows_monitor
+            data = json.loads(windows_monitor.read(path))
+        else:
+            with socket(AF_UNIX) as client:
+                client.settimeout(6)
+                client.connect(str(path))
+                with client.makefile("rb") as stream:
+                    data = json.loads(stream.read(65536))
         if not isinstance(data, dict):
             raise ValueError
     except (FileNotFoundError, ConnectionRefusedError):
         return None  # A process exited between polls or left a stale socket.
-    except (OSError, ValueError):
+    except (OSError, ValueError, EOFError):
         data = {"unavailable": True}
     return {**data, "pid": int(pid), "source": source}
 
 
 def discover(pid=None):
-    paths = sorted(path for path in directory().glob("*.sock")
-                   if re.fullmatch(r"[0-9]{1,10}-(cli|web)-[a-f0-9]{8}\.sock", path.name)
-                   and (pid is None or path.name.startswith(f"{pid}-")))
-    if not paths:
+    suffix = r"[a-f0-9]{32}\.pipe" if paths.WINDOWS else r"[a-f0-9]{8}\.sock"
+    pattern = re.compile(r"[0-9]{1,10}-(cli|web)-" + suffix)
+    instances = sorted(path for path in directory().iterdir()
+                       if pattern.fullmatch(path.name)
+                       and (pid is None or path.name.startswith(f"{pid}-")))
+    if not instances:
         return []
     with ThreadPoolExecutor(max_workers=8) as readers:
-        return [item for item in readers.map(read_instance, paths) if item]
+        return [item for item in readers.map(read_instance, instances) if item]
 
 
 def number(value):
@@ -225,8 +239,26 @@ def panel(item, width):
 @contextmanager
 def keyboard():
     """Keep Ctrl+C enabled and restore the user's terminal settings on exit."""
-    if not sys.stdin.isatty():
+    if sys.stdin is None or not sys.stdin.isatty():
         yield None
+        return
+    if paths.WINDOWS:
+        import msvcrt
+
+        def read_windows():
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                if msvcrt.kbhit():
+                    key = msvcrt.getwch()
+                    if key in ("\x00", "\xe0"):
+                        msvcrt.getwch()  # Discard the scan code for special keys.
+                        continue
+                    if key == "\x03":
+                        raise KeyboardInterrupt
+                    return key.encode("utf-8", "replace")
+                time.sleep(0.05)
+
+        yield read_windows
         return
     import select
     import termios
@@ -294,6 +326,32 @@ def watch_instances(poll, read):
         refresh = key == b"r" or (not paused and key in (None, b" "))
 
 
+@contextmanager
+def screen():
+    """Enable Windows virtual terminal processing for the alternate screen."""
+    restore = None
+    if paths.WINDOWS and sys.stdout is sys.__stdout__:
+        import ctypes
+        import msvcrt
+
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(sys.stdout.fileno()))
+        mode = ctypes.c_ulong()
+        console = ctypes.windll.kernel32
+        if console.GetConsoleMode(handle, ctypes.byref(mode)) and not mode.value & 4:
+            if not console.SetConsoleMode(handle, mode.value | 4):
+                raise OSError("Virtual terminal output unavailable. Use --once or --json.")
+            restore = mode.value
+    try:
+        print("\033[?1049h\033[?25l", end="", flush=True)
+        yield
+    finally:
+        try:
+            print("\033[?25h\033[?1049l", end="", flush=True)
+        finally:
+            if restore is not None:
+                console.SetConsoleMode(handle, restore)
+
+
 def main(argv):
     parser = argparse.ArgumentParser(prog="agent.py --dashboard", description="Watch local Inquiry Loop instances or a shared inference server.")
     target = parser.add_mutually_exclusive_group()
@@ -308,8 +366,7 @@ def main(argv):
     watch = sys.stdout.isatty() and not (args.once or args.json)
     try:
         if watch:
-            print("\033[?1049h\033[?25l", end="", flush=True)
-            with keyboard() as read:
+            with screen(), keyboard() as read:
                 watch_instances(lambda: collect(args), read)
         else:
             items = collect(args)
@@ -329,6 +386,3 @@ def main(argv):
         return 0
     except OSError as exc:
         parser.error(str(exc))
-    finally:
-        if watch:
-            print("\033[?25h\033[?1049l", end="", flush=True)

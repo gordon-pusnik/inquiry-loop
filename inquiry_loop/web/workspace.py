@@ -1,5 +1,6 @@
 """Filesystem and command tools for a browser-selected local workspace."""
 
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import re
@@ -19,7 +20,7 @@ _GIT_LOG_FORMAT = re.compile(r"(?:[^%]|%(?:[%HhTtPpsbBnf]|[ac][nNeEdDrRtTiIs]))*
 
 def run_development_agent(request, model, *, root, image, db=None, context=None, **options):
     context = context if context is not None else RunContext()
-    root = root.resolve()
+    root = root.absolute() if os.name == "nt" else root.resolve()
     database = database_path(db)
     development = DevelopmentRunner(
         root, image, check_cancelled=context.check_cancelled,
@@ -45,10 +46,21 @@ def run_development_agent(request, model, *, root, image, db=None, context=None,
 
 
 def workspace_tools(root, *, db=None):
-    root = root.resolve()
+    root = root.absolute() if os.name == "nt" else root.resolve()
     database = database_path(db)
 
+    revisions = {}
+
     def path_in_workspace(value):
+        if os.name == "nt":
+            from inquiry_loop.windows_workspace import relative_path
+            relative = relative_path(root, value)
+            if protected(relative.parts):
+                raise ValueError("Path is reserved for service configuration or metadata.")
+            target = root / relative
+            if session_file(target, database):
+                raise ValueError("Path is reserved for session storage.")
+            return target
         path = root / value
         resolved = path.resolve()
         if not resolved.is_relative_to(root):
@@ -61,6 +73,28 @@ def workspace_tools(root, *, db=None):
 
     def invoke(tool, path=".", **kwargs):
         target = path_in_workspace(path)
+        if os.name == "nt":
+            from inquiry_loop.windows_workspace import WorkspaceLinkError, pin, regular, write_file
+            if tool == "list_dir":
+                with pin(target):
+                    listing = agent.TOOLS["list_dir"](str(target))
+                    return {"path": str(target), "entries": [
+                        name for name in listing["entries"]
+                        if not protected((name,)) and not session_file(target / name, database)]}
+            if target == root:
+                raise ValueError("Expected a regular workspace file.")
+            if tool == "write_file":
+                result = write_file(target, expected=revisions.get(target), **kwargs)
+                revisions.pop(target, None)
+                return result
+            try:
+                with regular(target):
+                    result = agent.TOOLS[tool](str(target), **kwargs)
+                    if tool == "read_file":
+                        revisions[target] = result["revision"]
+                    return result
+            except WorkspaceLinkError as exc:
+                raise ValueError(str(exc)) from exc
         if tool == "list_dir":
             return {"path": str(target), "entries": sorted(
                 name for name in os.listdir(target) if not protected((name,)))}
@@ -74,8 +108,15 @@ def workspace_tools(root, *, db=None):
                 raise ValueError("This action requires a regular workspace file.")
         return agent.TOOLS[tool](str(target), **kwargs)
 
-    def prepare_shell(command):
-        argv = shlex.split(command)
+    def prepare_shell(command, stack):
+        if os.name == "nt":
+            from inquiry_loop.windows_workspace import pin, regular
+            lexer = shlex.shlex(command, posix=True)
+            lexer.whitespace_split = True
+            lexer.escape = lexer.commenters = ""
+            argv = list(lexer)
+        else:
+            argv = shlex.split(command)
         if not argv:
             raise ValueError("Enter a supported command.")
         name, *args = argv
@@ -88,6 +129,14 @@ def workspace_tools(root, *, db=None):
         environment = {"PATH": os.defpath, "LANG": "en_US.UTF-8"}
         if name == "git":
             git_dir = root / ".git"
+            if os.name == "nt":
+                environment["SystemRoot"] = os.environ["SystemRoot"]
+                environment["PATH"] = os.path.join(environment["SystemRoot"], "System32")
+                try:
+                    stack.enter_context(pin(git_dir))
+                    stack.enter_context(regular(git_dir / "config"))
+                except OSError as exc:
+                    raise ValueError("Select the root of a standalone Git repository.") from exc
             if not git_dir.is_dir() or git_dir.is_symlink() or (git_dir / "config").is_symlink():
                 raise ValueError("Select the root of a local Git repository.")
             if not args or args[0] not in {"status", "log", "diff", "show"}:
@@ -107,6 +156,7 @@ def workspace_tools(root, *, db=None):
                 return value in allowed or re.fullmatch(r"-[1-9][0-9]?|[0-9a-f]{4,40}|HEAD[~^]?[0-9]*", value)
 
             paths = []
+            directory_diff = False
             if operation == "diff":
                 if "--" in flags:
                     split = flags.index("--")
@@ -120,7 +170,19 @@ def workspace_tools(root, *, db=None):
                 for path in paths:
                     if not path or ".." in Path(path).parts:
                         raise ValueError("Use literal paths inside the workspace.")
-                    path_in_workspace(path)
+                    target = path_in_workspace(path)
+                    if os.name == "nt":
+                        try:
+                            stack.enter_context(pin(target.parent))
+                            if stat.S_ISDIR(target.lstat().st_mode):
+                                stack.enter_context(pin(target))
+                                directory_diff = True
+                            else:
+                                stack.enter_context(regular(target))
+                        except FileNotFoundError:
+                            pass  # A deleted tracked file is a valid diff target.
+                        except OSError as exc:
+                            raise ValueError("Use literal paths inside the workspace.") from exc
                     # Preserve the file's Git name, even when it is a symlink.
                     relative_paths.append("./" + (root / path).relative_to(root).as_posix())
                 paths = relative_paths
@@ -146,7 +208,36 @@ def workspace_tools(root, *, db=None):
             if operation in {"diff", "show", "log"}:
                 args.extend(["--no-ext-diff", "--no-textconv"])
             if operation == "diff":
+                if os.name == "nt" and (not paths or directory_diff):
+                    # Freeze the list of changed files before requesting a patch.
+                    # A directory pathspec must not bypass per-file protections.
+                    probe = [flag for flag in args if flag not in ("--stat", "--name-only")]
+                    probe.extend(["--name-only", "--no-renames", "-z", "--", *paths])
+                    result = agent.run_shell(shlex.join(["git", *probe]), cwd=root, env=environment)
+                    if result["exit_code"] or result["output_limit_exceeded"] or result["timed_out"]:
+                        raise ValueError("Cannot check this diff safely. Specify a file with git diff -- FILE.")
+                    paths = []
+                    for changed in result["stdout"].split("\0"):
+                        if not changed:
+                            continue
+                        target = path_in_workspace(changed)
+                        try:
+                            stack.enter_context(regular(target))
+                        except FileNotFoundError:
+                            pass
+                        except OSError as exc:
+                            raise ValueError("Git diff requires regular files inside the workspace.") from exc
+                        paths.append("./" + changed)
+                    if not paths:
+                        return None, result
                 args.extend(["--", *paths])
+            elif os.name == "nt" and operation in {"status", "show", "log"}:
+                args.extend(["--", ":(exclude,icase,glob)**/.env", ":(exclude,icase,glob)**/.env.*",
+                             ":(exclude,icase,glob)**/.agent/**"])
+                if database and database.is_relative_to(root):
+                    db_name = database.relative_to(root).as_posix()
+                    args.extend([":(exclude,icase,literal)" + db_name + suffix
+                                 for suffix in ("", "-wal", "-shm", "-journal", ".locks")])
         elif name == "ls":
             args = [arg if arg in {"-l", "-a", "-la", "-al", "-1"}
                     else str(path_in_workspace(arg)) for arg in args]
@@ -166,7 +257,7 @@ def workspace_tools(root, *, db=None):
                 if args and args[0] == "--":
                     args = args[1:]
             paths = [path_in_workspace(arg) for arg in args]
-            if name != "mkdir" and any(not path.is_file() for path in paths):
+            if os.name != "nt" and name != "mkdir" and any(not path.is_file() for path in paths):
                 raise ValueError("Use regular workspace files for this command.")
             args = [*options, *(str(path) for path in paths)]
         elif name not in {"pwd", "echo", "date"} or (args and name != "echo"):
@@ -174,11 +265,19 @@ def workspace_tools(root, *, db=None):
         return shlex.join([name, *args]), environment
 
     def run_shell(command):
-        try:
-            prepared, environment = prepare_shell(command)
-        except ValueError as exc:
-            raise agent.ShellRejected(str(exc)) from exc
-        return agent.run_shell(prepared, cwd=root, env=environment)
+        with ExitStack() as stack:
+            try:
+                prepared, environment = prepare_shell(command, stack)
+                if prepared is None:
+                    return environment
+                if os.name == "nt":
+                    from inquiry_loop.windows_workspace import shell
+                    argv = shlex.split(prepared)
+                    if argv[0] != "git":
+                        return shell(root, argv, tools["list_dir"])
+            except ValueError as exc:
+                raise agent.ShellRejected(str(exc)) from exc
+            return agent.run_shell(prepared, cwd=root, env=environment)
 
     tools = {
         "list_tree": lambda path=".": inventory(root, path, db),
@@ -191,9 +290,9 @@ def workspace_tools(root, *, db=None):
             invoke("search_file", path, query=query, max_results=max_results),
         "write_file": lambda path, content, old_text=None:
             invoke("write_file", path, content=content, old_text=old_text),
-        "delete_file": deletion_tool(root, db),
+        "delete_file": deletion_tool(root, db, revisions=revisions),
         "run_shell": run_shell,
         "search_web": agent.search_web,
     }
-    tools.update(LineEditor(root, db).bind(tools))
+    tools.update(LineEditor(root, db, revisions=revisions).bind(tools))
     return tools

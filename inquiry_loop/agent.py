@@ -7,6 +7,7 @@ import copy
 import inspect
 import json
 import os
+from pathlib import Path
 import re
 import shlex
 import stat
@@ -120,6 +121,34 @@ _ESCAPED_EDIT = ("No edit made. old_text was not found. It matches only after de
                  "copy only the target row and supply only the updated row as content. Preserve unrelated rows.")
 
 
+def replace_text(original, content, old_text):
+    if not isinstance(old_text, str) or not old_text:
+        raise EditRejected("old_text must be a nonempty string.")
+    # read_file presents CRLF as LF. Keep the file's line endings on save.
+    if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
+        old_text = old_text.replace("\r\n", "\n").replace("\n", "\r\n")
+        content = content.replace("\r\n", "\n").replace("\n", "\r\n")
+    start = original.find(old_text)
+    if old_text == content:
+        raise EditRejected("No edit made. content and old_text are identical. Do not repeat this call. "
+                         "Replace only the smallest unique expression with different text. "
+                         "Use literal file characters, not the JSON escapes shown in tool results.")
+    if start < 0:
+        # Diagnose double encoding only. Never rewrite user source by guessing escapes.
+        if "\\" in old_text:
+            try:
+                decoded = json.loads('"' + old_text + '"')
+            except json.JSONDecodeError:
+                decoded = None
+            if decoded and decoded in original.replace("\r\n", "\n"):
+                raise EditRejected(_ESCAPED_EDIT)
+        raise EditRejected("No edit made. old_text was not found. Read the file again and use a shorter "
+                         "unique excerpt with exact whitespace, quotes and Unicode characters.")
+    if original.find(old_text, start + 1) >= 0:
+        raise EditRejected("No edit made. old_text occurs more than once. Include adjacent text to make it unique.")
+    return (original[:start] + content + original[start + len(old_text):]).encode("utf-8")
+
+
 def write_file(path: str, content: str, *, old_text: str | None = None) -> Dict[str, Any]:
     """Save UTF-8 text, or replace one exact match in an existing file."""
     check_write_content(content)
@@ -141,29 +170,7 @@ def write_file(path: str, content: str, *, old_text: str | None = None) -> Dict[
             raise EditRejected("old_text must be a nonempty string.")
         with open(path, "r+b") as f:
             original = f.read().decode("utf-8")
-            # read_file presents CRLF as LF. Keep the file's line endings on save.
-            if "\r\n" in original and "\n" not in original.replace("\r\n", ""):
-                old_text = old_text.replace("\r\n", "\n").replace("\n", "\r\n")
-                content = content.replace("\r\n", "\n").replace("\n", "\r\n")
-            start = original.find(old_text)
-            if old_text == content:
-                raise EditRejected("No edit made. content and old_text are identical. Do not repeat this call. "
-                                 "Replace only the smallest unique expression with different text. "
-                                 "Use literal file characters, not the JSON escapes shown in tool results.")
-            if start < 0:
-                # Diagnose double encoding only. Never rewrite user source by guessing escapes.
-                if "\\" in old_text:
-                    try:
-                        decoded = json.loads('"' + old_text + '"')
-                    except json.JSONDecodeError:
-                        decoded = None
-                    if decoded and decoded in original.replace("\r\n", "\n"):
-                        raise EditRejected(_ESCAPED_EDIT)
-                raise EditRejected("No edit made. old_text was not found. Read the file again and use a shorter "
-                                 "unique excerpt with exact whitespace, quotes and Unicode characters.")
-            if original.find(old_text, start + 1) >= 0:
-                raise EditRejected("No edit made. old_text occurs more than once. Include adjacent text to make it unique.")
-            data = (original[:start] + content + original[start + len(old_text):]).encode("utf-8")
+            data = replace_text(original, content, old_text)
             f.seek(0)
             f.write(data)
             f.truncate()
@@ -273,6 +280,13 @@ def run_shell(command: str, *, cwd=None, env=None) -> Dict[str, Any]:
         return {"executed": False, "error": "Shell pipelines, chaining, and redirection are unsupported. Use read_file with offset/limit and next_offset to page through files; use search_file to locate code.", "retryable": False}
     if first_word == "git":
         argv.insert(1, "--no-pager")
+        if os.name == "nt":
+            # Never let Windows search the selected workspace for git.exe.
+            candidates = (Path(part) / "git.exe" for part in os.get_exec_path() if os.path.isabs(part))
+            executable = next((path for path in candidates if path.is_file()), None)
+            if not executable or (cwd and Path(executable).resolve().is_relative_to(Path(cwd).resolve())):
+                raise ShellRejected("Install Git for Windows outside the selected workspace.")
+            argv[0] = str(executable)
     # Never interpret model-generated text as shell syntax. Drain both pipes
     # concurrently, retaining bounded previews and stopping excessive output.
     output: Dict[str, str] = {}
@@ -280,6 +294,8 @@ def run_shell(command: str, *, cwd=None, env=None) -> Dict[str, Any]:
     options = {} if cwd is None else {"cwd": cwd}
     if env is not None:
         options["env"] = env
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NO_WINDOW
     with subprocess.Popen(argv, shell=False, stdin=subprocess.DEVNULL, **options,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
         def collect(stream, name: str, limit: int) -> None:
@@ -541,6 +557,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     if type(max_steps) is not int or max_steps < 1:
         raise ValueError("max_steps must be a positive integer")
     context = context if context is not None else RunContext()
+    if tools is None and os.name == "nt":
+        from inquiry_loop.web.workspace import workspace_tools
+        tools = workspace_tools(Path(workspace_root or os.getcwd()), db=workspace_db)
     if tools is None:
         root = workspace_root or os.getcwd()
         tools = {**TOOLS, "edit_lines": LineEditor(root, workspace_db),

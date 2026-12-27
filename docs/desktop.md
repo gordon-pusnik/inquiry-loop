@@ -1,6 +1,6 @@
 # Inquiry Loop desktop
 
-The Rust/Tauri window displays the [web interface](web.md) served by a Python process on this computer. Each launch reserves a loopback port. Closing the window shuts down that server. The desktop uses the checkout's `.env` and, on macOS and Linux, the web session database by default. Use `--no-trace` or a separate `--db PATH` if desired.
+The Rust/Tauri window displays the [web interface](web.md) served by a Python process on this computer. Each launch reserves a loopback port. Closing the window shuts down that server. The desktop uses the checkout's `.env` and the web session database by default. Use `--no-trace` or a separate `--db PATH` if desired.
 
 ## Rust toolchain
 
@@ -10,7 +10,9 @@ The locked dependencies require Rust and Cargo 1.97 or newer. Older Cargo versio
 
 See the [Windows handoff and remaining milestones](windows.md) for native test results and M2 setup.
 
-M1 covers the Start menu launcher, native folder picker, Tauri window, temporary Chat and shutdown. The folder appears in the status panel. Code, skills, Docker tools, local socket monitoring and saved conversations are unavailable on Windows in this preview. Remote inference and other model integrations have separate validation milestones.
+Windows saves conversations in `.agent/web-sessions.sqlite3` in the checkout. Reopen Inquiry Loop with the same folder selection, then select a saved conversation or enter `/resume ID`. If you cancelled the folder picker, cancel it again. Use `--no-trace` for a temporary session. The offline installer option selects the stub model and still saves conversations.
+
+Run `.\desktop\.venv\Scripts\python.exe agent.py --dashboard` from a second PowerShell window in the checkout to [monitor the desktop](windows.md#m2c-results-on-windows-11-x64). It appears as WEB. Choose a local folder at launch and select **Code** to [edit files and use skills](windows.md#m3--local-coding-workspace). Docker tools remain disabled in the Windows preview.
 
 ### Prerequisites
 

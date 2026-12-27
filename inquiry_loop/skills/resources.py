@@ -1,5 +1,6 @@
 """Code-only access to files named by a selected skill."""
 
+import os
 from pathlib import Path
 import re
 
@@ -39,6 +40,10 @@ def _relative(path):
     parts = path.split("/")
     if any(not part or part.startswith(".") for part in parts) or protected(parts):
         raise ValueError("Use a relative skill path without hidden files or traversal.")
+    if os.name == "nt":
+        from inquiry_loop.windows_workspace import check_name
+        for part in parts:
+            check_name(part)
     return Path(*parts)
 
 

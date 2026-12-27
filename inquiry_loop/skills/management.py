@@ -9,7 +9,7 @@ import secrets
 from tempfile import TemporaryDirectory
 
 from inquiry_loop.workspace_files import database_path, protected, session_file
-from .loader import MAX_BYTES, open_directory, read_skill, _read
+from .loader import MAX_BYTES, directory_handle, read_skill, _read
 from .resources import FILE_LIMIT, _relative
 
 
@@ -25,6 +25,9 @@ ACTIONS = {"manage", "import", "update", "export", "disable", "enable", "remove"
 def _name(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", value):
         raise ValueError("Use a skill name up to 64 letters, digits, underscores or hyphens.")
+    if os.name == "nt":
+        from inquiry_loop.windows_workspace import check_name
+        check_name(value)
     return value
 
 
@@ -43,8 +46,7 @@ def _snapshot(folder, db=None, *, managed=False):
 
     def visit(directory):
         nonlocal remaining, entries
-        fd = open_directory(directory)
-        try:
+        with directory_handle(directory) as fd:
             with os.scandir(fd) as children:
                 for item in children:
                     target = directory / item.name
@@ -68,19 +70,26 @@ def _snapshot(folder, db=None, *, managed=False):
                     if remaining < 0:
                         raise ValueError("Skill exceeds the 512 KiB package limit.")
                     files[relative.as_posix()] = data
-        finally:
-            os.close(fd)
 
     visit(folder)
     return files
 
 
-def _write(folder, files):
-    for path, data in files.items():
-        target = folder / _relative(path)
+def _create(target, data):
+    if os.name == "nt":
+        from inquiry_loop.windows_workspace import pin, regular
+        with pin(target.parent, mkdir=True), regular(target, writable=True, new=True) as stream:
+            stream.write(data)
+    else:
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open("xb") as stream:
             stream.write(data)
+
+
+def _write(folder, files):
+    for path, data in files.items():
+        target = folder / _relative(path)
+        _create(target, data)
 
 
 def _validate(files, *, links=True):
@@ -152,25 +161,26 @@ class SkillManager:
         if not self.root:
             return []
         try:
-            fd = open_directory(self.root)
-        except OSError:
+            with directory_handle(self.root) as fd:
+                entries = sorted(os.listdir(fd))
+        except (OSError, ValueError):
             return []
-        try:
-            result = []
-            for entry in sorted(os.listdir(fd)):
-                name = entry.removeprefix(".disabled-")
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
-                    continue
-                if _managed(self.root / entry):
-                    result.append({"name": name, "disabled": entry != name})
-            return result
-        finally:
-            os.close(fd)
+        result = []
+        for entry in entries:
+            name = entry.removeprefix(".disabled-")
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", name):
+                continue
+            if _managed(self.root / entry):
+                result.append({"name": name, "disabled": entry != name})
+        return result
 
     def _folder(self, value):
         path = Path(value)
         if path.is_absolute():
             path = path.relative_to(self.workspace)
+        if os.name == "nt":
+            from inquiry_loop.windows_workspace import relative_path
+            path = relative_path(self.workspace, path)
         if ".." in path.parts or protected(path.parts) or not path.parts:
             raise ValueError("Use a skill folder within the workspace.")
         target = self.workspace / path
@@ -203,7 +213,8 @@ class SkillManager:
         if action in ("import", "create") and os.path.lexists(self.root / (".disabled-" + name)):
             raise ValueError("A disabled copy exists. Enable or update it first.")
         if os.path.lexists(target.parent):
-            os.close(open_directory(target.parent))
+            with directory_handle(target.parent):
+                pass
         token = secrets.token_hex(6)
         lines = [f"{action.capitalize()} {name} → {target}"]
         if action in ("create", "update", "import", "export"):
@@ -243,7 +254,8 @@ class SkillManager:
         if action == "export" and len(params) == 2:
             files = self._source("@" + params[0])
             target = self._folder(params[1])
-            os.close(open_directory(target.parent))
+            with directory_handle(target.parent):
+                pass
             return self._propose(action, _validate(files).name, target, {}, files)
         if ((action in ("remove", "disable", "enable") and len(params) == 1)
                 or (action == "update" and len(params) == 2)):
@@ -261,9 +273,15 @@ class SkillManager:
             raise ValueError("No matching preview. Review the current change before applying it.")
         action, name, target = proposal.action, proposal.name, proposal.target
         if action != "export" and not os.path.lexists(self.root):
-            self.root.mkdir(mode=0o700)
-        fd = open_directory(target.parent)
-        try:
+            with directory_handle(self.workspace):
+                self.root.mkdir(mode=0o700)
+        with directory_handle(target.parent, rename_parent=True) as fd:
+            def move(source, destination):
+                if os.name == "nt":
+                    os.rename(fd / source, fd / destination)
+                else:
+                    os.rename(source, destination, src_dir_fd=fd, dst_dir_fd=fd)
+
             if proposal.before:
                 current, files = self._existing(name)
                 if current != target or files != proposal.before:
@@ -276,7 +294,7 @@ class SkillManager:
                             "remove": f".removed-{name}-{token}"}[action]
                 if os.path.lexists(self.root / new_name):
                     raise ValueError("Destination already exists.")
-                os.rename(target.name, new_name, src_dir_fd=fd, dst_dir_fd=fd)
+                move(target.name, new_name)
             else:
                 # Stage on the same filesystem. Keep the old folder until the replacement is ready.
                 with TemporaryDirectory(dir=target.parent, prefix=".stage-") as scratch:
@@ -284,23 +302,21 @@ class SkillManager:
                     staged.mkdir()
                     _write(staged, proposal.after)
                     if action != "export":
-                        (staged / MARKER).write_text(STAMP, encoding="utf-8")
+                        _create(staged / MARKER, STAMP.encode())
                     read_skill(staged)
                     backup = f".backup-{token}"
                     if action == "update":
                         if os.path.lexists(target.parent / backup):
                             raise ValueError("Backup destination already exists.")
-                        os.rename(target.name, backup, src_dir_fd=fd, dst_dir_fd=fd)
+                        move(target.name, backup)
                     try:
-                        os.rename(staged, target.name, dst_dir_fd=fd)
+                        move(staged, target.name)
                     except BaseException:
                         if action == "update":
-                            os.rename(backup, target.name, src_dir_fd=fd, dst_dir_fd=fd)
+                            move(backup, target.name)
                         raise
                     if action == "update":
-                        os.rename(backup, Path(scratch) / "old", src_dir_fd=fd)
-        finally:
-            os.close(fd)
+                        move(backup, Path(scratch) / "old")
         self.pending = None
         if action in ("update", "disable", "remove"):
             for skill in list(self.registry.entries.values()):

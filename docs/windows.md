@@ -1,6 +1,6 @@
 # Windows desktop handoff
 
-**M1 is complete on Windows 11 x64. Start with M2, remote MoE Chat over SSH.** The Windows user confirmed the source install, both tests, the visible desktop interface and the expected offline Chat reply on December 26, 2026. The M1 baseline is commit `de25868`.
+**M1, M2b, M2c and the M3 live workspace check passed on Windows 11 x64. Live MoE Chat works over SSH. Additional M2a provider checks remain open.** The Windows user confirmed the source install, both tests, the visible desktop interface and the expected offline Chat reply on December 26, 2026. The M1 baseline is commit `de25868`.
 
 The goal is the same workflow as on Fedora, Debian and macOS. The Windows PC owns the workspace, runs the Python backend and displays the Tauri window. The MacBook can serve inference over SSH. Only the inference endpoint needs forwarding. Run Codex directly in the Windows checkout to build and test locally.
 
@@ -9,7 +9,7 @@ The goal is the same workflow as on Fedora, Debian and macOS. The Windows PC own
 - `desktop/install.ps1` builds the Rust window, installs the Python dependencies in `desktop\.venv` and creates a per-user Start menu shortcut.
 - `desktop/launch_windows.py` runs under `pythonw.exe`, opens the native folder picker and starts the shared backend without a console window. Cancel the picker to continue without a folder.
 - `inquiry_loop/desktop.py` reserves a loopback port and starts `desktop/target/release/inquiry-loop-window.exe` when the server is ready. The Tauri window uses WebView2. Closing it shuts down the backend. Launch via the shortcut because the window executable needs the backend port.
-- Chat is temporary. A selected folder appears in the status panel. Code, skills, Docker tools, saved conversations and local session monitoring remain disabled on Windows.
+- M1 used temporary Chat. M2b enables saved conversations by default. M3 enables Code and skills. Docker tools remain disabled.
 
 ### Verified baseline
 
@@ -47,19 +47,61 @@ Startup logs are replaced on each launch at `%LOCALAPPDATA%\Inquiry Loop\desktop
 
 4. Open Inquiry Loop from Start, check `/status` and send a distinctive prompt. Confirm a real response, a matching request on the Mac dashboard and updated readings in the desktop dashboard. Record any failure before changing the shared inference paths.
 
+### M2a results on Windows 11 x64, December 26, 2026
+
+- The installed shortcut launched without the stub override. The folder picker stayed hidden during automated launch. Dismissing it opened the desktop without a workspace. WebView2 requested the page and state. Through that running desktop's HTTP API, Qwen4 on the Mac returned `WINDOWS-LIVE`. The dashboard request count rose from 85 to 86 with 30 prompt tokens and 3 output tokens.
+- A separate web session switched from stub to the active MoE model. Stopping and restarting a temporary loopback relay in front of the SSH tunnel allowed testing recovery without closing SSH. Chat succeeded again in the same session. The offline regression test below simulates a connection error and checks the error event and retry.
+- Stop marked the turn interrupted after the remote call returned. The Mac finished generating and its cancellation counter stayed unchanged. The next prompt succeeded. See [Stop behavior](web.md).
+- The user confirmed a live MoE reply in the Windows desktop Chat window. Visual confirmation of the dashboard and live Strata, OpenAI and Research provider checks remain pending.
+
+Run the simulated connection test from the repository root with `.\desktop\.venv\Scripts\python.exe -m unittest tests.test_moe.MoeTests.test_windows_forwarded_chat_reconnect_and_dashboard`.
+
+### M2b results on Windows 11 x64
+
+The user confirmed that desktop save and resume work as expected. The native process test verified same-session exclusion, independent sessions and lock release after abrupt exit. The simulated window test exercised temporary Chat, saving, restarting, resuming and the original M2b restriction on Code checkpoints. Two real Tauri launches with a temporary database also passed. Through the desktop HTTP API, the Mac received a saved conversation about 17 blue and 6 green folders and answered 23 after resume. A separate code-word recall prompt failed despite the complete restored history appearing in the outgoing request.
+
+Run `.\desktop\.venv\Scripts\python.exe -m unittest tests.test_sessions tests.test_windows_desktop` for offline coverage. Restart any desktop opened before M2b. Its temporary history cannot be recovered after closing. Reopen with the same workspace and use `/sessions` and `/resume ID` for saved conversations.
+
+### M2c results on Windows 11 x64
+
+Restart any CLI, web or desktop process launched before this change. In a second PowerShell window at the repository root, run one of these commands.
+
+```powershell
+# Watch running instances under this Windows account. Desktop appears as WEB.
+.\desktop\.venv\Scripts\python.exe agent.py --dashboard
+
+# Read the Mac engine directly through the tunnel, even with no Windows client open.
+.\desktop\.venv\Scripts\python.exe agent.py --dashboard --engine moe --once
+
+# Run offline transport and terminal tests.
+.\desktop\.venv\Scripts\python.exe -m unittest tests.test_monitor tests.test_terminal_overview
+```
+
+Use Tab or n for the next instance, p for the previous one, Space to pause or resume, r to refresh and q to quit. Use `--json` for a single snapshot or `--pid PID` to select one process.
+
+A separate dashboard process discovered a live Tauri session and an untraced CLI session together. PID filtering returned the saved desktop session prefix. Local and direct MoE queries agreed on Qwen4 and 98 requests. Native tests covered repeated polls, rejection of an incorrect token and cleanup after abrupt process exit. A Windows terminal exercise covered pause, refresh, resume and quit.
+
 ### Implementation and acceptance checks
 
 - **M2a — Inference.** Validate MoE first, then Strata and OpenAI. Test Chat, Research with configured providers, model switching, cancellation, tunnel failure and recovery. Check the existing default selection in `inquiry_loop/startup.py` and the shared backends before adding Windows-specific logic.
-- **M2b — Persistence.** Replace the POSIX-only session lock in `inquiry_loop/session_store.py` with a cross-platform implementation. Verify two processes cannot run the same session concurrently, independent sessions can run, and a crashed process releases its lock. Then remove the forced Windows `no_trace` setting in `inquiry_loop/web/__main__.py` while preserving explicit `--no-trace`. Update the temporary Chat notice and tests.
-- **M2c — Monitoring.** Verify direct engine metrics separately from local session discovery. The latter currently skips publishing in `inquiry_loop/monitor.py` because it uses Unix sockets and user IDs. Add a Windows per-user transport and compatible terminal controls for local monitoring.
+- **M2b — Persistence, complete.** Windows uses a nonblocking byte-range lock per session. POSIX continues to use `flock`. The desktop and web app save sessions by default. Explicit `--no-trace` keeps the conversation temporary. M3 also supports resuming Code sessions with the original workspace selected.
+- **M2c — Monitoring, complete.** Windows uses local named pipes with per-user discovery and native keyboard controls. macOS and Linux retain Unix sockets.
 
 **Exit check:** From Start, send a real prompt to the Mac, watch the request, close the client, reopen it and resume the saved conversation. Confirm an offline launch still works.
 
 ## M3 — Local coding workspace
 
-Port protected reads, inventory, edits, creation, deletion, Git operations, root `AGENTS.md` and skill discovery and management. Start with `workspace_files.py`, `line_edits.py`, `workspace_instructions.py` and `skills/` under `inquiry_loop/`. Account for drive letters, case-insensitive paths, CRLF, Unicode, junctions, symlinks and changes between reading and writing. Retain the existing protections against access outside the selected folder.
+**Implemented and tested on Windows 11 x64.** Reopen the source install and choose a local project folder. Select Code or enter `/code`. Use `/status` to check the workspace and root `AGENTS.md`, and `/skills` to inspect available skills. Cancel the picker for Chat without a workspace. The Start menu shortcut needs no rebuild.
 
-**Exit check:** Enable Code and skills in the shared controller and UI only after containment tests pass. Have the remote model edit a disposable Windows repository, review the local Git diff and confirm that attempted escapes leave outside files untouched.
+Windows uses the shared Code tools with native handles for local-drive paths. The tools reject reserved paths, device names, alternate data streams, hard-linked files, symlinks and junctions. Choose a local project without redirected parent directories. Read the file again after an external change. Line edits and exact text replacements preserve CRLF. Git for Windows must be on PATH outside the selected workspace. The Git allowlist supports status, log, diff and show. For a large diff, request a specific file with `git diff -- FILE`. Docker execution remains part of M5.
+
+**Native checks.** In a disposable Git repository, a live Tauri Code session used the Mac MoE engine to read and edit `greeting.py`. The reviewed diff changed only `return 'winter'` to `return 'summer'`. Byte comparison confirmed the original CRLF endings. Attempts to write through a parent path and an NTFS junction left the outside file unchanged. Additional tests covered Unicode, case aliases, session storage, stale writes and deletes, parent replacement, hard links, skill export and Git inspection. The simulated desktop test exercises Chat, Code, skill discovery, restart and resume.
+
+```powershell
+.\desktop\.venv\Scripts\python.exe -m unittest tests.test_windows_workspace tests.test_windows_desktop
+```
+
+**Remaining test limitation.** This PC denied creation of symbolic links with WinError 1314. Native junctions exercised the same reparse-point rejection, but the symlink-specific fixtures still need a Windows account with symlink creation privileges. The Windows model-cache tests belong to M4.
 
 ## M4 — Local inference
 

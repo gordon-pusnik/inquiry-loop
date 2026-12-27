@@ -17,20 +17,20 @@ def database_path(db):
 def session_file(path, database):
     return database is not None and (
         path == database or path.is_relative_to(database.with_name(database.name + ".locks"))
-        or (path.parent == database.parent and path.name.startswith(database.name + "-"))
+        or (path.parent == database.parent and path.name.casefold().startswith(database.name.casefold() + "-"))
     )
 
 
-def deletion_tool(root, db=None):
+def deletion_tool(root, db=None, *, revisions=None):
     """Bind the root and session storage outside the model-controlled arguments."""
-    root = Path(root).resolve()
+    root = Path(root).absolute() if os.name == "nt" else Path(root).resolve()
     database = database_path(db)
 
     def delete_file(path):
         if not isinstance(path, str) or not path.strip() or path.endswith(("/", "/.")):
             raise ValueError("Specify a single workspace-relative file path.")
         relative = Path(path)
-        if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+        if not relative.parts or relative.anchor or ".." in relative.parts:
             raise ValueError("Specify a workspace-relative file path without parent traversal.")
         target = root / relative
         if protected(relative.parts):
@@ -38,6 +38,13 @@ def deletion_tool(root, db=None):
         # Also protect case aliases on case-insensitive filesystems.
         if database and session_file(Path(str(target).casefold()), Path(str(database).casefold())):
             raise ValueError("Path is reserved for session storage.")
+
+        if os.name == "nt":
+            from inquiry_loop.windows_workspace import unlink
+            unlink(target, revisions.get(target) if revisions is not None else None)
+            if revisions is not None:
+                revisions.pop(target, None)
+            return {"path": str(target), "deleted": True}
 
         # Pin each parent directory. Never resolve a symlink to its target for deletion.
         flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -60,14 +67,19 @@ def deletion_tool(root, db=None):
 
 def inventory(root, path=".", db=None):
     """Bounded, read-only listing. Never descend through symlinks."""
-    root = Path(root).resolve()
+    root = Path(root).absolute() if os.name == "nt" else Path(root).resolve()
     database = database_path(db)
     if not isinstance(path, str) or not path.strip() or '..' in Path(path).parts:
         raise ValueError("Choose a directory inside the workspace.")
-    relative = (root / path).relative_to(root)
+    if os.name == "nt":
+        from inquiry_loop.windows_workspace import pin, relative_path
+        relative = relative_path(root, path)
+    else:
+        relative = (root / path).relative_to(root)
     if protected(relative.parts) or session_file(root / relative, database):
         raise ValueError("Reserved workspace path.")
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if os.name != "nt":
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     entries = []
     used = scanned = skipped = 0
     truncated = False
@@ -90,12 +102,19 @@ def inventory(root, path=".", db=None):
                 skipped += 1
                 continue
             try:
-                mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
+                if os.name == "nt":
+                    info = (fd / name).lstat()
+                    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT or info.st_nlink > 1:
+                        skipped += 1
+                        continue
+                    mode = info.st_mode
+                else:
+                    mode = os.stat(name, dir_fd=fd, follow_symlinks=False).st_mode
                 directory = stat.S_ISDIR(mode)
                 if not directory and not stat.S_ISREG(mode):
                     skipped += 1
                     continue
-                label = str(child) + ('/' if directory else '')
+                label = child.as_posix() + ('/' if directory else '')
                 if len(entries) >= 400 or used + len(label) > 12000:
                     truncated = True
                     return
@@ -105,11 +124,15 @@ def inventory(root, path=".", db=None):
                     if depth >= 8:
                         truncated = True
                         continue
-                    sub = os.open(name, flags, dir_fd=fd)
-                    try:
-                        visit(sub, child, depth+1)
-                    finally:
-                        os.close(sub)
+                    if os.name == "nt":
+                        with pin(fd / name) as sub:
+                            visit(sub, child, depth+1)
+                    else:
+                        sub = os.open(name, flags, dir_fd=fd)
+                        try:
+                            visit(sub, child, depth+1)
+                        finally:
+                            os.close(sub)
                     if len(entries) >= 400 or scanned > 4096:
                         truncated = True
                         return
@@ -117,13 +140,17 @@ def inventory(root, path=".", db=None):
                 skipped += 1
                 truncated = True
 
-    fd = os.open(root, flags)
-    try:
-        for part in relative.parts:
-            nxt = os.open(part, flags, dir_fd=fd)
+    if os.name == "nt":
+        with pin(root / relative) as folder:
+            visit(folder, Path(), 1)
+    else:
+        fd = os.open(root, flags)
+        try:
+            for part in relative.parts:
+                nxt = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = nxt
+            visit(fd, Path(), 1)
+        finally:
             os.close(fd)
-            fd = nxt
-        visit(fd, Path(), 1)
-    finally:
-        os.close(fd)
     return dict(path=str(relative), entries=entries, truncated=truncated, skipped=skipped)

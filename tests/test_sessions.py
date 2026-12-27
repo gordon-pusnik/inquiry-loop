@@ -6,6 +6,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -51,6 +53,29 @@ class SessionTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return self.runner.run(request, model or Model(), agent.run_agent, RequestMetrics(), max_steps)
 
+    def test_process_lock_contention_independence_and_crash_release(self):
+        first = self.store.create_session('stub', 'one')
+        second = self.store.create_session('stub', 'two')
+        script = """
+import os, sys
+from inquiry_loop.session_store import SessionStore
+store = SessionStore(sys.argv[1])
+try:
+    with store.session_lock(sys.argv[2]):
+        raise AssertionError('locked session was acquired twice')
+except ValueError as exc:
+    if 'another process' not in str(exc):
+        raise
+with store.session_lock(sys.argv[3]):
+    os._exit(42)  # Bypass all Python cleanup while holding the second lock.
+"""
+        with self.store.session_lock(first):
+            child = subprocess.run([sys.executable, '-c', script, str(self.path), first, second],
+                                   cwd=Path(__file__).resolve().parents[1], timeout=20)
+            self.assertEqual(child.returncode, 42)
+            with self.store.session_lock(second):
+                pass
+
     def test_checkpoint_survives_reopen_and_resume(self):
         first = self.run_task(request='remember this')
         reopened = SessionStore(self.path)
@@ -66,7 +91,7 @@ class SessionTests(unittest.TestCase):
 
     def test_events_include_tool_results_stats_and_order(self):
         model = Model([ModelResponse([tool()], ''), ModelResponse([], 'finished', {'generation_tokens': 20, 'generation_tps': 10})])
-        with patch.dict(agent.TOOLS, {'list_dir': lambda: {'entries': ['file']}}):
+        with patch.dict(agent.TOOLS, {'list_dir': lambda path='.': {'entries': ['file']}}):
             result = self.run_task(model)
         events = self.store.events(result.run_id)
         self.assertEqual([e['kind'] for e in events], ['run_started', 'model_started', 'model_response', 'tool_started', 'tool_result', 'model_started', 'model_response', 'run_finished'])
@@ -305,6 +330,7 @@ class SessionTests(unittest.TestCase):
 
     @patch.dict(os.environ, {"INQUIRY_TOKEN_RECOVERY": "true", "INQUIRY_RECOVERY_CALLS": "1"})
     def test_cli_tool_retry_then_resume_uses_only_completed_edit(self):
+        self.enterContext(contextlib.chdir(self.directory.name))
         path = Path(self.directory.name) / "target.txt"
         path.write_text("Before")
         fresh = tool("write_file", path=str(path), content="After", old_text="Before")
@@ -470,6 +496,7 @@ class SessionTests(unittest.TestCase):
         model.close.assert_called_once()
 
     def test_cli_code_mode_saves_a_model_requested_edit(self):
+        self.enterContext(contextlib.chdir(self.directory.name))
         path = Path(self.directory.name) / "draft.txt"
         path.write_text("Keep this. Change this.\n")
         model = Model([ModelResponse([tool("write_file", path=str(path), old_text="Change this.",

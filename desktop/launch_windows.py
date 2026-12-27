@@ -15,7 +15,7 @@ def pick_workspace():
     try:
         return filedialog.askdirectory(
             parent=root, mustexist=True,
-            title="Inquiry Loop | Select a folder or cancel for Chat (Windows preview, no file tools)",
+            title="Inquiry Loop | Select a folder for Code or cancel for Chat",
         )
     finally:
         root.destroy()

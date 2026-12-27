@@ -4,8 +4,6 @@ import os
 from pathlib import Path
 import stat
 
-from inquiry_loop import paths
-
 MAX_BYTES = 16 * 1024
 
 
@@ -13,20 +11,23 @@ def read_workspace_instructions(root):
     """Return instructions and a short status suitable for the CLI and web."""
     if root is None:
         return "", "No workspace configured"
-    if paths.WINDOWS:
-        return "", "Workspace tools are unavailable in the Windows preview"
     path = Path(root) / "AGENTS.md"
     try:
         # Open directly so a symlink cannot point the loader outside the workspace.
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, "rb") as stream:
+        if os.name == "nt":
+            from inquiry_loop.windows_workspace import regular
+            reader = regular(path.absolute())
+        else:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            reader = os.fdopen(fd, "rb")
+        with reader as stream:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return "", "AGENTS.md must be a regular file without links"
             data = stream.read(MAX_BYTES + 1)
     except FileNotFoundError:
         return "", "No root AGENTS.md"
-    except OSError:
+    except (OSError, ValueError):
         return "", "Could not read root AGENTS.md as a regular file without links"
     if len(data) > MAX_BYTES:
         return "", "Root AGENTS.md exceeds the 16 KiB limit"

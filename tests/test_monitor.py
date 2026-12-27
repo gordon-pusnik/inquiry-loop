@@ -4,6 +4,8 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -133,13 +135,15 @@ class MonitorTests(unittest.TestCase):
                          [("code", False), ("chat", True), ("chat", False)])
 
     def test_multiple_publishers_and_web_lifecycle(self):
-        with tempfile.TemporaryDirectory(dir="/tmp") as temp, patch.object(monitor, "directory", return_value=Path(temp)):
+        with (tempfile.TemporaryDirectory(dir=None if os.name == "nt" else "/tmp") as temp,
+              patch.object(monitor, "directory", return_value=Path(temp))):
             # Some sandboxed CI jobs prohibit binding even a private Unix socket.
-            with monitor.socket(monitor.AF_UNIX) as probe:
-                try:
-                    probe.bind(temp + "/test")
-                except PermissionError:
-                    self.skipTest("Unix sockets blocked by sandbox")
+            if os.name != "nt":
+                with monitor.socket(monitor.AF_UNIX) as probe:
+                    try:
+                        probe.bind(temp + "/test")
+                    except PermissionError:
+                        self.skipTest("Unix sockets blocked by sandbox")
             collect = Mock(return_value={"backend": "mlx", "busy": True})
             with monitor.publish("cli", collect):
                 collect.assert_not_called()
@@ -151,6 +155,56 @@ class MonitorTests(unittest.TestCase):
                     collect.assert_called_once()
                 self.assertEqual(len(monitor.discover()), 1)
             self.assertFalse(list(Path(temp).glob("*.sock")))
+            self.assertFalse(list(Path(temp).glob("*.pipe")))
+
+    @unittest.skipUnless(os.name == "nt", "Windows named pipes")
+    def test_windows_cross_process_poll_and_crash_cleanup(self):
+        script = """
+import os, sys
+from inquiry_loop import monitor
+with monitor.publish('cli', lambda: {'backend':'stub', 'busy':True}):
+    print(os.getpid(), flush=True)
+    sys.stdin.readline()
+    os._exit(42)
+"""
+        with tempfile.TemporaryDirectory() as root, patch.dict(os.environ, LOCALAPPDATA=root):
+            with subprocess.Popen([sys.executable, "-c", script], cwd=Path(__file__).resolve().parents[1],
+                                  stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True) as child:
+                try:
+                    pid = int(child.stdout.readline())  # The venv launcher can have its own PID.
+                    for _ in range(10):
+                        self.assertEqual(monitor.discover(pid), [
+                            {"pid": pid, "source": "cli", "backend": "stub", "busy": True}])
+                    child.communicate("\n", timeout=10)
+                    self.assertEqual(child.returncode, 42)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+            self.assertEqual(list(monitor.directory().iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows named pipes")
+    def test_windows_wrong_token_does_not_collect(self):
+        from inquiry_loop import windows_monitor
+        collect = Mock(return_value={"backend": "stub"})
+        with (tempfile.TemporaryDirectory() as root, patch.dict(os.environ, LOCALAPPDATA=root),
+              monitor.publish("web", collect)):
+            path, = monitor.directory().glob("*.pipe")
+            with patch.object(windows_monitor, "read_token", return_value=bytes(32)):
+                self.assertTrue(monitor.read_instance(path)["unavailable"])
+            collect.assert_not_called()
+            self.assertEqual(monitor.read_instance(path)["backend"], "stub")
+
+    @unittest.skipUnless(os.name == "nt", "Windows console")
+    def test_windows_keyboard_timeout_special_keys_and_interrupt(self):
+        with (patch("sys.stdin", Mock(isatty=Mock(return_value=True))),
+              patch("msvcrt.kbhit", return_value=True),
+              patch("msvcrt.getwch", side_effect=["\xe0", "Q", "\t", " ", "r", "q", "\x03"]),
+              monitor.keyboard() as read):
+            self.assertEqual([read() for _ in range(4)], [b"\t", b" ", b"r", b"q"])
+            with self.assertRaises(KeyboardInterrupt):
+                read()
+            with patch.object(monitor.time, "monotonic", side_effect=[1, 5]):
+                self.assertIsNone(read())
 
     def test_restricted_environment_does_not_block_normal_sessions(self):
         with patch.object(monitor, "directory", side_effect=PermissionError):

@@ -1,7 +1,7 @@
 """Engine metrics shared by the web dashboard and local terminal monitor."""
 import math
 import os
-from pathlib import Path
+from pathlib import PureWindowsPath
 
 
 def engine_metrics(backend, model, base_url=None):
@@ -82,7 +82,8 @@ def snapshot(backend, model, mode, busy, sid=None, base_url=None):
             # Local limits and last-request stats describe the selected model.
             model = None
         name = active
-    result["model"] = label(Path(name).name if os.path.isabs(name) else name)
+    model_path = PureWindowsPath(name)
+    result["model"] = label(model_path.name if model_path.root else name)
     for attr, key in (("max_context_tokens", "context"), ("max_tokens", "max_tokens"),
                       ("max_new_tokens", "max_tokens"), ("reasoning_budget", "reasoning_budget")):
         value = getattr(model, attr, None)

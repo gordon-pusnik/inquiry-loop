@@ -265,7 +265,7 @@ class MoeTests(unittest.TestCase):
 
     def respond(self, request):
         self.assertEqual(request.headers["authorization"],"Bearer moe-local")
-        self.assertEqual(request.url.port,8091)
+        self.assertEqual(request.url.port, getattr(self, "expected_port", 8091))
         if request.url.path == "/v1/models":
             return httpx.Response(200,json={"data":[{"id":"Qwen-m9","context_length":32768}]})
         if request.url.path == "/metrics":
@@ -306,6 +306,37 @@ class MoeTests(unittest.TestCase):
             with self.subTest(value=value), patch.dict(os.environ, {"MOE_CONTEXT_SIZE":value}):
                 with self.assertRaisesRegex(ValueError, "MOE_CONTEXT_SIZE must be a positive integer"):
                     moe_eng.MoeModel(tool_schemas=[])
+
+    @patch.dict(os.environ, MOE_BASE_URL="http://127.0.0.1:18091/v1")
+    @patch("inquiry_loop.paths.WINDOWS", True)
+    def test_windows_forwarded_chat_reconnect_and_dashboard(self):
+        try:
+            from fastapi.testclient import TestClient
+            from inquiry_loop.web.app import create_app
+        except ImportError:
+            self.skipTest("Requires web dependencies")
+
+        self.expected_port = 18091
+        origin = "http://127.0.0.1:8765"
+        with TestClient(create_app(backend="stub", db=None), base_url=origin) as client:
+            client.get("/").raise_for_status()
+
+            def command(text, *, failed=False):
+                key = str(uuid4())
+                client.post("/api/commands", headers={"Origin": origin},
+                            json={"id": key, "text": text}).raise_for_status()
+                events = client.get(f"/api/commands/{key}/events").raise_for_status().text
+                self.assertEqual('"kind": "error"' in events, failed, events)
+                return events
+
+            self.assertIn("Offline stub reply.", command("offline"))
+            command("/models moe")
+            command("/model 1")
+            self.assertIn("yes", command("first prompt"))
+            self.assertEqual(client.get("/api/dashboard").json()["conversation_cache"]["hits"], 4)
+            with patch.object(self, "respond", side_effect=httpx.ConnectError("tunnel down")):
+                command("while disconnected", failed=True)
+            self.assertIn("yes", command("after reconnect"))
 
     def test_web_selection_and_dashboard(self):
         try:
