@@ -529,7 +529,7 @@ For Python scripts and tests, use `run_workspace` with `program="python3"` and s
 
 For Rust, try asking “Use run_workspace to run rustc --version and cargo --version.” The host `run_shell` tool does not accept either program.
 
-In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `go`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS. The runner uses an offline scratch copy and retains build outputs for the current request. Use `edit_lines` or `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Go and Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
+In `/code`, the agent can use `run_workspace` for `python3`, `gcc`, `g++`, `rustc`, `cargo`, `go`, `make`, and workspace-relative executables such as `./hello`. Builds target Linux, including when Docker runs on macOS or [Windows with WSL2](windows.md#m5--docker-development-tools). The runner uses an offline scratch copy and retains build outputs for the current request. Use `edit_lines` or `write_file` for persistent source edits. The container has a 60-second limit per command, bounded output, and no host mounts. Go and Cargo dependencies must already be available to the project or supplied by an approved image. The image must be available locally before starting work.
 
 ## Find and download models
 

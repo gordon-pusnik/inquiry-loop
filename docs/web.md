@@ -33,7 +33,7 @@ Attach one PNG, JPEG, GIF or WebP up to 10 MiB and 25 megapixels. The server sen
 
 Separately, in Code mode, enable **Show tool calls** and expand a successful `read_file_image` result to preview a workspace image and see its dimensions and size. The preview works with text-only models, too.
 
-On Windows, choose a local folder in the desktop picker or pass `--workspace` to the web server. Use [Code and skills](windows.md#m3--local-coding-workspace) to inspect a project, edit files and review Git changes. Windows rejects junctions and other redirected paths. Docker execution is still disabled on Windows.
+On Windows, choose a local folder in the desktop picker or pass `--workspace` to the web server. Use [Code and skills](windows.md#m3--local-coding-workspace) to inspect a project, edit files and review Git changes. Windows rejects junctions and other redirected paths. Enable [Docker Desktop with WSL2](windows.md#m5--docker-development-tools) to build and test code in an offline Linux container.
 
 Build the [development image](cli.md#compile-and-run-workspace-code), set `INQUIRY_DEV_IMAGE=inquiry-loop-dev:local` in Inquiry Loop’s `.env`, and restart with `--workspace /path/to/project` to enable Python, C/C++, Rust, Cargo, Go, and Make in Code mode. Without a workspace the default stays disabled. Use `--dev-image NAME` to override the default or `--no-dev-image` to disable it for one launch. Check **Development tools** in the status panel or enter `/status` to see the configured image. Commands run in an offline scratch copy. **Stop** cancels the active command and cleans up its container. [Run Inquiry Loop tests from the browser](#run-inquiry-loop-tests-from-the-browser).
 

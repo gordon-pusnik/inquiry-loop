@@ -4,6 +4,9 @@ import io
 import json
 from pathlib import Path
 import tarfile
+import subprocess
+import sys
+import time
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
@@ -118,10 +121,19 @@ class DevelopmentTests(unittest.TestCase):
                 self.assertIn("Development tools: " + status, out.getvalue())
 
     def test_snapshot_contains_source_without_protected_files_or_links(self):
-        (self.root / "hello.py").write_text('print("hello")\n')
+        (self.root / "hello.py").write_bytes(b'print("hello")\n')
         (self.root / ".env").write_text("PRIVATE=fixture")
-        (self.root / "alias.py").symlink_to(self.root / "hello.py")
-        (self.root / "target").mkdir()
+        if os.name == "nt":
+            import _winapi
+            outside = Path(self.enterContext(TemporaryDirectory()))
+            private = outside / "private.py"
+            private.write_text("private")
+            _winapi.CreateJunction(str(outside), str(self.root / "alias"))
+            (self.root / "hard.py").hardlink_to(private)
+            (self.root / "TARGET").mkdir()
+        else:
+            (self.root / "alias.py").symlink_to(self.root / "hello.py")
+        (self.root / "target").mkdir(exist_ok=True)
         (self.root / "target" / "cached").touch()
         output = io.BytesIO()
         _workspace_archive(self.root, output, lambda path: path.name == ".env", lambda: None)
@@ -129,11 +141,66 @@ class DevelopmentTests(unittest.TestCase):
             self.assertEqual(archive.getnames(), ["hello.py"])
             self.assertEqual(archive.extractfile("hello.py").read(), b'print("hello")\n')
 
+    def test_command_limits_and_cancellation(self):
+        runner = DevelopmentRunner(self.root, "fixture", excluded=lambda _: False,
+                                   check_cancelled=lambda: None)
+        runner.docker = [sys.executable, "-I", "-c"]
+        result = runner._command(["import sys; print('hello'); print('world', file=sys.stderr)"])
+        self.assertEqual((result["stdout"].strip(), result["stderr"].strip()), ("hello", "world"))
+        result = runner._command(["import sys; sys.stderr.write('x'*50000)"])
+        self.assertTrue(result["output_limit_exceeded"])
+        self.assertEqual(len(result["stderr"]), 8000)
+        self.assertTrue(runner._command(["import time; time.sleep(10)"], timeout=0.1)["timed_out"])
+        runner.check_cancelled = Mock(side_effect=[None, None, RequestCancelled])
+        with self.assertRaises(RequestCancelled):
+            runner._command(["import time; time.sleep(10)"])
+
+    @unittest.skipUnless(os.getenv("INQUIRY_TEST_DEV_IMAGE"), "Requires a local test image")
+    def test_live_offline_build_and_cancel(self):
+        from inquiry_loop.workspace_files import protected, session_file
+
+        folder = self.root / "projet été"
+        folder.mkdir()
+        source = folder / "main.c"
+        source.write_bytes(b"int main(void) { return 42; }\r\n")
+        db = self.root / "sessions.db"
+        for name in (".env", ".git/config", ".agent/log", "sessions.db", "sessions.db-wal",
+                     "sessions.db.locks/a", ".venv/secret", "target/artifact"):
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            path.write_text("private")
+        runner = DevelopmentRunner(self.root, os.environ["INQUIRY_TEST_DEV_IMAGE"],
+                                   excluded=lambda p: protected(p.parts) or session_file(self.root / p, db),
+                                   check_cancelled=lambda: None)
+        self.addCleanup(runner.close)
+        result = runner.run("python3", ["-c", "import os; print(os.getuid(), os.listdir('.'), os.listdir('/sys/class/net'))"])
+        self.assertEqual(result["stdout"].strip(), "65534 ['projet été'] ['lo']", result)
+        result = runner.run("cc", ["main.c", "-o", "demo"], cwd=folder.name)
+        self.assertEqual(result["exit_code"], 0, result)
+        self.assertEqual(runner.run("./demo", cwd=folder.name)["exit_code"], 42)
+        self.assertFalse((folder / "demo").exists())
+        self.assertEqual(runner.run_skill("print(123)", [])["stdout"].strip(), "123")
+        name = runner.container
+        deadline = time.monotonic() + 1
+        def stop():
+            if time.monotonic() >= deadline:
+                raise RequestCancelled
+        runner.check_cancelled = stop
+        with self.assertRaises(RequestCancelled):
+            runner.run("python3", ["-c", "import time; time.sleep(30)"])
+        self.assertIsNone(runner.container)
+        remaining = subprocess.check_output([*runner.docker, "ps", "-a", "--filter", "name=" + name, "-q"])
+        self.assertFalse(remaining.strip())
+
     def test_runner_keeps_same_container_until_closed(self):
         runner = DevelopmentRunner(self.root, "dev-image", excluded=lambda path: False,
                                    check_cancelled=lambda: None)
         result = {"exit_code": 0, "stdout": "", "stderr": "", "timed_out": False,
                   "output_limit_exceeded": False}
+        if os.name == "nt":
+            tools = Path(self.enterContext(TemporaryDirectory()))
+            (tools / "docker.exe").touch()
+            self.enterContext(patch.dict(os.environ, PATH=str(tools)))
         with (patch("inquiry_loop.development.shutil.which", return_value="/usr/bin/docker"),
               patch.object(runner, "_command", return_value=result) as command):
             runner.run("g++", ["main.cpp", "-o", "hello"])
@@ -141,6 +208,9 @@ class DevelopmentTests(unittest.TestCase):
             runner.run("./hello")
             runner.close()
         create, start, stage, compile_, run, remove = [call.args[0] for call in command.call_args_list]
+        if os.name == "nt":
+            self.assertEqual(runner.docker, [str(tools / "docker.exe"), "--host",
+                                             "npipe:////./pipe/dockerDesktopLinuxEngine"])
         self.assertIn("--network=none", create)
         self.assertIn("--read-only", create)
         self.assertIn("--pull=never", create)

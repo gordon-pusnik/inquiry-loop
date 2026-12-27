@@ -3,13 +3,13 @@
 import os
 from pathlib import Path, PurePosixPath
 import re
-import selectors
 import shlex
 import shutil
 import stat
 import subprocess
 import tarfile
 import tempfile
+from threading import Event, Thread
 import time
 from uuid import uuid4
 
@@ -117,12 +117,43 @@ def _relative(value):
     return path
 
 
+def _windows_walk(folder, check_cancelled):
+    """Keep parents pinned during traversal. The caller prunes dirs before recursion."""
+    from inquiry_loop.windows_workspace import pin
+
+    with pin(folder) as current:
+        dirs, files = [], []
+        with os.scandir(current) as entries:
+            for entry in entries:
+                check_cancelled()
+                info = entry.stat(follow_symlinks=False)
+                if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                if stat.S_ISDIR(info.st_mode):
+                    dirs.append(entry.name)
+                elif stat.S_ISREG(info.st_mode):
+                    files.append(entry.name)
+        yield current, dirs, files, None
+        for name in dirs:
+            yield from _windows_walk(current / name, check_cancelled)
+
+
+def _snapshot_file(directory, dir_fd, name):
+    if os.name == "nt":
+        from inquiry_loop.windows_workspace import regular
+        return regular(directory / name)
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    return os.fdopen(fd, "rb")
+
+
 def _workspace_archive(root, output, excluded, check_cancelled):
     total, count = 0, 0
     with tarfile.open(fileobj=output, mode="w") as archive:
-        for directory, dirs, files, dir_fd in os.fwalk(root, follow_symlinks=False):
+        folders = (_windows_walk(root, check_cancelled) if os.name == "nt"
+                   else os.fwalk(root, follow_symlinks=False))
+        for directory, dirs, files, dir_fd in folders:
             relative = Path(directory).relative_to(root)
-            dirs[:] = [name for name in dirs if name not in SKIP_DIRECTORIES
+            dirs[:] = [name for name in dirs if (name.casefold() if os.name == "nt" else name) not in SKIP_DIRECTORIES
                        and not excluded(relative / name)]
             check_cancelled()
             if relative.parts:
@@ -135,11 +166,11 @@ def _workspace_archive(root, output, excluded, check_cancelled):
                 path = relative / name
                 if excluded(path):
                     continue
-                info = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                info = ((directory / name).lstat() if os.name == "nt"
+                        else os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     continue
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
-                with os.fdopen(fd, "rb") as file:
+                with _snapshot_file(directory, dir_fd, name) as file:
                     info = os.fstat(file.fileno())
                     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                         continue
@@ -170,39 +201,54 @@ class DevelopmentRunner:
             self.check_cancelled()
         deadline = time.monotonic() + timeout
         output = {"stdout": bytearray(), "stderr": bytearray()}
-        limits = {"stdout": 8000, "stderr": 8000}
-        timed_out = truncated = False
+        exceeded = Event()
+        timed_out = False
+        env = {"PATH": os.defpath}
+        options = {}
+        if os.name == "nt":
+            env = {key: os.environ[key] for key in ("SystemRoot", "USERPROFILE", "TEMP", "TMP")
+                   if key in os.environ}
+            options["creationflags"] = subprocess.CREATE_NO_WINDOW
+
+        # Windows selectors cannot wait on subprocess pipes. Drain both streams
+        # independently so either can fill without blocking Stop or the deadline.
+        def drain(stream, buffer):
+            while chunk := stream.read1(8192):
+                room = 8000 - len(buffer)
+                buffer.extend(chunk[:room])
+                if len(chunk) > room:
+                    exceeded.set()
+                    return
+
         with subprocess.Popen(
             [*self.docker, *arguments], stdin=stdin if stdin is not None else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env={"PATH": os.defpath},
-        ) as process, selectors.DefaultSelector() as selector:
-            selector.register(process.stdout, selectors.EVENT_READ, "stdout")
-            selector.register(process.stderr, selectors.EVENT_READ, "stderr")
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, **options,
+        ) as process:
+            readers = [Thread(target=drain, args=(getattr(process, name), buffer), daemon=True)
+                       for name, buffer in output.items()]
             try:
-                while selector.get_map() or process.poll() is None:
+                for reader in readers:
+                    reader.start()
+                while process.poll() is None and not exceeded.is_set():
                     if check:
                         self.check_cancelled()
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         timed_out = True
                         break
-                    for key, _ in selector.select(min(remaining, 0.1)):
-                        chunk = os.read(key.fd, 8192)
-                        if not chunk:
-                            selector.unregister(key.fd)
-                            continue
-                        buffer = output[key.data]
-                        space = limits[key.data] - len(buffer)
-                        buffer.extend(chunk[:space])
-                        truncated |= len(chunk) > space
-                    if truncated:
-                        break
+                    try:
+                        process.wait(timeout=min(remaining, 0.1))
+                    except subprocess.TimeoutExpired:
+                        pass
             finally:
                 if process.poll() is None:
                     process.kill()
                 process.wait()
+                for reader in readers:
+                    if reader.ident is not None:
+                        reader.join()
         return {**{name: value.decode("utf-8", "replace") for name, value in output.items()},
-                "exit_code": process.returncode, "timed_out": timed_out, "output_limit_exceeded": truncated}
+                "exit_code": process.returncode, "timed_out": timed_out, "output_limit_exceeded": exceeded.is_set()}
 
     def _setup(self, arguments, *, stdin=None):
         result = self._command(arguments, stdin=stdin)
@@ -211,14 +257,22 @@ class DevelopmentRunner:
             raise RuntimeError(f"Could not initialize the development runner. {detail}".strip())
 
     def _start(self):
-        binary = shutil.which("docker")
+        if os.name == "nt":
+            # Do not search the current project or honor remote Docker contexts.
+            candidates = (Path(part) / "docker.exe" for part in os.get_exec_path() if os.path.isabs(part))
+            binary = next((str(path) for path in candidates if path.is_file()
+                           and not path.resolve().is_relative_to(self.root)), None)
+            endpoint = "npipe:////./pipe/dockerDesktopLinuxEngine"
+        else:
+            binary = shutil.which("docker")
+            socket = Path("/var/run/docker.sock")
+            desktop_socket = Path.home() / ".docker/run/docker.sock"
+            if not socket.is_socket() and desktop_socket.is_socket():
+                socket = desktop_socket
+            endpoint = f"unix://{socket}"
         if binary is None:
             raise RuntimeError("The development runner requires the Docker CLI and a running local Docker engine.")
-        socket = Path("/var/run/docker.sock")
-        desktop_socket = Path.home() / ".docker/run/docker.sock"
-        if not socket.is_socket() and desktop_socket.is_socket():
-            socket = desktop_socket
-        self.docker = [binary, "--host", f"unix://{socket}"]
+        self.docker = [binary, "--host", endpoint]
         self.container = f"inquiry-loop-dev-{uuid4().hex}"
         self._setup([
             "create", "--name", self.container, "--pull=never", "--network=none",

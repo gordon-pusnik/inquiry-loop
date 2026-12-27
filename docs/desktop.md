@@ -12,7 +12,7 @@ See the [Windows handoff and remaining milestones](windows.md) for native test r
 
 Windows saves conversations in `.agent/web-sessions.sqlite3` in the checkout. Reopen Inquiry Loop with the same folder selection, then select a saved conversation or enter `/resume ID`. If you cancelled the folder picker, cancel it again. Use `--no-trace` for a temporary session. The offline installer option selects the stub model and still saves conversations.
 
-Run `.\desktop\.venv\Scripts\python.exe agent.py --dashboard` from a second PowerShell window in the checkout to [monitor the desktop](windows.md#m2c-results-on-windows-11-x64). It appears as WEB. Choose a local folder at launch and select **Code** to [edit files and use skills](windows.md#m3--local-coding-workspace). Docker tools remain disabled in the Windows preview.
+Run `.\desktop\.venv\Scripts\python.exe agent.py --dashboard` from a second PowerShell window in the checkout to [monitor the desktop](windows.md#m2c-results-on-windows-11-x64). It appears as WEB. Choose a local folder at launch and select **Code** to [edit files and use skills](windows.md#m3--local-coding-workspace). Enable [Docker Desktop with WSL2](windows.md#m5--docker-development-tools) to build and test code in an offline Linux container.
 
 ### Prerequisites
 

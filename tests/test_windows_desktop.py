@@ -39,6 +39,7 @@ with httpx.Client(base_url=origin, trust_env=False) as c:
     assert state["windows_preview"] and state["workspace"] == sys.argv[2]
     stage = sys.argv[3]
     assert state["tracing"] == (stage != "temporary") and state["default_backend"] == "stub"
+    assert state["development"] == ("Disabled" if stage == "temporary" else "Enabled for Code (fixture:local)")
     assert "AGENTS.md ready" in state["workspace_instructions"]
     if stage == "resume":
         saved = next(s for s in state["sessions"] if s["mode"] == "chat")
@@ -74,11 +75,11 @@ with httpx.Client(base_url=origin, trust_env=False) as c:
             with (patch.object(paths, "WINDOWS", True),
                   patch("inquiry_loop.desktop.PROJECT_ROOT", root),
                   patch("inquiry_loop.desktop.subprocess.Popen", side_effect=stand_in) as window,
-                  patch.dict(os.environ, DEFAULT_LLM="moe", INQUIRY_DEV_IMAGE="unused")):
+                  patch.dict(os.environ, DEFAULT_LLM="moe", INQUIRY_DEV_IMAGE="fixture:local")):
                 db = root / "sessions.sqlite3"
                 args = ["desktop", "--workspace", str(folder), "--llm", "stub", "--db", str(db)]
                 for stage in ("temporary", "save", "resume"):
-                    flags = ["--no-trace"] if stage == "temporary" else []
+                    flags = ["--no-trace", "--no-dev-image"] if stage == "temporary" else []
                     with patch.object(sys, "argv", args + flags):
                         main(desktop=True)
                     if stage == "temporary":
