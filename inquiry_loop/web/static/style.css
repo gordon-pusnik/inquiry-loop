@@ -99,10 +99,13 @@ summary { cursor: pointer; }
 .session { display: grid; grid-template-columns: minmax(0, 1fr); gap: .3rem; margin-bottom: .65rem; }
 .session-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
 .session button { overflow-wrap: anywhere; text-align: left; font-size: .875rem; }
-#rename-session { width: min(28rem, calc(100% - 2rem)); padding: 1.2rem; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: .75rem; }
-#rename-session::backdrop { background: rgb(0 0 0 / .56); }
-#rename-form { display: grid; gap: .85rem; }
-#rename-form .button-row { justify-content: flex-end; }
+#rename-session, #delete-session { width: min(28rem, calc(100% - 2rem)); padding: 1.2rem; color: inherit; background: var(--panel); border: 1px solid var(--line); border-radius: .75rem; }
+#rename-session::backdrop, #delete-session::backdrop { background: rgb(0 0 0 / .56); }
+#rename-form, #delete-session form { display: grid; gap: .85rem; }
+#rename-form .button-row, #delete-session .button-row { justify-content: flex-end; }
+#delete-description { overflow-wrap: anywhere; }
+#confirm-session-delete { color: white; background: #ae293b; border-color: #ed7887; font-weight: 700; }
+#confirm-session-delete:hover { background: #c13245; }
 .model-row { display: flex; flex-wrap: wrap; gap: .3rem; }
 .model-row button { overflow-wrap: anywhere; }
 .gguf-variant { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: .65rem; overflow-wrap: anywhere; }

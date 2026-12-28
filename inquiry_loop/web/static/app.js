@@ -232,7 +232,10 @@ function messageCard(role, text, evidenceChecks = [], image = null) {
   return card;
 }
 
+let sessionTitles = new Map();
+
 function renderSessions(items) {
+  sessionTitles = new Map(items.map(item => [item.id, item.title]));
   const panel = get("sessions");
   panel.replaceChildren();
   if (!items.length) panel.append(node("p", "No saved sessions.", "muted"));
@@ -711,12 +714,37 @@ function watch(id, isRunningPrompt = false) {
   };
 }
 
+function confirmSessionDeletion(target) {
+  const dialog = get("delete-session");
+  const all = target === "all";
+  const title = sessionTitles.get(target);
+  const name = title ? `“${title}” (${target.slice(0, 8)})` : target;
+  get("delete-heading").textContent = all ? "Delete all saved sessions?" : "Delete saved session?";
+  get("delete-description").textContent = all
+    ? "This permanently deletes every saved session and its run traces from this database, including sessions from other workspaces."
+    : `This permanently deletes ${name} and its run traces.`;
+  get("confirm-session-delete").textContent = all ? "Delete all sessions" : "Delete session";
+  // Escape can leave the previous return value intact when a dialog is reused.
+  dialog.returnValue = "";
+  return new Promise(resolve => {
+    dialog.onclose = () => resolve(dialog.returnValue === "delete");
+    dialog.showModal();
+  });
+}
+
 async function send(text, confirmModel = false, image = null) {
-  if (submitting || !text.trim()) return;
+  if (submitting || get("delete-session").open || !text.trim()) return;
   if (text.trim() === "/connectors gmail revoke" &&
       !window.confirm("Disconnect locally and revoke Google access for this app, including other installations?")) return;
   const deletion = /^\/session\s+(?:"delete"|'delete'|delete)(?:\s|$)/.test(text.trim());
-  if (deletion && !window.confirm("Delete the selected saved session or sessions and their run traces?")) return;
+  if (deletion) {
+    const target = text.trim().match(/\s(['"]?)(all|[a-f0-9]+)\1$/);
+    if (!target) {
+      note("Use /session delete ID or /session delete all.", true);
+      return;
+    }
+    if (!await confirmSessionDeletion(target[2])) return;
+  }
   setBusy(true);
   thinkingStatus.hidden = !isPrompt(text);
   results.replaceChildren();

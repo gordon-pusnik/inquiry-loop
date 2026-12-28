@@ -366,3 +366,52 @@ view.history = [{role: 'user', content: submitted.text, image: picture}];
 globalThis.fetch = getState;
 await eventSource.listeners.done();
 assert.equal(get('thread').children[0].children.at(-1).src, picture);
+
+// Session deletion must work in webviews without native window.confirm support.
+const dialog = get("delete-session");
+dialog.showModal = () => { dialog.open = true; };
+function dismiss(value) {
+  assert.equal(dialog.open, true);
+  if (value !== undefined) dialog.returnValue = value;
+  dialog.open = false;
+  dialog.onclose();
+}
+const deletes = [];
+function deleteRequest(text) {
+  globalThis.fetch = async (url, options) => {
+    assert.equal(url, "/api/commands");
+    deletes.push(JSON.parse(options.body));
+    return {ok: true};
+  };
+  return send(text);
+}
+render({...view, sessions: [{id: "ab1234567890", title: "Sample conversation"}]});
+const singleDelete = get("sessions").children[0].children[1].children[2].dataset.command;
+const allDelete = "/session delete all";
+const cancelled = deleteRequest(singleDelete);
+assert.match(get("delete-description").textContent, /Sample conversation/);
+dismiss("cancel");
+await cancelled;
+assert.equal(deletes.length, 0);
+
+const accepted = deleteRequest(singleDelete);
+dismiss("delete");
+await accepted;
+assert.equal(deletes.length, 1);
+assert.equal(deletes[0].text, singleDelete);
+assert.equal(deletes[0].confirm_delete, true);
+globalThis.fetch = getState;
+await eventSource.listeners.done();
+
+const escaped = deleteRequest(allDelete);
+assert.match(get("delete-heading").textContent, /all saved sessions/);
+dismiss(); // Escape after an earlier confirmation must not reuse "delete".
+await escaped;
+assert.equal(deletes.length, 1);
+
+const allAccepted = deleteRequest(allDelete);
+dismiss("delete");
+await allAccepted;
+assert.equal(deletes.length, 2);
+assert.equal(deletes[1].text, allDelete);
+assert.equal(deletes[1].confirm_delete, true);
