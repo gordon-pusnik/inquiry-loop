@@ -1,6 +1,6 @@
 # Inquiry Loop desktop
 
-The Rust/Tauri window displays the [web interface](web.md) served by a Python process on this computer. Each launch reserves a loopback port. Closing the window shuts down that server. The desktop uses the checkout's `.env` and the web session database by default. Use `--no-trace` or a separate `--db PATH` if desired.
+The Rust/Tauri window displays the [web interface](web.md) served by a Python process on this computer. On macOS and Linux, select a workspace and switch to **Code** to open [Skill Builder](web.md#skill-builder) beside **Skills**. Each launch reserves a loopback port. Closing the window shuts down that server. The desktop uses the checkout's `.env` and, on macOS and Linux, the web session database by default. Use `--no-trace` or a separate `--db PATH` if desired.
 
 ## Rust toolchain
 

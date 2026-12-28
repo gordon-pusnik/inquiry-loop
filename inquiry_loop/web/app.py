@@ -314,6 +314,30 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
     async def state():
         return jobs.snapshot()
 
+    def builder_request(name=None, fields=None):
+        # Serialize workspace access with commands on the controller thread.
+        if controller.mode != "code" or not controller.workspace:
+            raise HTTPException(409, "Choose a workspace and switch to Code first.")
+        manager = controller.skills.manager
+        try:
+            if fields is None:
+                return manager.builder_fields(name)
+            manager.build(fields)
+            change = manager.state()
+            with jobs.lock:
+                jobs.state = {**jobs.state, "skill_change": change}
+            return change
+        except (ValueError, OSError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/skill-builder")
+    async def builder_fields(name: str):
+        return await asyncio.wrap_future(jobs.executor.submit(builder_request, name))
+
+    @app.post("/api/skill-builder")
+    async def preview_skill(fields: dict[str, str]):
+        return await asyncio.wrap_future(jobs.executor.submit(builder_request, fields=fields))
+
     @app.post("/api/commands", status_code=202)
     async def submit(command: Command):
         text = command.text.strip()

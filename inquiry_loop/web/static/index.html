@@ -64,6 +64,7 @@
         <section id="results" class="results" aria-label="Run activity and command results" aria-live="polite"></section>
       </section>
       <form id="composer" class="composer">
+        <div class="skill-tools">
         <details id="skill-picker">
           <summary id="skill-status">Skills</summary>
           <div class="skill-actions">
@@ -79,6 +80,8 @@
           </div>
           <p class="muted" id="skill-description"></p>
         </details>
+        <button type="button" id="open-builder" hidden>Skill Builder</button>
+        </div>
         <button type="button" id="review-skill" hidden>Review pending skill change</button>
         <div id="skill-suggestions" aria-label="Skill suggestions" hidden></div>
         <label for="message" class="visually-hidden">Message or slash command</label>
@@ -126,6 +129,40 @@
       </form>
     </aside>
   </div>
+  <dialog id="skill-builder" aria-labelledby="builder-heading">
+    <form id="builder-form">
+      <h2 id="builder-heading">Skill Builder</h2>
+      <label>Action
+        <select id="builder-action">
+          <option value="create">Create new</option>
+          <option value="edit">Edit existing</option>
+        </select>
+      </label>
+      <label id="builder-choice-label" hidden>Workspace skill
+        <select id="builder-choice"></select>
+      </label>
+      <label>Name
+        <input id="builder-name" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_\-]{0,63}" placeholder="commit-message">
+      </label>
+      <label>Description
+        <textarea id="builder-description" rows="2" required maxlength="512" placeholder="When should the agent use this skill?"></textarea>
+      </label>
+      <label>Instructions
+        <textarea id="builder-instructions" rows="6" required placeholder="Describe the inputs, steps, expected output and how to check it. Markdown is supported."></textarea>
+      </label>
+      <fieldset>
+        <legend>Activation examples</legend>
+        <label>Should activate<input id="builder-activate" required maxlength="1000" placeholder="Write a commit message for my staged changes"></label>
+        <label>Should skip<input id="builder-skip" required maxlength="1000" placeholder="Explain how git commit works"></label>
+        <small class="muted">Examples are for this preview only. You can test them with your model before applying.</small>
+      </fieldset>
+      <p id="builder-error" role="alert" hidden></p>
+      <div class="button-row">
+        <button type="button" id="builder-cancel">Cancel</button>
+        <button class="primary" id="builder-preview" type="submit">Preview changes</button>
+      </div>
+    </form>
+  </dialog>
   <dialog id="skill-manager" aria-labelledby="manager-title">
     <form id="manager-form">
       <h2 id="manager-title">Workspace skills</h2>

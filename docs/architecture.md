@@ -1,6 +1,6 @@
 # Architecture
 
-The CLI and local FastAPI web app share the chat, general agent, and research workflows. Tool-free chat uses one model call per turn. The **general agent** follows a propose → execute → observe loop for tasks such as reading files, searching source code, and looking up web sources. **Research mode** searches Tavily and asks the selected LLM for a cited answer. TypeSafe Jev assesses evidence coverage in shadow mode by default; opt-in enforcement can use that judgment to run one focused follow-up search. All three workflows share the model adapters and session store.
+The CLI and local FastAPI web app share the chat, general agent, and research workflows. The Tauri desktop client displays the web app. The [Windows preview](desktop.md#windows-11-x64-preview) has a smaller feature set. The **general agent** follows a propose → execute → observe loop for tasks such as reading files, searching source code, and looking up web sources. **Research mode** searches Tavily and asks the selected LLM for a cited answer. TypeSafe Jev assesses evidence coverage in shadow mode by default; opt-in enforcement can use that judgment to run one focused follow-up search. All three workflows share the model adapters and session store.
 
 ```mermaid
 flowchart TD
@@ -16,7 +16,7 @@ flowchart TD
     Container -->|Output and exit status| Agent
     Tools -->|Return observation| Agent
     Tools -->|Default web search| Web["Tavily Search API"]
-    Agent <--> Models["OpenAI, MLX-LM, llama.cpp, Strata, AirLLM, and offline stub"]
+    Agent <--> Models["MoE Engine, OpenAI, MLX-LM, llama.cpp, Strata, AirLLM, and offline stub"]
     Agent -->|Final answer| Output["Answer, evidence judgment when available, and run metrics"]
 
     Research -->|Initial search| Tavily["Tavily Search API"]
@@ -38,16 +38,21 @@ The llama.cpp adapter starts a loopback server for the selected GGUF, sends chat
 
 The interactive `/search` and `/download` commands call Hugging Face through its SDK. They operate independently of the loaded model and write downloads to the shared Hugging Face cache. [Model discovery and downloads](cli.md#find-and-download-models)
 
+## Workspace skills
+
+The CLI and web controller share the [skill registry](../inquiry_loop/skills/) and [change manager](../inquiry_loop/skills/management.py). In Code mode, [Skill Builder](web.md#skill-builder) loads an enabled managed skill through `GET /api/skill-builder?name=NAME`. A `POST /api/skill-builder` validates a new definition or revision and returns a preview. The CLI equivalents are `/skill fields NAME` and `/skill build JSON`. Both use the same validation and approval flow as model-generated drafts. Only `/skill apply TOKEN` writes the reviewed change. Pending previews are held in memory.
+
 ## Engine dashboard
 
 FastAPI serves the [dashboard](web.md#engine-dashboard) at `GET /dashboard`. While visible, [dashboard.js](../inquiry_loop/web/static/dashboard.js) polls `GET /api/dashboard` every three seconds, skips overlapping polls, and rebuilds the tiles from each response. The deprecated `/api/strata/dashboard` alias follows the active backend too.
 
 The [API handler](../inquiry_loop/web/app.py) runs monitoring calls in a worker thread so the dashboard can update during inference. Opening the dashboard creates no conversation or model request.
 
+- **MoE Engine** reads `/metrics?json=1` from the MoE server root. The dashboard shows available expert, memory, cache and request metrics.
 - **Strata** uses the configured Strata client to fetch `/metrics?json=1` at the server root above `/v1`. The API passes through the JSON object with a `backend` label. This works before model selection when Strata is the startup backend.
 - **llama.cpp** combines model properties read at startup, live activity from `/slots`, counters from `/metrics`, and timings from successful completions. The adapter retains up to 12 calls in memory. The dashboard receives selected counters and timings without the slot’s prompt or generated text.
 
-The API returns HTTP 404 for an unsupported backend or an unloaded llama.cpp model. Strata timeouts return 504 and other Strata metrics failures return 502. Missing llama.cpp monitoring data leaves the other fields available.
+The API returns HTTP 404 for an unsupported backend or an unloaded llama.cpp model. MoE and Strata metrics timeouts return 504. Other retrieval failures return 502. Missing llama.cpp monitoring data leaves the other fields available.
 
 ## Development runner
 
@@ -71,7 +76,7 @@ With [`--dev-image`](cli.md#compile-and-run-workspace-code), the CLI and web app
 | [`inquiry_loop/request_metrics.py`](../inquiry_loop/request_metrics.py), [`inquiry_loop/response_types.py`](../inquiry_loop/response_types.py) | Token-throughput reporting and shared model response types. |
 | [`inquiry_loop/session_store.py`](../inquiry_loop/session_store.py), [`inquiry_loop/paths.py`](../inquiry_loop/paths.py) | SQLite sessions, execution events, checkpoints and process locks; shared repository paths. `.env` and `.agent/` stay at the root. |
 | [`inquiry_loop/backends/llama_dashboard.py`](../inquiry_loop/backends/llama_dashboard.py) | Extracts llama.cpp slot activity, server counters, cache reuse, and per-call timing data. |
-| [`inquiry_loop/backends/`](../inquiry_loop/backends/) | Model adapters for OpenAI, MLX-LM, llama.cpp, Strata, AirLLM, and the offline stub. |
+| [`inquiry_loop/backends/`](../inquiry_loop/backends/) | Model adapters for MoE Engine, OpenAI, MLX-LM, llama.cpp, Strata, AirLLM, and the offline stub. |
 | [`inquiry_loop/providers/web_search.py`](../inquiry_loop/providers/web_search.py), [`inquiry_loop/providers/jev_eng.py`](../inquiry_loop/providers/jev_eng.py) | Ranked and keyless search providers, and the TypeSafe Jev client. |
 | [`inquiry_loop/providers/hub_models.py`](../inquiry_loop/providers/hub_models.py) | Hugging Face model search and downloads for the interactive CLI. |
 | [`inquiry_loop/incidents/`](../inquiry_loop/incidents/) | Offline `incident_retrieval.py`, cited explanations and bounded lookups in `incident_diagnosis.py`, separate grades in `incident_grading.py`, and the optional verifier in `incident_grounding.py`. |

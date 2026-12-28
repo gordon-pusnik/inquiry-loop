@@ -323,7 +323,8 @@ function managerFields() {
   const action = managerAction.value;
   const needsKey = !["create", "import"].includes(action);
   const needsPath = ["import", "export", "update"].includes(action);
-  const keys = action === "export" ? exportable
+  managerKey.disabled = !needsKey;
+  const keys = !needsKey ? [] : action === "export" ? exportable
     : managed.filter(s => action === "enable" ? s.disabled : action === "disable" ? !s.disabled : true)
              .map(s => s.name);
   managerKey.replaceChildren(...keys.map(key => node("option", key)));
@@ -338,7 +339,7 @@ function managerFields() {
   submit.disabled = unavailable;
   submit.textContent = action === "create" ? "Start in composer" : "Preview";
   get("manager-help").textContent = unavailable ? "No eligible skills for this action."
-    : action === "create" ? "Describe the workflow in your message. Review the draft before saving."
+    : action === "create" ? "Continue in the main message box. To improve a skill, include its name in your request."
     : action === "import" ? "Enter a folder in the server workspace or @ followed by a discovered skill key."
     : action === "export" ? "Use a new folder under an existing workspace directory."
     : action === "remove" ? "The managed copy moves to a hidden archive. The original stays in place."
@@ -355,9 +356,14 @@ get("manager-form").onsubmit = event => {
   const action = managerAction.value;
   manager.close();
   if (action === "create") {
-    message.value = "$" + creatorKey + " " + (message.value || "");
-    message.focus();
+    get("skill-picker").open = false;
+    const prefix = "$" + creatorKey + " ";
+    const draft = message.value || "";
+    message.value = draft.startsWith(prefix) ? draft : prefix + draft;
     suggestSkills();
+    message.focus();
+    message.setSelectionRange(message.value.length, message.value.length);
+    message.scrollIntoView({block: "nearest"});
     return;
   }
   const args = action === "import" ? [] : [managerKey.value];
@@ -369,17 +375,117 @@ for (const id of ["review-close", "review-apply", "review-test", "review-discard
   get(id).onclick = () => review.close();
 }
 
+const builder = get("skill-builder");
+const builderAction = get("builder-action");
+const builderChoice = get("builder-choice");
+const builderPreview = get("builder-preview");
+const builderError = get("builder-error");
+const builderFields = ["name", "description", "instructions", "activate", "skip"];
+let revision = "";
+let builderLoad = 0;
+let previewing = false;
+
+function builderNotice(text) {
+  builderError.textContent = text;
+  builderError.hidden = !text;
+}
+
+async function builderRequest(url, options) {
+  const response = await fetch(url, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(typeof data.detail === "string" ? data.detail : "Check the skill fields.");
+  return data;
+}
+
+async function loadBuilder() {
+  const load = ++builderLoad;
+  const edit = builderAction.value === "edit";
+  get("builder-choice-label").hidden = !edit;
+  builderChoice.disabled = !edit;
+  get("builder-name").readOnly = edit;
+  revision = "";
+  builderNotice("");
+  builderPreview.disabled = edit;
+  for (const key of builderFields) {
+    const field = get("builder-" + key);
+    field.value = "";
+    field.disabled = edit;
+  }
+  if (!edit) return;
+  if (!builderChoice.value) return builderNotice("Choose an enabled workspace skill to edit.");
+  try {
+    const fields = await builderRequest("/api/skill-builder?name=" + encodeURIComponent(builderChoice.value));
+    if (load !== builderLoad) return;
+    revision = fields.revision;
+    for (const key of builderFields) {
+      const field = get("builder-" + key);
+      field.value = fields[key] || "";
+      field.disabled = false;
+    }
+    builderPreview.disabled = false;
+  } catch (error) {
+    if (load === builderLoad) builderNotice(error.message);
+  }
+}
+
+get("open-builder").onclick = () => {
+  if (!get("review-skill").hidden) {
+    review.showModal();
+    return;
+  }
+  const choices = managed.filter(s => !s.disabled).map(s => {
+    const option = node("option", s.name);
+    option.value = s.name;
+    return option;
+  });
+  builderChoice.replaceChildren(...choices);
+  builderAction.value = "create";
+  loadBuilder();
+  builder.showModal();
+  get("builder-name").focus();
+};
+builderAction.onchange = builderChoice.onchange = loadBuilder;
+get("builder-cancel").onclick = () => builder.close();
+builder.oncancel = event => { if (previewing) event.preventDefault(); };
+get("builder-form").onsubmit = async event => {
+  event.preventDefault();
+  if (previewing || builderPreview.disabled || (builderAction.value === "edit" && !revision)) return;
+  const fields = {revision};
+  for (const key of builderFields) fields[key] = get("builder-" + key).value.trim();
+  previewing = true;
+  const controls = Array.from(get("builder-form").elements);
+  const enabled = controls.filter(control => !control.disabled);
+  for (const control of enabled) control.disabled = true;
+  try {
+    const change = await builderRequest("/api/skill-builder", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(fields)
+    });
+    renderSkillChange(change);
+    builder.close();
+    review.showModal();
+  } catch (error) {
+    builderNotice(error.message);
+  } finally {
+    previewing = false;
+    for (const control of enabled) control.disabled = false;
+  }
+};
+
+function renderSkillChange(change) {
+  get("review-skill").hidden = !change;
+  get("skill-diff").textContent = change?.preview || "";
+  get("review-test").hidden = !change?.examples;
+  get("review-apply").dataset.command = change ? command("/skill", "apply", change.token) : "";
+}
+
 function renderSkills(state) {
   skillOptions = state.skills_enabled ? state.skills : [];
   managed = state.managed_skills || [];
   exportable = state.exportable_skills || [];
   creatorKey = skillOptions.find(s => s.creator)?.key;
   get("manage-skills").hidden = state.mode !== "code" || !state.workspace;
-  const change = state.skill_change;
-  get("review-skill").hidden = !change;
-  get("skill-diff").textContent = change?.preview || "";
-  get("review-test").hidden = !change?.examples;
-  get("review-apply").dataset.command = change ? command("/skill", "apply", change.token) : "";
+  get("open-builder").hidden = get("manage-skills").hidden || !!state.windows_preview;
+  renderSkillChange(state.skill_change);
   get("skill-status").textContent = state.skill_status || "Skills";
   pinnedSkill = state.skill_pin || null;
   const scope = JSON.stringify([state.backend, state.model, state.mode, state.session, pinnedSkill]);

@@ -104,6 +104,50 @@ class WebTests(unittest.TestCase):
         self.assertIn("No connectors registered.", str(self.run_command("/connectors")))
         self.assertIsNone(self.state()["session"])
 
+    def test_skill_builder(self):
+        url = "/api/skill-builder"
+        fields = dict(name="first", description="Review: staged changes", instructions="Read the diff.",
+                      activate="Review my patch", skip="Explain git")
+        def preview(**changes):
+            return self.client.post(url, json={**fields, **changes}, headers={"Origin": ORIGIN})
+
+        def apply():
+            self.run_command("/skill apply " + self.state()["skill_change"]["token"])
+
+        self.assertEqual(preview().status_code, 409)
+        self.run_command("/code")
+        self.assertEqual(preview(skip=fields["activate"]).status_code, 422)
+        change = preview().json()
+        self.assertTrue(change["examples"])
+        first = self.workspace / ".skills/first/SKILL.md"
+        self.assertFalse(first.exists())
+        self.assertEqual(preview(name="second").status_code, 422)
+        self.assertEqual(self.state()["skill_change"], change)
+        apply()
+        original = first.read_bytes()
+        self.assertEqual(preview().status_code, 422)
+        self.assertEqual(preview(name="second").status_code, 200)
+        apply()
+        self.assertEqual(first.read_bytes(), original)
+        self.assertEqual(self.client.get(url, params={"name": "../first"}).status_code, 422)
+        saved = self.client.get(url, params={"name": "first"}).json()
+        for key in ("name", "description", "instructions"):
+            self.assertEqual(saved[key], fields[key])
+        companion = first.parent / "references"
+        companion.mkdir()
+        (companion / "notes.md").write_text("keep")
+        revision = saved["revision"]
+        self.assertIn("+New steps", preview(revision=revision, instructions="New steps").json()["preview"])
+        self.run_command("/skill discard")
+        self.assertEqual(first.read_bytes(), original)
+        preview(revision=revision, instructions="New steps")
+        apply()
+        self.assertIn("New steps", first.read_text())
+        self.assertEqual((companion / "notes.md").read_text(), "keep")
+        self.assertEqual(preview(revision=revision).status_code, 422)
+        self.run_command("/skill build " + shlex.quote(json.dumps(dict(fields, name="third"))))
+        self.assertIn("Create third", self.state()["skill_change"]["preview"])
+
     def test_manage_workspace_skill_from_browser(self):
         source = self.workspace / "incoming skill"
         source.mkdir()

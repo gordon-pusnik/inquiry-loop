@@ -23,7 +23,7 @@ To use Strata, set `STRATA_BASE_URL` in the web server's `.env`, then choose **S
 
 ## Workflows
 
-For image attachments with Strata or llama.cpp, configure the vision model on the server running Inquiry Loop. Set `STRATA_VISION_MODELS` if Strata omits image capability metadata, or configure a [matching llama.cpp projector](cli.md#vision-ggufs). Restart the web process after changing `.env`.
+For MoE image attachments, select a model that advertises image input. For image attachments with Strata or llama.cpp, configure the vision model on the server running Inquiry Loop. Set `STRATA_VISION_MODELS` if Strata omits image capability metadata, or configure a [matching llama.cpp projector](cli.md#vision-ggufs). Restart the web process after changing `.env`.
 
 When you download a GGUF from the Model library, Inquiry Loop also caches a matching multimodal projector from the same Hugging Face revision when it can select one unambiguously.
 
@@ -67,7 +67,7 @@ Create directories with `run_shell` using `mkdir -p python/capstone/testing`, th
 
   Use `git log -1 --pretty=fuller HEAD` for commit details or `git log -1 --format="%H %s%n%b" HEAD` for the hash, subject, and body. For line previews, `head -25 FILE` and `head -n 25 FILE` accept any positive line count within the command's output and time limits.
 - **Public research** uses Tavily and a selected synthesis model. Switch among off, shadow, and enforce in the interface or enter `/research enforce 0.65`. Sources show their citation IDs and clickable URLs. The app expands grouped citations such as `[S1, S2]` and accepts a follow-up plan returned in a single JSON code block. Research skips confirmed 404 and 410 responses before synthesis. The Jev verdict appears below the sources, including when you reopen a saved session. Enforce shows both checks when it reassesses evidence from a focused follow-up.
-- **Model library** lists the local Hugging Face cache or models available through the configured OpenAI or Strata API. Hub search shows up to five unique repositories, each with a format, a VRAM estimate, and a **Download** button. When a GGUF repository offers several variants, each appears in one row with a **Download** button and its download size in GiB. The size includes all shards for a split variant and shows **Size unknown** if Hugging Face lacks complete size metadata. Runtime memory also includes the context cache and inference buffers. Completed model downloads offer a load action. Use `/model 1` after a list or select the model directly. Explicit browser paths must be in the cache or match the startup model path.
+- **Model library** lists the local Hugging Face cache or models available through the configured MoE, OpenAI or Strata API. Hub search shows up to five unique repositories, each with a format, a VRAM estimate, and a **Download** button. When a GGUF repository offers several variants, each appears in one row with a **Download** button and its download size in GiB. The size includes all shards for a split variant and shows **Size unknown** if Hugging Face lacks complete size metadata. Runtime memory also includes the context cache and inference buffers. Completed model downloads offer a load action. Use `/model 1` after a list or select the model directly. Explicit browser paths must be in the cache or match the startup model path.
 - **Delete a cached model** from its row in the local Model library, or enter `/model delete NUMBER`. The preview lists the exact files and estimated disk space. If the model is loaded, use **Unload local model** in the web app or `/model unload` in the CLI that holds it, then retry. A partial deletion offers **Review remaining files**. Shared cache files and saved conversations are preserved. [Cache deletion details](cli.md#delete-a-cached-model)
 - **Sessions** provides resume, rename, run statistics, and deletion. Choose **Rename** beside a saved session, or enter `/session ID rename "TITLE"` in the composer. Selecting a saved session loads its original model if needed, then restores its conversation and mode in the matching workspace. Sessions created from the cache picker load the saved revision. External model files and endpoints require the corresponding startup configuration. In the browser and desktop app, **Delete** opens an in-app confirmation for one session. **Delete all sessions** removes every saved session and its run traces in the current database across workspaces. Choose **Cancel** or press Escape to keep them. Use **End workspace session** to release model resources and reset the active conversation.
 - **New conversation** opens a blank thread with Code selected. You can switch to Chat or Research before sending your first prompt. The session appears in Saved sessions once the first prompt starts a run in the selected mode. Earlier threads are still available in Saved sessions.
@@ -114,6 +114,7 @@ For a separate terminal view on the server machine, run [`python3 agent.py --das
 
 Open **Dashboard** in a second tab or visit `/dashboard` on the same host and port. The page refreshes every three seconds while visible and follows model changes in the shared workspace. A short request can finish between refreshes. Check **Recent Requests** for completed calls.
 
+- **[MoE Engine](#moe-engine)** shows available server metrics including prompt progress, token speeds, memory, expert residency and cache reuse.
 - **Strata** reads the server’s metrics, including live state, hardware readings and request history when available. You can open it before the first prompt if you started the app with Strata.
 - **llama.cpp** shows slot activity, queued requests, generated tokens and context usage while the model runs. Server totals and peak context reset when the private server restarts. The last 12 successful calls provide prompt reuse, prefill and decode timings, and speed trends. This history stays in memory for the model’s lifetime and excludes prompt and response text. Draft acceptance appears when speculative decoding reports drafts.
 
@@ -176,14 +177,7 @@ If MoE rejects malformed tool arguments, Code mode can [request a corrected call
 
 For the M20.8 or M20.9 gateway, start `sh start_m209.sh` for M20.9 or `sh start_m208.sh` for M20.8 in moe-profiler
 with the other engine stopped. Use **List models** or `/models moe`.
-With both models available, `/model 1` selects Qwen3 and `/model 2`
-selects Qwen4. Numbers refer to the latest list. The first prompt loads
-the selection and may take a few minutes. Switching releases the old
-model and its prompt cache for all clients. Saved chats stay on disk.
-Both models work without Q when their SSD copies are installed.
-For a Qwen3 installation on Q alone, keep it attached until Qwen4
-has answered again. Without an explicit choice, MoE uses the
-single active model advertised by the server unless MOE_MODEL is set.
+Choose the number beside the desired model in the latest list. The first prompt may take a few minutes while the gateway loads the selection. Switching models can affect other clients and clear the server’s prompt cache. Saved chats remain on disk. Keep any drive containing required weights attached. Without an explicit choice or `MOE_MODEL`, Inquiry Loop uses the only listed model or the single active model advertised by a multi-model server.
 
 For the single-model server, use the following setup.
 
@@ -226,7 +220,7 @@ Gmail is disabled in LAN mode. Local tabs and the CLI share one Keychain grant p
 
 ## Skills
 
-Expand **Manual skills** above the composer to choose a skill for the current mode. Check the source and warnings, then use **Preview** to read the instructions in the activity area. Choose **Pin** to apply the selection. The heading confirms the active pin. When you reopen a conversation, the picker selects its saved skill or shows **Choose a skill…** if no skill is pinned. **Clear pin** removes it. For one request, type `$` at the beginning of a message and choose a suggestion, or press Tab when only one match remains.
+Expand the skills panel above the message box (initially **Manual skills · no pin**) to choose a skill for the current mode. Check the source and warnings, then use **Preview** to read the instructions in the activity area. Choose **Pin** to apply the selection. The heading confirms the active pin. When you reopen a conversation, the picker selects its saved skill or shows **Choose a skill…** if no skill is pinned. **Clear pin** removes it. For one request, type `$` at the beginning of a message and choose a suggestion, or press Tab when only one match remains.
 
 The running web controller shares its selections across connected browser tabs. Use **Refresh list** after editing or adding skills on the server.
 
@@ -299,7 +293,19 @@ Enable **Show tool calls** to inspect requested paths and helper output. Helpers
 
 ### Creating and managing skills
 
-In **Code** with a workspace, expand the skills panel and choose **Manage skills**. Select **Create or improve with skill-creator**, then **Start in composer**. Describe the workflow, or ask the model to turn the preceding successful task into a skill. Use a tool-capable model.
+#### Skill Builder
+
+In **Code** with a workspace, choose **Skill Builder** beside **Skills** in the browser or Tauri. Your unsent message stays in the composer.
+
+1. Keep **Create new** or choose **Edit existing** and select an enabled, managed Code skill. Editing loads the saved description and instructions and keeps the name fixed.
+2. Enter a name, a short description of when to use the skill, Markdown instructions, and two different requests that should activate and skip it.
+3. Choose **Preview changes**. Review the destination and diff, then choose **Apply change** to save or **Discard** to abandon the preview. If a change is pending, **Skill Builder** opens that review first. Apply or discard it before starting another draft.
+
+New skills are Code-only and live under `.skills/NAME/SKILL.md`. Editing preserves companion files and metadata values but may reformat YAML and remove comments. Examples belong to the preview only. Building works without inference. **Test examples** requires a tool-capable model.
+
+#### Conversational creation and management
+
+In **Code** with a workspace, expand the skills panel and choose **Manage skills**. Select **Create or improve with skill-creator**, then **Start in composer**. The dialog closes and places `$skill-creator` in the main message box before any unsent text. No skill selection or source folder is required. To improve an existing skill, include its name in the message. Describe the workflow, or ask the model to turn the preceding successful task into a skill. Use a tool-capable model.
 
 Open **Review pending skill change** to inspect the destination and diff. **Test examples** checks a matching request and a near miss with the selected model. It sends the examples and description to that model and runs no returned tools. Check the results in activity, reopen the preview and choose **Apply change** or **Discard**. A new preview replaces the pending one across connected tabs.
 

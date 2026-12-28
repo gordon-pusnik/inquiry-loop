@@ -2,11 +2,14 @@
 
 from dataclasses import dataclass
 from difflib import unified_diff
+import json
 import os
 from pathlib import Path
 import re
 import secrets
 from tempfile import TemporaryDirectory
+
+import yaml
 
 from inquiry_loop.workspace_files import database_path, protected, session_file
 from .loader import MAX_BYTES, directory_handle, read_skill, _read
@@ -16,9 +19,9 @@ from .resources import FILE_LIMIT, _relative
 MARKER = ".inquiry-loop-managed"
 STAMP = "inquiry-loop-v1\n"
 LIMIT = 512 * 1024
-HELP = ("/skill manage | import FOLDER|@KEY | update NAME FOLDER | export KEY FOLDER | "
+HELP = ("/skill manage | fields NAME | build JSON | import FOLDER|@KEY | update NAME FOLDER | export KEY FOLDER | "
         "disable|enable|remove NAME | preview | test | apply TOKEN | discard")
-ACTIONS = {"manage", "import", "update", "export", "disable", "enable", "remove",
+ACTIONS = {"fields", "build", "manage", "import", "update", "export", "disable", "enable", "remove",
            "preview", "apply", "discard", "test"}
 
 
@@ -236,6 +239,10 @@ class SkillManager:
         action, *params = args
         if not self.workspace:
             raise ValueError("Configure a workspace for skill management.")
+        if action == "fields" and len(params) == 1:
+            return json.dumps(self.builder_fields(params[0]), ensure_ascii=False)
+        if action == "build" and len(params) == 1:
+            return self.build(json.loads(params[0]))
         if action == "manage" and not params:
             rows = [item["name"] + (" (disabled)" if item["disabled"] else "") for item in self.inventory()]
             return "\n".join([HELP, *rows])
@@ -327,8 +334,46 @@ class SkillManager:
         self.registry._current = None
         return f"Applied {action} for {name}. Registry refreshed."
 
+    def builder_fields(self, name):
+        target, _ = self._existing(name)
+        if target.name != name:
+            raise ValueError("Enable this skill before editing it.")
+        skill, body = read_skill(target)
+        if skill.name != name or "code" not in skill.metadata.get("modes", ["code"]):
+            raise ValueError("Choose a managed Code skill with a matching folder name.")
+        return dict(name=name, description=skill.description, instructions=body,
+                    revision=skill.digest)
+
+    def build(self, fields):
+        """Preview structured input using the same checks as draft_skill."""
+        if self.pending:
+            raise ValueError("Apply or discard the pending skill change first.")
+        keys = ("name", "description", "instructions", "activate", "skip")
+        if not isinstance(fields, dict) or not all(
+                isinstance(fields.get(k), str) and fields[k].strip() for k in keys):
+            raise ValueError("Complete all five Skill Builder fields.")
+        name, description, instructions, activate, skip = (fields[k].strip() for k in keys)
+        target = self.root / _name(name)
+        before = {}
+        metadata = {"name": name, "modes": ["code"]}
+        if fields.get("revision"):
+            target, before = self._existing(name)
+            skill = _validate(before)
+            if target.name != name or skill.name != name or skill.digest != fields["revision"]:
+                raise ValueError("The skill changed. Reopen Skill Builder to reload it.")
+            metadata = skill.metadata
+        elif os.path.lexists(target):
+            raise ValueError("That name already exists. Choose Edit existing or another name.")
+        metadata["description"] = description
+        header = yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True)
+        definition = f"---\n{header}---\n{instructions}\n"
+        return self._draft(definition, activate, skip, None, (target, before))
+
     def draft(self, *, definition, activate, skip, files=None):
         """Model-facing operation. It cannot commit or select the destination path."""
+        return self._draft(definition, activate, skip, files)
+
+    def _draft(self, definition, activate, skip, files, destination=None):
         self.pending = None
         if not self.workspace:
             raise ValueError("Configure a workspace first.")
@@ -354,7 +399,10 @@ class SkillManager:
             raise ValueError("Use a concise description (512 characters or less) and allow Code mode.")
         target = self.root / name
         action, before = "create", {}
-        if os.path.lexists(target):
+        if destination:
+            target, before = destination
+            action = "update" if before else "create"
+        elif os.path.lexists(target):
             target, before = self._existing(name)
             action = "update"
         return self._propose(action, name, target, before, {**before, **additions}, (activate, skip))

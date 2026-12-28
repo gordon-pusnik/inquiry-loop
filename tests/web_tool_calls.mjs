@@ -287,13 +287,89 @@ render({...view, mode: "code", workspace: "/project", skills_enabled: true, skil
         managed_skills: [{name: "local", disabled: false}],
         skill_change: {token: "abc", examples: true, preview: "+ <script>"}});
 assert.equal(get("manage-skills").hidden, false);
+for (const managed_skills of [[], [{name: "local", disabled: false}]]) {
+  render({...view, mode: "code", workspace: "/project", skills_enabled: true, managed_skills,
+          skills: [...codeSkills, {key: "skill-creator", creator: true}],
+          skill_change: {token: "abc", examples: true, preview: "+ <script>"}});
+  get("skill-choice").value = "local";
+  get("manager-action").value = "create";
+  const dialog = get("skill-manager");
+  dialog.showModal = () => { dialog.open = true; };
+  dialog.close = () => { dialog.open = false; };
+  const box = get("message");
+  box.value = "Write a skill";
+  box.setSelectionRange = (a, b) => assert.deepEqual([a, b], [box.value.length, box.value.length]);
+  box.scrollIntoView = () => {};
+  for (let i = 0; i < 2; i++) {
+    get("skill-picker").open = true;
+    get("manage-skills").onclick();
+    assert.equal(get("manager-key").children.length, 0);
+    assert.equal(get("manager-key").disabled, true);
+    assert.equal(get("manager-key-label").hidden, true);
+    assert.equal(get("manager-path-label").hidden, true);
+    assert.equal(get("manager-submit").disabled, false);
+    get("manager-form").onsubmit({preventDefault() {}});
+    assert.equal(dialog.open, false);
+    assert.equal(get("skill-picker").open, false);
+    assert.equal(document.activeElement, box);
+    assert.equal(box.value, "$skill-creator Write a skill");
+  }
+  box.value = "";
+}
+const previousFetch = globalThis.fetch;
+const skillBuilder = get("skill-builder");
+skillBuilder.showModal = () => { skillBuilder.open = true; };
+skillBuilder.close = () => { skillBuilder.open = false; };
+get("skill-review").showModal = () => { get("skill-review").open = true; };
+assert.equal(get("skill-diff").textContent, "+ <script>");
+assert.equal(get("review-apply").dataset.command, "/skill 'apply' 'abc'");
+get("open-builder").onclick();
+assert.equal(get("skill-review").open, true);
+get("skill-review").open = false;
+render({...view, mode: "code", workspace: "/project", skills_enabled: true, skills: codeSkills,
+        managed_skills: [{name: "local", disabled: false}]});
+assert.equal(get("open-builder").hidden, false);
+get("message").value = "Keep this draft";
+get("open-builder").onclick();
+assert.equal(get("builder-choice-label").hidden, true);
+assert.equal(get("builder-name").value, "");
+get("builder-cancel").onclick();
+assert.equal(skillBuilder.open, false);
+assert.equal(get("message").value, "Keep this draft");
+get("open-builder").onclick();
+get("builder-action").value = "edit";
+get("builder-choice").value = "local";
+globalThis.fetch = async url => {
+  assert.equal(url, "/api/skill-builder?name=local");
+  return {ok: true, json: async () => ({name: "local", instructions: "Original", revision: "v1"})};
+};
+await get("builder-action").onchange();
+assert.equal(get("builder-name").readOnly, true);
+assert.equal(get("builder-instructions").value, "Original");
+get("builder-instructions").value = "Updated";
+get("builder-form").elements = [];
+globalThis.fetch = async () => ({ok: false, json: async () => ({detail: "Try again"})});
+await get("builder-form").onsubmit({preventDefault() {}});
+assert.equal(get("builder-error").textContent, "Try again");
+assert.equal(skillBuilder.open, true);
+globalThis.fetch = async (url, options) => {
+  assert.equal(JSON.parse(options.body).revision, "v1");
+  assert.equal(JSON.parse(options.body).instructions, "Updated");
+  return {ok: true, json: async () => ({token: "new", preview: "+Updated", examples: true})};
+};
+await get("builder-form").onsubmit({preventDefault() {}});
+assert.equal(get("skill-review").open, true);
+assert.equal(get("skill-diff").textContent, "+Updated");
+assert.equal(get("message").value, "Keep this draft");
+get("message").value = "";
+globalThis.fetch = previousFetch;
 get("manager-action").value = "disable";
 get("manager-action").onchange();
 assert.equal(get("manager-key").children[0].textContent, "local");
 assert.equal(get("manager-path").disabled, true);
 assert.equal(get("review-skill").hidden, false);
-assert.equal(get("skill-diff").textContent, "+ <script>");
-assert.equal(get("review-apply").dataset.command, "/skill 'apply' 'abc'");
+assert.equal(get("skill-diff").textContent, "+Updated");
+assert.equal(get("review-apply").dataset.command, "/skill 'apply' 'new'");
 assert.equal(get("review-test").hidden, false);
 render(view);
 assert.equal(get("review-skill").hidden, true);

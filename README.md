@@ -11,17 +11,13 @@ Inquiry Loop is a Python CLI, local FastAPI web app, and [Tauri desktop client f
 
 ## Getting Started
 
-Run commands from the repository root with Python 3.11 or newer. Try the scripted tool loop without installing dependencies or setting credentials:
-
-```bash
-python3 agent.py --stub --no-trace "List the files here"
-```
-
-Create and activate a virtual environment before installing dependencies:
+Run commands from the repository root with Python 3.11 or newer. Create a virtual environment and install the CLI dependencies. The offline stub needs no model or API credentials.
 
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+python3 -m pip install -r requirements.txt
+python3 agent.py --stub --no-trace "List the files here"
 ```
 
 To try the browser interface with the offline stub:
@@ -35,12 +31,11 @@ Open `http://127.0.0.1:8765`. Use the controls or enter `/help` in the composer 
 
 In a second terminal, run `python3 agent.py --dashboard` to [monitor running CLI and web instances](docs/cli.md#standalone-terminal-dashboard) on this machine. The monitor follows engine changes and uses no additional model. On an inference host serving remote clients, use `python3 agent.py --dashboard --engine moe` or `--engine strata` to read server metrics directly.
 
-With Strata or llama.cpp selected, open the [engine dashboard](docs/web.md#engine-dashboard) in a second tab to follow inference activity, token speeds, and recent requests. The tiles change with the active backend. Strata can also report hardware usage.
+With MoE Engine, Strata or llama.cpp selected, open the [engine dashboard](docs/web.md#engine-dashboard) in a second tab to follow inference activity, token speeds, and recent requests. The tiles change with the active backend. MoE and Strata can also report hardware usage.
 
-For CLI-only use, install the base dependencies. Create `.env` to configure a real model backend:
+Create `.env` to configure a real model backend:
 
 ```bash
-python3 -m pip install -r requirements.txt
 [ -f .env ] || cp .env.example .env
 ```
 
@@ -58,6 +53,10 @@ Use `/models openai gpt-6.2` to see matching models available to your API projec
 For **MoE Engine**, start the separate moe-profiler server, then run `python3 agent.py --llm moe -i` or select **MoE Engine** in the web model library. [Setup](docs/cli.md#moe-engine) · [Dashboard](docs/web.md#moe-engine)
 
 For Strata, set `STRATA_BASE_URL` in `.env` to the endpoint on this machine or another reachable host. In the web Model library, select **Strata** and click **List models**. In the CLI, use `/models strata` and `/model NUMBER`, or start with `python3 agent.py --llm=strata -i`. [Strata configuration](docs/cli.md#strata)
+
+### Create a reusable skill
+
+In the browser or the macOS or Linux desktop app, select a workspace, switch to **Code** and open [Skill Builder](docs/web.md#skill-builder). Enter instructions and two activation examples, preview the changes and choose **Apply change**. You can also [build skills in the CLI](docs/cli.md#creating-and-managing-skills) or ask `$skill-creator` to draft a workflow with a tool-capable model.
 
 ### Run a local GGUF with llama.cpp
 
@@ -126,7 +125,7 @@ In `/code`, ask the agent to read a PNG, JPEG, GIF, or WebP file. In the browser
 - [CLI and configuration](docs/cli.md): backends, research modes, interactive sessions, and data handling
 - [Architecture](docs/architecture.md): workflows and repository layout
 - [Optional Go worker](docs/worker.md) for local llama.cpp or fixture monitoring via `--worker-status` and `/worker`
-- [Private AI platform roadmap](docs/platform-plan.md) with planned Go infrastructure, Rust and Tauri desktop development, and milestone checks
+- [Skills and automatic selection](docs/web.md#skills) and [Gmail sign-in on macOS](docs/web.md#gmail-sign-in-on-macos)
 - [Tests and benchmarks](docs/benchmarks.md): commands, findings, and recorded results
 
 ## License

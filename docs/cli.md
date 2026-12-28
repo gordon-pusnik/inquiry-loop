@@ -9,6 +9,9 @@ Run these commands from the repository root. See the [Getting Started](../README
 | Setting | Used by |
 | --- | --- |
 | `DEFAULT_LLM` | Startup backend for CLI, web and desktop. Choose `moe` (default), `strata`, `llama`, `mlx`, `openai`, `airllm` or `stub`. An unset or blank value selects MoE. Explicit `--llm` or CLI `--stub` overrides the setting. |
+| `MOE_BASE_URL`, `MOE_MODEL`, `MOE_API_KEY` | [MoE Engine](#moe-engine) endpoint, model override and API key. The default endpoint is `http://127.0.0.1:8091/v1`. |
+| `MOE_TIMEOUT`, `MOE_MAX_TOKENS`, `MOE_CONTEXT_SIZE` | Request timeout in seconds, reply limit and optional client context budget. |
+| `INQUIRY_SKILL_PATH` | Additional [skill directories](#using-your-own-skills) to search. |
 | `INQUIRY_TOKEN_RECOVERY`, `INQUIRY_RECOVERY_CALLS`, `INQUIRY_MALFORMED_TOOL_RETRIES`, `INQUIRY_TOKEN_MARGIN` | [Optional context budgeting](#context-budgeting) for CLI and web. Off by default. |
 | `INQUIRY_CONTEXT_COMPACTION`, `INQUIRY_AUTO_COMPACT`, `INQUIRY_COMPACT_TARGET` | [Automatic context compaction](#automatic-context-compaction) for CLI and web. Off by default. |
 | `INQUIRY_GMAIL_CLIENT_FILE` | Absolute path to a Google Desktop app JSON file. Export before starting the [local Gmail connector](#gmail-sign-in-on-macos). |
@@ -563,12 +566,13 @@ Outside Inquiry Loop, use `hf models ls --search TERM --filter mlx --limit 5` (o
 
 | Backend | Run command | Setup |
 | --- | --- | --- |
+| **MoE Engine** (default) | `python3 agent.py --llm moe -i` | Start the [MoE server](#moe-engine) or configure a tunnel to it. |
 | **OpenAI** | `python3 agent.py --llm=openai -i` | Set `OPENAI_API_KEY`. |
 | **MLX-LM** | `python3 agent.py --llm=mlx -i` | Apple Silicon with compatible weights. Code mode requires a tokenizer with native tool calling. Use `--model` for a model repository or `--model-path` for a local directory. |
 | **llama.cpp** | `python3 agent.py --llm=llama --model-path /path/to/model.gguf -i` | Install the unified `llama` CLI or `llama-server` and use a local instruct GGUF with a tool-aware chat template. |
 | **Strata** | `python3 agent.py --llm=strata -i` | Start Strata and load a model. Copy the serving URL and model ID from its Serving screen. |
 | **AirLLM** | `python3 agent.py --llm=airllm --model-path /path/to/Qwen3-snapshot -i` | Experimental Apple Silicon backend. Install compatible AirLLM and MLX packages separately and supply a local dense Qwen3 snapshot. |
-| **Offline stub** | `python3 agent.py --stub --no-trace` | Runs a fixed file-tool demonstration with Python’s standard library. |
+| **Offline stub** | `python3 agent.py --stub --no-trace` | Uses the installed CLI dependencies to run a scripted demonstration without inference. |
 
 For MLX, set `MLX_MODEL` in `.env` or select a model on the command line. The built-in fallback is `mlx-community/Qwen3-4B-4bit`. The example config selects `mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit`. First use may download the selected weights, which are kept in the Hugging Face cache. `MLX_MAX_TOKENS` and `MLX_MAX_CONTEXT_TOKENS` control output and total context. The prompt must fit within the context after reserving the output budget.
 
@@ -648,14 +652,7 @@ With API inference, prompts and tool observations can be sent to the configured 
 
 For the M20.8 or M20.9 gateway, start `sh start_m209.sh` for M20.9 or `sh start_m208.sh` for M20.8 in moe-profiler
 with the other engine stopped. Use **List models** or `/models moe`.
-With both models available, `/model 1` selects Qwen3 and `/model 2`
-selects Qwen4. Numbers refer to the latest list. The first prompt loads
-the selection and may take a few minutes. Switching releases the old
-model and its prompt cache for all clients. Saved chats stay on disk.
-Both models work without Q when their SSD copies are installed.
-For a Qwen3 installation on Q alone, keep it attached until Qwen4
-has answered again. Without an explicit choice, MoE uses the
-single active model advertised by the server unless MOE_MODEL is set.
+Choose the number beside the desired model in the latest list. The first prompt may take a few minutes while the gateway loads the selection. Switching models can affect other clients and clear the server’s prompt cache. Saved chats remain on disk. Keep any drive containing required weights attached. Without an explicit choice or `MOE_MODEL`, Inquiry Loop uses the only listed model or the single active model advertised by a multi-model server.
 
 For the single-model server, use the following setup.
 
@@ -822,6 +819,14 @@ $skill-creator Turn our Python review into a python-review skill. Include a shor
 The creator can read workspace files and prepare a draft. Review the destination, diff, warnings and two example requests. `/skill test` sends the description and each example separately to the active model, which may be hosted. It reports whether the model selected the draft for the match and skipped the near miss. These checks are advisory and never run a returned tool call. They test routing in isolation. Actual Auto selection also depends on trust, competing skills and context limits.
 
 Copy the exact `/skill apply TOKEN` command from the preview to save, or use `/skill discard`. A new proposal replaces the previous one. Pending changes live in memory and expire on reset or exit. After applying, try `$python-review Review my latest changes`. To revise it, ask `$skill-creator Improve python-review by checking exception handling`. Existing companion files carry forward in creator drafts.
+
+For the [Skill Builder](web.md#skill-builder) workflow without inference, enter Code mode and pass one quoted JSON object. For example, run
+
+```text
+/skill build '{"name":"commit-summary","description":"Summarize staged changes","instructions":"Read the staged diff and write a concise subject line.","activate":"Write a commit subject","skip":"Explain git add"}'
+```
+
+For an edit, run `/skill fields commit-summary`, keep the returned name and revision, edit the description or instructions, and add fresh `activate` and `skip` examples. Pass that object to `/skill build`. Review with `/skill preview`, optionally run `/skill test`, then use `/skill apply TOKEN` or `/skill discard`.
 
 Use `/skill manage` to list managed copies. Each operation below prepares a preview and needs its own approval.
 
