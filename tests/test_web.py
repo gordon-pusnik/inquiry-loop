@@ -1247,6 +1247,7 @@ class WebTests(unittest.TestCase):
             events = self.run_command("Next", client=client)
             notices = [e["payload"]["message"] for e in events if e["kind"] == "notice"]
             self.assertEqual(len(notices), 1)
+            self.assertTrue(next(e["payload"] for e in events if e["kind"] == "notice")["tool_activity"])
             self.assertIn("Auto-compaction · estimated prompt", notices[0])
             self.assertIn("target met (250)", notices[0])
             self.assertEqual(model.respond.call_count, 2)

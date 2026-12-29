@@ -45,7 +45,7 @@ h2 { font-size: 1rem; }
 #token-recovery[data-label="Invalid settings"] { color: #ffb8bc; }
 .workhead p { color: var(--muted); margin-top: .2rem; }
 .workhead-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: .6rem; }
-.tool-call-setting { display: flex; align-items: center; gap: .35rem; }
+.tool-call-setting:not([hidden]) { display: inline-flex; align-items: center; gap: .35rem; white-space: nowrap; }
 .tool-call-setting input { width: auto; margin: 0; accent-color: var(--accent); }
 .workspace { width: 100%; max-width: 66rem; margin-inline: auto; padding: 1.4rem clamp(1rem, 3vw, 2.75rem); display: flex; flex-direction: column; gap: 1rem; min-width: 0; min-height: 0; }
 .workspace > :not(.conversation-scroll) { flex: none; }

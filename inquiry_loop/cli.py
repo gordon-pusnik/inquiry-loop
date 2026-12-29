@@ -459,7 +459,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                 continue
             if isinstance(models.model, StubModel):
                 models.model.i = 0
-            metrics = RequestMetrics(warn=print)
+            metrics = RequestMetrics(warn=print, detail=print if show_tool_calls else lambda _: None)
             busy = True
             evidence_checks.clear()
             started = time.perf_counter()

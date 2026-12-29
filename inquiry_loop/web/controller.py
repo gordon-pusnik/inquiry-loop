@@ -295,7 +295,10 @@ class Controller:
             if not accepts_images(model):
                 raise ValueError('This model cannot receive images. Select a vision-capable model and retry.')
             workflow = partial(workflow, user_image=image)
-        metrics = RequestMetrics(warn=lambda message: emit("notice", {"message": message}))
+        metrics = RequestMetrics(
+            warn=lambda message: emit("notice", {"message": message}),
+            detail=lambda message: emit("notice", {"message": message, "tool_activity": True}),
+        )
         started = time.perf_counter()
         runner = self._runner()
         settings = self.evidence if self.mode == "research" else None

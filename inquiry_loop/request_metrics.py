@@ -38,8 +38,9 @@ def _context_pressure(counts):
 
 
 class RequestMetrics:
-    def __init__(self, warn=None):
+    def __init__(self, warn=None, *, detail=None):
         self.warn = warn
+        self.detail = warn if detail is None else detail
         self.tokens = 0.0
         self.seconds = 0.0
         self.kind = None
@@ -59,9 +60,11 @@ class RequestMetrics:
         self.summary_status = None
 
     def notify_preflight(self, report):
-        if self.warn and self._preflight_notified is None:
-            self.warn(describe_preflight(report))
-            self._preflight_notified = report
+        if self._preflight_notified is None:
+            notify = self.warn if "skipped" in report else self.detail
+            if notify:
+                notify(describe_preflight(report))
+                self._preflight_notified = report
 
     def record_attempt(self, model, stats, original=None, prompt=None, *, already_omitted=False,
                        continuation=False, preflight=None):

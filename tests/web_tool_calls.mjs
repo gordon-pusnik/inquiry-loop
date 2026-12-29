@@ -151,6 +151,12 @@ await command;
 showEvent({ kind: "request", payload: { text: "A request that fails after starting" } });
 showEvent({ kind: "tool_recovery", payload: {} });
 assert.match(results.children.at(-1).textContent, /one smaller operation/);
+for (const message of ["Preparing a working note", "Working note shortened", "Auto-compaction"]) {
+  showEvent({kind: "notice", payload: {message, tool_activity: true}});
+  assert.equal(results.children.at(-1).classList.has("tool-call"), true);
+}
+showEvent({kind: "notice", payload: {message: "Working note unavailable"}});
+assert.equal(results.children.at(-1).classList.has("tool-call"), false);
 const countBeforeRecovery = results.children.length;
 showEvent({ kind: "tool_recovery", payload: {notice_sent: true} });
 assert.equal(results.children.length, countBeforeRecovery);

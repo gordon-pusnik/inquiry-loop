@@ -259,8 +259,8 @@ def prepare_working_note(model, context, metrics, messages, request):
         prompt = [{"role":"system", "content":instruction},
                   {"role":"user", "content":json.dumps(payload, ensure_ascii=False)}]
         context.check_cancelled()
-        if metrics is not None and metrics.warn:
-            metrics.warn("Preparing a working note for an earlier file read with tools disabled.")
+        if metrics is not None and metrics.detail:
+            metrics.detail("Preparing a working note for an earlier file read with tools disabled.")
         context.check_cancelled()
         note, reason = _generate_note(model, context, metrics, prompt, cap, "working_note")
         context.check_cancelled()
@@ -278,8 +278,8 @@ def prepare_working_note(model, context, metrics, messages, request):
                 attempt = metrics.attempts[-1]
                 attempt["working_note_original_chars"] = len(note)
                 attempt["working_note_kept_chars"] = kept
-                if metrics.warn:
-                    metrics.warn(f"Working note shortened from {len(note):,} to {kept:,} characters.")
+                if metrics.detail:
+                    metrics.detail(f"Working note shortened from {len(note):,} to {kept:,} characters.")
         generated = context.working_notes[id(original)] is not None
         context.working_note_failures = 0 if generated else context.working_note_failures + 1
         if metrics is not None:

@@ -436,7 +436,7 @@ At `You>`, paste a multiline prompt, review it with the arrow keys, then press E
 | `/model mlx SNAPSHOT_PATH` or `/model llama GGUF_PATH` | Load a local snapshot or GGUF. Quote paths containing spaces. |
 | `/model openai\|strata\|mlx\|llama` | Switch to that engine's configured model and keep the active research settings. |
 | `/effort [low\|medium\|high\|max]` | Show or set reasoning effort for a supported OpenAI model. |
-| `/tool_calls on\|off` | Show or hide tool activity and skipped-source notices in the current CLI process. Defaults to on. |
+| `/tool_calls on\|off` | Show or hide tool activity, working note preparation and shortening, auto-compaction estimates and skipped-source notices in the current CLI process. Defaults to on. |
 | `/chat` | Restore Chat for the current model. Chat is tool-free by default. |
 | `/connectors [NAME]` | List registered connectors or inspect one account and its permitted reads. |
 | `/attach [PATH]` | [Attach an image](#attach-an-image) for the next Chat or Code prompt, or inspect the pending image. |

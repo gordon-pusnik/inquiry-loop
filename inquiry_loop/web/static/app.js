@@ -651,7 +651,8 @@ function showEvent({kind, payload}) {
       failedRun = true;
       thinkingStatus.hidden = true;
     }
-    note(payload.message, kind === "error");
+    const entry = note(payload.message, kind === "error");
+    if (kind === "notice" && payload.tool_activity) entry.classList.add("tool-call");
   } else if (kind === "tool_started") {
     note("Tool started · " + payload.call.name).classList.add("tool-call");
   } else if (kind === "tool_result") {
