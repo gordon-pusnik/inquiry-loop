@@ -230,7 +230,10 @@ class SkillManager:
         elif action == "remove":
             lines.append("Move this managed copy to a hidden archive in .skills.")
         if examples:
-            lines.extend([f"Should activate: {examples[0]}", f"Should skip: {examples[1]}", "/skill test to check both examples"])
+            lines.append(f"Should activate: {examples[0]}")
+            if len(examples) > 1:
+                lines.append(f"Should skip: {examples[1]}")
+            lines.append("/skill test to check the supplied examples")
         lines.extend([_diff(before, after), f"/skill apply {token}   or   /skill discard"])
         self.pending = Proposal(action, name, target, before, after, token, "\n".join(lines), examples)
         return self.pending.preview
@@ -332,6 +335,8 @@ class SkillManager:
                     self.registry.trusted.discard((skill.path, skill.digest))
         self.registry.refresh()
         self.registry._current = None
+        if action in ("create", "update", "import"):
+            return f"Saved {target / 'SKILL.md'}. Registry refreshed."
         return f"Applied {action} for {name}. Registry refreshed."
 
     def builder_fields(self, name):
@@ -348,11 +353,15 @@ class SkillManager:
         """Preview structured input using the same checks as draft_skill."""
         if self.pending:
             raise ValueError("Apply or discard the pending skill change first.")
-        keys = ("name", "description", "instructions", "activate", "skip")
+        keys = ("name", "description", "instructions", "activate")
         if not isinstance(fields, dict) or not all(
                 isinstance(fields.get(k), str) and fields[k].strip() for k in keys):
-            raise ValueError("Complete all five Skill Builder fields.")
-        name, description, instructions, activate, skip = (fields[k].strip() for k in keys)
+            raise ValueError("Provide a name, description, instructions and a matching example.")
+        name, description, instructions, activate = (fields[k].strip() for k in keys)
+        skip = fields.get("skip", "")
+        if not isinstance(skip, str):
+            raise ValueError("The optional skip example must be text.")
+        skip = skip.strip()
         target = self.root / _name(name)
         before = {}
         metadata = {"name": name, "modes": ["code"]}
@@ -367,19 +376,23 @@ class SkillManager:
         metadata["description"] = description
         header = yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True)
         definition = f"---\n{header}---\n{instructions}\n"
-        return self._draft(definition, activate, skip, None, (target, before))
+        examples = (activate, skip) if skip else (activate,)
+        return self._draft(definition, examples, None, (target, before))
 
-    def draft(self, *, definition, activate, skip, files=None):
+    def draft(self, *, definition, activate, skip="", files=None):
         """Model-facing operation. It cannot commit or select the destination path."""
-        return self._draft(definition, activate, skip, files)
+        if not isinstance(skip, str):
+            raise ValueError("The optional skip example must be text.")
+        examples = (activate, skip.strip()) if skip.strip() else (activate,)
+        return self._draft(definition, examples, files)
 
-    def _draft(self, definition, activate, skip, files, destination=None):
+    def _draft(self, definition, examples, files, destination=None):
         self.pending = None
         if not self.workspace:
             raise ValueError("Configure a workspace first.")
-        if not all(isinstance(item, str) and item.strip() for item in (definition, activate, skip)):
-            raise ValueError("Provide SKILL.md and both activation examples.")
-        if activate.strip().casefold() == skip.strip().casefold():
+        if not all(isinstance(item, str) and item.strip() for item in (definition, *examples)):
+            raise ValueError("Provide SKILL.md and a matching activation example.")
+        if len(examples) == 2 and examples[0].strip().casefold() == examples[1].strip().casefold():
             raise ValueError("Use different matching and nonmatching examples.")
         if files is not None and (not isinstance(files, list) or not all(isinstance(f, str) for f in files)):
             raise ValueError("Provide companion files as a list of strings.")
@@ -405,4 +418,4 @@ class SkillManager:
         elif os.path.lexists(target):
             target, before = self._existing(name)
             action = "update"
-        return self._propose(action, name, target, before, {**before, **additions}, (activate, skip))
+        return self._propose(action, name, target, before, {**before, **additions}, examples)

@@ -117,7 +117,11 @@ class WebTests(unittest.TestCase):
         self.assertEqual(preview().status_code, 409)
         self.run_command("/code")
         self.assertEqual(preview(skip=fields["activate"]).status_code, 422)
-        change = preview().json()
+        for key in ("name", "description", "instructions", "activate"):
+            self.assertEqual(preview(**{key: " "}).status_code, 422)
+        change = preview(skip="  ").json()
+        self.assertNotIn("Should skip", change["preview"])
+        self.assertIn("Should activate: Review my patch", change["preview"])
         self.assertTrue(change["examples"])
         first = self.workspace / ".skills/first/SKILL.md"
         self.assertFalse(first.exists())

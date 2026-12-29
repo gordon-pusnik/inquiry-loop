@@ -61,6 +61,37 @@ class ManagementTests(unittest.TestCase):
     def apply(self):
         self.manager.command(["apply", self.manager.pending.token])
 
+    def test_builder_without_skip_tests_only_the_matching_request(self):
+        fields = dict(name="python-review", description="Review Python", instructions="Inspect the diff.",
+                      activate="Review my Python diff")
+        preview = self.manager.command(["build", json.dumps(fields)])
+        self.assertNotIn("Should skip", preview)
+        model = Model(("load_skill", {"name": "python-review"}))
+        result = self.skills.command("/skill", ["test"], "code", model=model)
+        self.assertIn("PASS · activate", result)
+        self.assertEqual(len(model.schemas), 1)
+
+    def test_web_generated_skill_is_written_and_usable_without_skip(self):
+        draft = {k: v for k, v in DRAFT.items() if k != "skip"}
+        model = Model(("draft_skill", draft), None, READ)
+        web = Controller(db=None, workspace=self.root, backend="mlx", model=None,
+                         model_path=None, base_url=None, max_steps=6)
+        self.addCleanup(web.close)
+        web.models = InteractiveModels(None, "mlx", model)
+        emit = Mock()
+        web.dispatch("/code", emit)
+        web.dispatch("$skill-creator Create a new Code-only workspace skill named python-review. "
+                     "Omit the optional skip example. Brief: Inspect the diff.", emit)
+        change = web.state()["skill_change"]
+        self.assertNotIn("Should skip", change["preview"])
+        self.assertFalse(self.folder.exists())
+        web.dispatch("/skill apply " + change["token"], emit)
+        path = self.folder / "SKILL.md"
+        self.assertEqual(path.read_text(), DEFINITION)
+        self.assertIn(str(path), str(emit.call_args_list))
+        web.dispatch("$python-review Review this Python diff", emit)
+        self.assertIn("Verify exception boundaries", model.prompts[-1])
+
     def test_round_trip(self):
         model = Model(("draft_skill", DRAFT), None, ("load_skill", {"name": "python-review"}), None, READ)
         output = io.StringIO()

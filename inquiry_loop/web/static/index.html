@@ -153,13 +153,15 @@
       <fieldset>
         <legend>Activation examples</legend>
         <label>Should activate<input id="builder-activate" required maxlength="1000" placeholder="Write a commit message for my staged changes"></label>
-        <label>Should skip<input id="builder-skip" required maxlength="1000" placeholder="Explain how git commit works"></label>
+        <label>Should skip (optional)<input id="builder-skip" maxlength="1000" placeholder="Explain how git commit works"></label>
         <small class="muted">Examples are for this preview only. You can test them with your model before applying.</small>
       </fieldset>
+      <small class="muted">Preview as written uses your exact instructions. Build with model sends these fields to the active model to expand them into a workflow for review.</small>
       <p id="builder-error" role="alert" hidden></p>
       <div class="button-row">
         <button type="button" id="builder-cancel">Cancel</button>
-        <button class="primary" id="builder-preview" type="submit">Preview changes</button>
+        <button id="builder-preview" type="submit">Preview as written</button>
+        <button class="primary" id="builder-generate" type="submit">Build with model</button>
       </div>
     </form>
   </dialog>

@@ -56,7 +56,7 @@ For Strata, set `STRATA_BASE_URL` in `.env` to the endpoint on this machine or a
 
 ### Create a reusable skill
 
-In the browser or the macOS or Linux desktop app, select a workspace, switch to **Code** and open [Skill Builder](docs/web.md#skill-builder). Enter instructions and two activation examples, preview the changes and choose **Apply change**. You can also [build skills in the CLI](docs/cli.md#creating-and-managing-skills) or ask `$skill-creator` to draft a workflow with a tool-capable model.
+In the browser or the macOS or Linux desktop app, select a workspace, switch to **Code** and open [Skill Builder](docs/web.md#skill-builder). Enter instructions and a matching example, choose **Build with model** to expand your brief or **Preview as written** to use it directly, then review and choose **Apply change**. You can also [build skills in the CLI](docs/cli.md#creating-and-managing-skills) or ask `$skill-creator` to draft a workflow with a tool-capable model.
 
 ### Run a local GGUF with llama.cpp
 

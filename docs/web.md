@@ -298,16 +298,17 @@ Enable **Show tool calls** to inspect requested paths and helper output. Helpers
 In **Code** with a workspace, choose **Skill Builder** beside **Skills** in the browser or Tauri. Your unsent message stays in the composer.
 
 1. Keep **Create new** or choose **Edit existing** and select an enabled, managed Code skill. Editing loads the saved description and instructions and keeps the name fixed.
-2. Enter a name, a short description of when to use the skill, Markdown instructions, and two different requests that should activate and skip it.
-3. Choose **Preview changes**. Review the destination and diff, then choose **Apply change** to save or **Discard** to abandon the preview. If a change is pending, **Skill Builder** opens that review first. Apply or discard it before starting another draft.
+2. Enter a name, a short description of when to use the skill, Markdown instructions, and a **Should activate** request. **Should skip** is optional. Leave it blank to test only the matching request.
+3. Choose **Build with model** to send the fields to the active tool-capable model through `$skill-creator`. It can read workspace files and expand a brief into detailed instructions. When the draft is ready, open **Review pending skill change**. Choose **Preview as written** instead to package your exact instructions locally.
+4. Review the destination and diff, then choose **Apply change** to save or **Discard** to abandon the preview. If a change is pending, **Skill Builder** opens that review first. Apply or discard it before starting another draft.
 
-New skills are Code-only and live under `.skills/NAME/SKILL.md`. Editing preserves companion files and metadata values but may reformat YAML and remove comments. Examples belong to the preview only. Building works without inference. **Test examples** requires a tool-capable model.
+New skills created with **Preview as written** are Code-only and live under `.skills/NAME/SKILL.md`. Editing preserves companion files and metadata values but may reformat YAML and remove comments. Examples belong to the preview only. After saving, invoke the skill in Code with `$NAME your request`. **Test examples** requires a tool-capable model.
 
 #### Conversational creation and management
 
 In **Code** with a workspace, expand the skills panel and choose **Manage skills**. Select **Create or improve with skill-creator**, then **Start in composer**. The dialog closes and places `$skill-creator` in the main message box before any unsent text. No skill selection or source folder is required. To improve an existing skill, include its name in the message. Describe the workflow, or ask the model to turn the preceding successful task into a skill. Use a tool-capable model.
 
-Open **Review pending skill change** to inspect the destination and diff. **Test examples** checks a matching request and a near miss with the selected model. It sends the examples and description to that model and runs no returned tools. Check the results in activity, reopen the preview and choose **Apply change** or **Discard**. A new preview replaces the pending one across connected tabs.
+Open **Review pending skill change** to inspect the destination and diff. **Test examples** checks the matching request and any supplied near miss with the selected model. It sends the examples and description to that model and runs no returned tools. Check the results in activity, reopen the preview and choose **Apply change** or **Discard**. A new preview replaces the pending one across connected tabs.
 
 The same menu supports import, export, update, disable, enable and removal. Folder paths refer to the server workspace. To import a registered external skill, enter `@KEY` using its exact key from `/skills`. Export to a new folder under an existing directory. Only managed copies can be changed. Removal archives the copy and leaves the original alone. See [CLI commands, package limits and approval behavior](cli.md#creating-and-managing-skills).
 

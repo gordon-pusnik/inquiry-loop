@@ -17,7 +17,7 @@ their contents only when useful. Use paths under references/, assets/ or scripts
 When updating, read the existing .skills/<name>/SKILL.md first, keep compatible
 metadata and preserve useful behavior. Existing companion files carry forward.
 
-Supply a realistic matching request and a near miss. For example, a Python
+Supply a matching request. Include a near miss when useful unless the user asks to omit it. For example, a Python
 review skill should match "Review my Python diff for regressions" and skip
 "Explain how Python list slicing works". Correct validation failures and retry.
 Report the proposed destination, changes and example expectations. Tell the

@@ -816,7 +816,7 @@ $skill-creator Turn our Python review into a python-review skill. Include a shor
 /skill test
 ```
 
-The creator can read workspace files and prepare a draft. Review the destination, diff, warnings and two example requests. `/skill test` sends the description and each example separately to the active model, which may be hosted. It reports whether the model selected the draft for the match and skipped the near miss. These checks are advisory and never run a returned tool call. They test routing in isolation. Actual Auto selection also depends on trust, competing skills and context limits.
+The creator can read workspace files and prepare a draft. Review the destination, diff, warnings and supplied examples. Ask the creator to omit the optional skip example if it does not apply. `/skill test` sends the description and each example separately to the active model, which may be hosted. It reports whether the model selected the draft for the match and skipped the near miss. These checks are advisory and never run a returned tool call. They test routing in isolation. Actual Auto selection also depends on trust, competing skills and context limits.
 
 Copy the exact `/skill apply TOKEN` command from the preview to save, or use `/skill discard`. A new proposal replaces the previous one. Pending changes live in memory and expire on reset or exit. After applying, try `$python-review Review my latest changes`. To revise it, ask `$skill-creator Improve python-review by checking exception handling`. Existing companion files carry forward in creator drafts.
 
@@ -826,7 +826,7 @@ For the [Skill Builder](web.md#skill-builder) workflow without inference, enter 
 /skill build '{"name":"commit-summary","description":"Summarize staged changes","instructions":"Read the staged diff and write a concise subject line.","activate":"Write a commit subject","skip":"Explain git add"}'
 ```
 
-For an edit, run `/skill fields commit-summary`, keep the returned name and revision, edit the description or instructions, and add fresh `activate` and `skip` examples. Pass that object to `/skill build`. Review with `/skill preview`, optionally run `/skill test`, then use `/skill apply TOKEN` or `/skill discard`.
+For an edit, run `/skill fields commit-summary`, keep the returned name and revision, edit the description or instructions, and add a fresh `activate` example. For both creation and editing, `skip` is optional. Omit it or leave it blank to test only the matching example. Pass that object to `/skill build`. Review with `/skill preview`, optionally run `/skill test`, then use `/skill apply TOKEN` or `/skill discard`.
 
 Use `/skill manage` to list managed copies. Each operation below prepares a preview and needs its own approval.
 

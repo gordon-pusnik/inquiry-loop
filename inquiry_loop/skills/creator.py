@@ -18,7 +18,7 @@ DRAFT = {"type": "function", "function": {
         "skip": {"type": "string", "description": "Similar request that should not activate it."},
         "files": {"type": "array", "items": {"type": "string"},
                   "description": "Optional resources. Each string starts with a relative path, newline, then its text."},
-    }, "required": ["definition", "activate", "skip"], "additionalProperties": False},
+    }, "required": ["definition", "activate"], "additionalProperties": False},
 }}
 
 

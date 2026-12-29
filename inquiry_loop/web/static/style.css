@@ -141,7 +141,7 @@ summary { cursor: pointer; }
 #builder-form fieldset { border: 1px solid var(--line); border-radius: .6rem; padding: .8rem; }
 #builder-form legend { color: var(--accent); padding: 0 .4rem; font-size: .9rem; }
 #builder-error { color: #ffb8bc; }
-#builder-form .button-row { justify-content: flex-end; }
+#builder-form .button-row { justify-content: flex-end; flex-wrap: wrap; }
 #skill-builder, #skill-manager, #skill-review { width: min(42rem, 94vw); border: 1px solid var(--line); border-radius: .8rem;
   background: var(--panel); color: inherit; padding: 1.25rem; }
 #skill-builder::backdrop, #skill-manager::backdrop, #skill-review::backdrop { background: #060b12b8; }

@@ -379,6 +379,7 @@ const builder = get("skill-builder");
 const builderAction = get("builder-action");
 const builderChoice = get("builder-choice");
 const builderPreview = get("builder-preview");
+const builderGenerate = get("builder-generate");
 const builderError = get("builder-error");
 const builderFields = ["name", "description", "instructions", "activate", "skip"];
 let revision = "";
@@ -405,7 +406,7 @@ async function loadBuilder() {
   get("builder-name").readOnly = edit;
   revision = "";
   builderNotice("");
-  builderPreview.disabled = edit;
+  builderPreview.disabled = builderGenerate.disabled = edit;
   for (const key of builderFields) {
     const field = get("builder-" + key);
     field.value = "";
@@ -422,7 +423,7 @@ async function loadBuilder() {
       field.value = fields[key] || "";
       field.disabled = false;
     }
-    builderPreview.disabled = false;
+    builderPreview.disabled = builderGenerate.disabled = false;
   } catch (error) {
     if (load === builderLoad) builderNotice(error.message);
   }
@@ -452,6 +453,29 @@ get("builder-form").onsubmit = async event => {
   if (previewing || builderPreview.disabled || (builderAction.value === "edit" && !revision)) return;
   const fields = {revision};
   for (const key of builderFields) fields[key] = get("builder-" + key).value.trim();
+  if (event.submitter === builderGenerate) {
+    if (!creatorKey) return builderNotice("Enable skills and refresh the skill list to use skill-creator.");
+    if (!fields.name || !fields.description || !fields.instructions || !fields.activate)
+      return builderNotice("Complete all fields except the optional skip example.");
+    if (!revision && managed.some(skill => skill.name === fields.name))
+      return builderNotice("That name already exists. Choose Edit existing or another name.");
+    if (fields.skip.toLowerCase() === fields.activate.toLowerCase())
+      return builderNotice("Use different matching and nonmatching examples.");
+    const prompt = [
+      "$" + creatorKey + (revision ? " Revise the existing" : " Create a new Code-only") +
+        " workspace skill named " + fields.name + ".",
+      "Expand this brief into reusable step-by-step instructions with inputs, checks and an output format.",
+      "Do not perform the workflow. Call draft_skill to preview the complete SKILL.md. Keep the exact name and examples.",
+      "Description: " + fields.description,
+      "Should activate: " + fields.activate,
+      fields.skip ? "Should skip: " + fields.skip : "Omit the optional skip example.",
+      "Brief:\n" + fields.instructions
+    ].join("\n");
+    if (prompt.length > 64000) return builderNotice("Shorten the brief to fit the message limit.");
+    if (await send(prompt)) builder.close();
+    else builderNotice("Could not start the model request. Check the connection and try again.");
+    return;
+  }
   previewing = true;
   const controls = Array.from(get("builder-form").elements);
   const enabled = controls.filter(control => !control.disabled);

@@ -503,3 +503,25 @@ await allAccepted;
 assert.equal(deletes.length, 2);
 assert.equal(deletes[1].text, allDelete);
 assert.equal(deletes[1].confirm_delete, true);
+
+globalThis.fetch = getState;
+await eventSource.listeners.done();
+render({...view, mode: "code", workspace: "/project", skills_enabled: true,
+        skills: [{key: "skill-creator", creator: true}]});
+get("open-builder").onclick();
+get("builder-name").value = "python-review";
+get("builder-description").value = "Review Python";
+get("builder-instructions").value = "Inspect the diff";
+get("builder-activate").value = "Review my Python diff";
+get("message").value = "Unsent";
+let buildRequest;
+globalThis.fetch = async (url, options) => {
+  buildRequest = JSON.parse(options.body);
+  return {ok: true};
+};
+await get("builder-form").onsubmit({preventDefault() {}, submitter: get("builder-generate")});
+assert.match(buildRequest.text, /^\$skill-creator Create a new Code-only workspace skill named python-review/);
+assert.match(buildRequest.text, /Omit the optional skip example/);
+assert.match(buildRequest.text, /Inspect the diff/);
+assert.equal(skillBuilder.open, false);
+assert.equal(get("message").value, "Unsent");
