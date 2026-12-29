@@ -53,6 +53,20 @@ class SessionTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             return self.runner.run(request, model or Model(), agent.run_agent, RequestMetrics(), max_steps)
 
+    def test_cli_resume_uses_last_legacy_effort_only_if_supported(self):
+        sid = self.store.create_session("moe", "qwen4")
+        for level in ("low", "high"):
+            rid = self.store.start_run(sid, "legacy")
+            self.store.event(rid, "run_started", {"settings": {"reasoning_effort": level}})
+        for choices, expected in [(("off", "high"), "high"), (("off", "low"), "off")]:
+            model = SimpleNamespace(model="qwen4", reasoning_effort="off", reasoning_efforts=choices,
+                                    close=Mock())
+            with (patch("inquiry_loop.cli.create_model", return_value=model),
+                  patch("builtins.input", side_effect=["/status", "/quit"]),
+                  contextlib.redirect_stdout(io.StringIO()) as output):
+                self.assertEqual(cli.main(["--llm", "moe", "-i", "--resume", sid, "--db", str(self.path)]), 0)
+            self.assertIn("Reasoning effort: " + expected, output.getvalue())
+
     def test_process_lock_contention_independence_and_crash_release(self):
         first = self.store.create_session('stub', 'one')
         second = self.store.create_session('stub', 'two')
@@ -263,7 +277,7 @@ with store.session_lock(sys.argv[3]):
             db.execute('INSERT INTO events VALUES(?,?,?,?,?)',
                        (1, 'legacy-run', 'date', 'run_finished', '{}'))
         with contextlib.closing(SessionStore(path)) as migrated:
-            self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 6)
+            self.assertEqual(migrated.db.execute('PRAGMA user_version').fetchone()[0], 7)
             runner = SessionRunner(migrated, 'mlx', 'test-model', 'legacy-session')
             self.assertEqual(runner.mode, 'code')
             self.assertEqual(json.loads(migrated.get_session(runner.sid)['history_json']), checkpoint)

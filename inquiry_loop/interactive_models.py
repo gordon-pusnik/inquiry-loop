@@ -15,6 +15,13 @@ def close_model(model):
         close()
 
 
+def effort_options(backend, model):
+    if backend == "openai":
+        return REASONING_EFFORTS if getattr(model, "reasoning_effort", None) in REASONING_EFFORTS else ()
+    choices = getattr(model, "reasoning_efforts", ()) if backend == "moe" else ()
+    return choices if isinstance(choices, (tuple, list)) else ()
+
+
 class InteractiveModels:
     def __init__(self, create_model, backend, model, options=None):
         self._create_model = create_model
@@ -39,17 +46,22 @@ class InteractiveModels:
 
     @property
     def effort_options(self):
-        if self.backend == "openai":
-            return REASONING_EFFORTS if getattr(self.model, "reasoning_effort", None) in REASONING_EFFORTS else ()
-        choices = getattr(self.model, "reasoning_efforts", ()) if self.backend == "moe" else ()
-        return choices if isinstance(choices, (tuple, list)) else ()
+        return effort_options(self.backend, self.model)
 
-    def set_reasoning_effort(self, effort):
+    def restore_effort(self, runner):
+        if runner and self.effort_options:
+            effort = runner.saved_effort()
+            if effort in self.effort_options:
+                self.set_reasoning_effort(effort)
+
+    def set_reasoning_effort(self, effort, runner=None):
         model = self.model
         if not self.effort_options:
             raise ValueError("Reasoning effort is unavailable for the active model.")
         if effort not in self.effort_options:
             raise ValueError("Usage: /effort [" + "|".join(self.effort_options) + "]")
+        if runner:
+            runner.save_effort(effort)
         model.reasoning_effort = effort
         self._reasoning_efforts[self.backend, model.model] = effort
 

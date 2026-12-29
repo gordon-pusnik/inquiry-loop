@@ -483,7 +483,7 @@ class Controller:
             if args:
                 if len(args) != 1:
                     raise ValueError("Usage: /effort [level]")
-                self.models.set_reasoning_effort(args[0])
+                self.models.set_reasoning_effort(args[0], self._runner())
         elif command in {"/search", "/download"}:
             downloaded = _hub_models().run_model_command(
                 command, args, output=lambda message, **_: emit("notice", {"message": message}), observe=emit)
@@ -494,4 +494,6 @@ class Controller:
             self._sessions(command, args, emit)
         else:
             raise ValueError("Unknown command or arguments. Use /help for available commands.")
+        if command in {"/resume", "/model", "/chat", "/code", "/research"}:
+            self.models.restore_effort(self._runner())
         self._sync_skills(emit)

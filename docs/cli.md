@@ -190,7 +190,7 @@ The result shows estimated history tokens before and after the manual change. Th
 
 - `/status` shows the last turn covered by manual compaction. The setting follows the session through restarts and `/resume`. Newer turns stay outside the manual selection until you run `/compact` again.
 - `/compact off` clears the manual selection. Configured ordinary and automatic compaction continue to apply. `/new` starts a separate conversation.
-- The session database stores only the last selected turn number alongside the full checkpoint. Opening a session database upgrades it to schema version 6 for saved skill pins. Builds that only support version 5 or earlier cannot open the upgraded database.
+- The session database stores only the last selected turn number alongside the full checkpoint. Opening a session database upgrades it to schema version 7 for saved reasoning effort. Builds that only support version 6 or earlier cannot open the upgraded database.
 
 ### Prompt breakdown
 
@@ -506,7 +506,7 @@ You> /model 1
 You> /status
 ```
 
-After the final switch you are back in your MLX chat. OpenAI reasoning effort is remembered per model during the process. To start directly with an OpenAI model, pass `--llm=openai --model MODEL_ID`. Use a fresh `/research` question for a cited comparison. Each research request uses only that question and its retrieved evidence.
+After the final switch you are back in your MLX chat. Resuming a saved conversation restores its reasoning effort when supported. To start directly with an OpenAI model, pass `--llm=openai --model MODEL_ID`. Use a fresh `/research` question for a cited comparison. Each research request uses only that question and its retrieved evidence.
 
 ## Compile and run workspace code
 
@@ -598,7 +598,7 @@ Choose `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`, or `gpt-6.3-astra` with `--
 OPENAI_REASONING_EFFORT=medium python3 agent.py --llm=openai --model gpt-6.2-sol --interactive
 ```
 
-Use `/effort` to see the current effort and `/effort low`, `/effort medium`, `/effort high`, or `/effort max` to change it. The setting applies to subsequent requests and persists when you switch away from the model and back in the same process. Local models and legacy OpenAI models report effort as unavailable.
+Use `/effort` to see the current effort and `/effort low`, `/effort medium`, `/effort high`, or `/effort max` to change it. The setting applies to subsequent requests and persists when you switch away from the model and back in the same process. Saved conversations restore their own level on resume. Legacy OpenAI models report effort as unavailable.
 
 The Responses adapter sends requests with `store=false`. Tracing stores replayable Responses items, including encrypted reasoning, in the local SQLite checkpoint so chat and code can resume. Research still sends each question and its evidence independently. [OpenAI reasoning guide](https://developers.openai.com/api/docs/guides/reasoning#preserve-reasoning-without-stored-responses)
 
@@ -852,4 +852,4 @@ For explicit completeness questions such as “Is the go folder learning path co
 
 ### Qwen4 reasoning
 
-Select Qwen4 on MoE and use `/effort off`, `/effort low`, `/effort high` or `/effort xhigh`. The alias `/reasoning` also works. The web and Tauri clients use the same Reasoning effort control. The selection is remembered per model until the client exits. Set `MOE_QWEN4_REASONING=low` in the client .env to change the initial level from off. Reasoning shares the output budget. Explicitly short helper requests and recovery calls run with reasoning off. Older gateways must be updated for this setting.
+Select Qwen4 on MoE and use `/effort off`, `/effort low`, `/effort high` or `/effort xhigh`. The alias `/reasoning` also works. The web and Tauri clients use the same Reasoning effort control. For Qwen4 and supported OpenAI models, the first request saves the current effort. Later changes save immediately in that conversation. Both `/resume ID` and `--resume ID` restore it across restarts. Older sessions use the effort recorded at the start of the latest run. If no level was recorded or the model no longer supports it, the current setting stays in effect. With tracing disabled, effort stays in memory per model. Set `MOE_QWEN4_REASONING=low` in the client .env to change the initial level from off. Reasoning shares the output budget. Explicitly short helper requests and recovery calls run with reasoning off. Older gateways must be updated for this setting.

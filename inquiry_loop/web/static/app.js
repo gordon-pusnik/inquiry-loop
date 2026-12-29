@@ -577,7 +577,10 @@ function render(state, preserveThread = false) {
   const levels = state.effort_options || [];
   const effortSelect = get("effort");
   get("effort-form").hidden = !levels.length;
-  if (effortSelect.dataset.levels !== levels.join(",") || effortSelect.dataset.active !== state.effort) {
+  const effortSession = state.session || "";
+  if (effortSelect.dataset.session !== effortSession || effortSelect.dataset.levels !== levels.join(",") ||
+      effortSelect.dataset.active !== state.effort) {
+    effortSelect.dataset.session = effortSession;
     effortSelect.replaceChildren(...levels.map(level => new Option(level, level)));
     effortSelect.dataset.levels = levels.join(",");
     effortSelect.dataset.active = state.effort || "";

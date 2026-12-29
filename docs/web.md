@@ -238,7 +238,7 @@ Manual selection is the default. Pins follow individual conversations. From a sa
 
 ### Resuming pinned skills
 
-Choose a saved session in the sidebar or enter `/resume ID`. The skills panel shows the restored pin. Opening the session database upgrades it to schema version 6. Older builds limited to version 5 or earlier cannot reopen it. With tracing enabled, a pin selected before the first request is saved when the conversation starts. Changing or clearing a pin in an existing session takes effect immediately. The CLI and web app can resume the same pin when they share the database, workspace, backend, model and mode. With tracing disabled, pins stay in memory per model and mode.
+Choose a saved session in the sidebar or enter `/resume ID`. The skills panel shows the restored pin. Opening the session database upgrades it to schema version 7. Older builds limited to version 6 or earlier cannot reopen it. With tracing enabled, a pin selected before the first request is saved when the conversation starts. Changing or clearing a pin in an existing session takes effect immediately. The CLI and web app can resume the same pin when they share the database, workspace, backend, model and mode. With tracing disabled, pins stay in memory per model and mode.
 
 The pin stores the exact file path, skill name and fingerprint. On resume, Inquiry Loop checks the original source against the current registry. If the definition or policy changed, went missing or became unreadable, the pin stays inactive and Auto pauses for that conversation. Use `/skills` to refresh, then preview and reselect the skill or use `/skill clear`. A same-named copy at another path cannot replace it.
 
@@ -313,4 +313,4 @@ The same menu supports import, export, update, disable, enable and removal. Fold
 
 ### Qwen4 effort
 
-Choose the MoE Qwen4 model, select off, low, high or xhigh in Reasoning effort and click Set effort. The same control appears in the desktop app. Use /effort to view the setting. A remote desktop needs both an updated client checkout and an updated gateway.
+Choose the MoE Qwen4 model, select off, low, high or xhigh in Reasoning effort and click Set effort. The same control appears in the desktop app. Qwen4 and supported OpenAI models save effort per conversation. The first request records the current setting. **Set effort** updates an existing saved session immediately. Opening a session restores its level, even after restarting. Older sessions use the last recorded run setting when available. Missing or unsupported levels leave the current model setting unchanged. Use /effort to view the setting. A remote desktop needs both an updated client checkout and an updated gateway.

@@ -64,12 +64,12 @@ class SessionStore:
             CREATE INDEX IF NOT EXISTS runs_session ON runs(session_id, started_at);
             CREATE INDEX IF NOT EXISTS events_run ON events(run_id, id);
         '''
-        if self.db.execute('PRAGMA user_version').fetchone()[0] == 6:
+        if self.db.execute('PRAGMA user_version').fetchone()[0] == 7:
             return
         with self.db:
             self.db.execute('BEGIN IMMEDIATE')
             version = self.db.execute('PRAGMA user_version').fetchone()[0]
-            if version not in (0, 1, 2, 3, 4, 5, 6):
+            if version not in (0, 1, 2, 3, 4, 5, 6, 7):
                 raise ValueError(f'Unsupported session database schema: {version}')
             if version == 0:
                 for statement in schema.strip().rstrip(';').split(';'):
@@ -86,7 +86,9 @@ class SessionStore:
             self.db.execute('''CREATE TABLE IF NOT EXISTS session_skill_pins (
                 session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
                 source TEXT NOT NULL, name TEXT NOT NULL, digest TEXT NOT NULL)''')
-            self.db.execute('PRAGMA user_version=6')
+            if 'reasoning_effort' not in columns:
+                self.db.execute('ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT')
+            self.db.execute('PRAGMA user_version=7')
 
     @contextmanager
     def session_lock(self, sid):
@@ -215,15 +217,15 @@ class SessionStore:
         with self.db:
             self.db.execute("INSERT OR REPLACE INTO history_summaries VALUES(?,?,?,?)", (sid, index, key, note))
 
-    def start_run(self, sid, request):
+    def start_run(self, sid, request, *, effort=None):
         rid = uuid4().hex
         stamp = now()
         with self.db:
             self.db.execute('INSERT INTO runs(id,session_id,status,request,started_at) VALUES(?,?,?,?,?)',
                             (rid, sid, RunStatus.RUNNING.value, request, stamp))
-            self.db.execute('UPDATE sessions SET updated_at=?, '
+            self.db.execute('UPDATE sessions SET updated_at=?, reasoning_effort=COALESCE(?, reasoning_effort), '
                             'title=CASE WHEN title_customized=0 AND title=? THEN ? ELSE title END WHERE id=?',
-                            (stamp, 'New session', request[:100], sid))
+                            (stamp, effort, 'New session', request[:100], sid))
         return rid
 
     def event(self, rid, kind, payload):
@@ -276,6 +278,25 @@ class SessionRunner:
         self.sid = None
         if sid:
             self.resume(sid, legacy_model=legacy_model)
+
+    def saved_effort(self):
+        if not self.sid or self.backend not in ("moe", "openai"):
+            return None
+        row = self.store.db.execute("SELECT reasoning_effort FROM sessions WHERE id=?", (self.sid,)).fetchone()
+        if row and row[0] is not None:
+            return row[0]
+        # Older sessions recorded the setting only in the run trace.
+        event = self.store.db.execute(
+            """SELECT e.payload_json FROM runs r JOIN events e ON e.run_id=r.id
+               WHERE r.session_id=? AND e.kind='run_started'
+               ORDER BY r.started_at DESC, e.id DESC LIMIT 1""", (self.sid,)).fetchone()
+        if event:
+            return json.loads(event[0]).get("settings", {}).get("reasoning_effort")
+
+    def save_effort(self, effort):
+        if self.sid:
+            with self.store.session_lock(self.sid), self.store.db:
+                self.store.db.execute("UPDATE sessions SET reasoning_effort=? WHERE id=?", (effort, self.sid))
 
     def skill_pin(self):
         return self.store.skill_pin(self.sid) if self.sid else self.pending_skill
@@ -346,13 +367,13 @@ class SessionRunner:
             # Count from the end so retries dropping older turns cannot compact a newer one.
             total = sum(m["role"] == "user" for m in context.previous_messages)
             context.manual_keep = max(0, total - session["compact_through"])
-        rid = self.store.start_run(self.sid, request)
         settings = {name: getattr(model, name) for name in (
             'max_tokens', 'max_context_tokens', 'prefill_step_size', 'enable_thinking', 'reasoning_budget',
             'timeout_seconds'
         ) if type(getattr(model, name, None)) in (int, float, bool)}
         if self.backend in ('openai', 'moe') and isinstance(getattr(model, 'reasoning_effort', None), str):
             settings['reasoning_effort'] = model.reasoning_effort
+        rid = self.store.start_run(self.sid, request, effort=settings.get("reasoning_effort"))
         if context.budget:
             settings.update(recovery_calls=context.budget.retries, token_margin=context.budget.margin,
                             malformed_tool_retries=context.budget.malformed_limit)

@@ -565,6 +565,30 @@ class WebTests(unittest.TestCase):
         outcome, = [event["payload"] for event in events if event["kind"] == "outcome"]
         self.assertEqual(outcome["answer"], "Tests passed.")
 
+    def test_qwen4_effort_follows_saved_session_across_restart_and_same_model_resume(self):
+        def load(*args, **kwargs):
+            return SimpleNamespace(model="qwen4-35b-a3b-instruct-e3-t2-m18", base_url="http://localhost/v1",
+                                   reasoning_efforts=("off", "low", "high", "xhigh"), reasoning_effort="off",
+                                   respond=Mock(return_value=ModelResponse([], "Done.")), close=Mock())
+
+        with patch("inquiry_loop.web.controller.agent.create_model", side_effect=load):
+            first = self.open_client(db=self.db, backend="moe")
+            self.run_command("First chat", client=first)
+            sid = self.state(first)["session"]
+            self.assertTrue(sid)
+            self.run_command("/effort high", client=first)
+            fresh = self.open_client(db=self.db, backend="moe")
+            self.run_command("/resume " + sid, client=fresh)
+            self.assertEqual(self.state(fresh)["effort"], "high")
+            self.run_command("/new", client=fresh)
+            self.run_command("/effort off", client=fresh)
+            self.run_command("Second chat", client=fresh)
+            other = self.state(fresh)["session"]
+            self.assertNotEqual(other, sid)
+            for session, effort in [(sid, "high"), (other, "off")]:
+                self.run_command("/resume " + session, client=fresh)
+                self.assertEqual(self.state(fresh)["effort"], effort)
+
     def test_web_code_deletes_one_workspace_file(self):
         path = self.workspace / "draft.txt"
         path.write_text("obsolete")

@@ -249,6 +249,18 @@ assert.equal(secondVariant.children[2].dataset.command, "/download 'fixture/mode
 // Finish the cancellation above and exercise the composer and saved-history render.
 Element.prototype.querySelector = () => null;
 const view = {mode: 'chat', backend: 'openai', accepts_images: true, sessions: [], history: [], evidence: {}};
+globalThis.Option = class extends Element {
+  constructor(text, value) { super(); this.textContent = text; this.value = value; }
+};
+const qwen = {...view, backend: "moe", effort_options: ["off", "high"], effort: "high"};
+render({...qwen, session: "first"});
+assert.equal(get("effort").value, "high");
+get("effort").value = "off"; // Unsubmitted change belongs only to this conversation.
+render({...qwen, session: "second"});
+assert.equal(get("effort").value, "high");
+render({...qwen, session: "third", effort: "off"});
+assert.equal(get("effort").value, "off");
+
 render({...view, skills_enabled: true, skill_pin: "technical-writing", skill_status: "Pinned skill: technical-writing",
         skills: [{key: "technical-writing", description: "Write", path: "SKILL.md", warnings: []}]});
 assert.equal(get("skill-status").textContent, "Pinned skill: technical-writing");

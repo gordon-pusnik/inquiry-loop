@@ -25,7 +25,7 @@ from inquiry_loop.dashboard import snapshot
 from inquiry_loop.development import add_development_options, configured_image, development_status
 from inquiry_loop import monitor
 from inquiry_loop.backends.stub_eng import StubModel
-from inquiry_loop.interactive_models import InteractiveModels, close_model
+from inquiry_loop.interactive_models import InteractiveModels, close_model, effort_options
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.attachments import clipboard_image, file_image
 from inquiry_loop.response_types import RunContext, RunStatus, accepts_images
@@ -143,6 +143,7 @@ def run_interactive(model, initial_request: str = "", max_steps: int = MAX_STEPS
     endpoint_options = {key: value for key, value in (model_options or {}).items()
                       if backend in ('strata', 'moe') and key in ('model', 'base_url') and value is not None}
     try:
+        models.restore_effort(runner)
         with ExitStack() as stack:
             _interactive_loop(models, initial_request, max_steps, runner, endpoint_options, dev_image,
                               attachment, stack=stack, auto_skills=auto_skills, connectors=connectors)
@@ -218,6 +219,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
         key = (backend, identity, mode)
         if key not in runners:
             runners[key] = SessionRunner(store, backend, identity, mode=mode)
+        models.restore_effort(runners[key])
         return runners[key]
 
     busy = False
@@ -313,7 +315,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         if arguments:
                             if len(arguments) != 1:
                                 raise ValueError('Usage: /effort [level]')
-                            models.set_reasoning_effort(arguments[0])
+                            models.set_reasoning_effort(arguments[0], runner)
                         _print_reasoning_effort(models)
                         continue
                     if command == '/tool_calls':
@@ -438,6 +440,7 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         runner = SessionRunner(store, models.backend, identity, arguments[0],
                                                legacy_model=_legacy_model_identity(models.model, models.backend))
                         discard_attachment()
+                        models.restore_effort(runner)
                         mode = runner.mode
                         runners[(models.backend, identity, mode)] = runner
                         print(f'Resumed session {runner.sid}; enter a new request. No tools were replayed.')
@@ -629,6 +632,8 @@ def main(argv=None) -> int:
             publishing.enter_context(monitor.publish("cli", lambda: snapshot(
                 backend, model, mode, True, runner.sid if runner else None)))
             request = " ".join(args.request) or "What is in this directory?"
+            if args.resume and (effort := runner.saved_effort()) in effort_options(backend, model):
+                model.reasoning_effort = effort
             if args.resume and runner.mode == 'chat':
                 run_fn = _run_chat
             elif args.resume and runner.mode == 'research':
