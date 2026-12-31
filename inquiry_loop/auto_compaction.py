@@ -158,9 +158,15 @@ def prepare_prompt(messages, model, *, allow_tools, continuation, selection, man
 
     end = len(messages) - 2 if continuation else len(messages)
     current = next((i for i in range(end - 1, -1, -1) if messages[i]["role"] == "user"), end)
-    reads = sum(1 for message in messages[current:end] for call in message.get("tool_calls") or []
-                if isinstance(call, dict) and isinstance(call.get("function"), dict)
-                and call["function"].get("name") == "read_file")
+    # Protect recent results independently so a web search cannot displace a file read.
+    counts = {"read_file": 0, "search_web": 0}
+    for message in messages[current:end]:
+        for call in message.get("tool_calls") or []:
+            if isinstance(call, dict) and isinstance(call.get("function"), dict):
+                name = call["function"].get("name")
+                if isinstance(name, str) and name in counts:
+                    counts[name] += 1
+    reads = max(counts.values())
     keep_reads, preview = 1, 0
     if reads > 1:
         try:

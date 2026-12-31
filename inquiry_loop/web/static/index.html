@@ -154,7 +154,7 @@
         <legend>Activation examples</legend>
         <label>Should activate<input id="builder-activate" required maxlength="1000" placeholder="Write a commit message for my staged changes"></label>
         <label>Should skip (optional)<input id="builder-skip" maxlength="1000" placeholder="Explain how git commit works"></label>
-        <small class="muted">Examples are for this preview only. You can test them with your model before applying.</small>
+        <small class="muted">Applying saves these examples locally. You can test them with your model before applying.</small>
       </fieldset>
       <small class="muted">Preview as written uses your exact instructions. Build with model sends these fields to the active model to expand them into a workflow for review.</small>
       <p id="builder-error" role="alert" hidden></p>
@@ -191,12 +191,63 @@
   </dialog>
   <dialog id="skill-review" aria-labelledby="review-title">
     <h2 id="review-title">Review skill change</h2>
+    <section id="skill-proposal" hidden>
+      <p>Choose <strong>Apply change</strong> to save. Close keeps this preview pending. Discard drops your edits.</p>
+      <details id="proposed-file" open>
+        <summary>Proposed SKILL.md (unsaved)</summary>
+        <pre id="proposed-definition"></pre>
+      </details>
+    </section>
+    <section id="validation-panel" hidden aria-label="Validation report">
+      <h3>Validation report</h3>
+      <div id="validation-counts"></div>
+      <details>
+        <summary>Check details</summary>
+        <pre id="validation-summary"></pre>
+      </details>
+      <details>
+        <summary>Shareable JSON</summary>
+        <textarea id="validation-json" rows="6" readonly aria-label="Redacted validation report"></textarea>
+        <button type="button" id="select-report">Select JSON</button>
+      </details>
+    </section>
+    <h3 id="skill-diff-title" hidden>Change details <small class="muted">(− removed, + added)</small></h3>
     <pre id="skill-diff"></pre>
+    <form id="skill-check" hidden>
+      <label>Standalone source
+        <select id="check-source" required></select>
+      </label>
+      <small id="check-environment" class="muted"></small>
+      <div class="button-row">
+        <button type="button" id="check-runner">Check runner</button>
+        <button type="submit">Verify in Docker</button>
+        <button type="button" id="review-native" hidden>Review native run</button>
+      </div>
+    </form>
+    <small id="repair-help" class="muted" hidden>Repair and retest shares draft code, instructions and diagnostics with the active model. It runs up to two patches through offline validation. Review changes before applying.</small>
+    <small id="validation-help" class="muted" hidden>Validate skill checks the package and runs all supported scripts and tests in offline Docker. Model and native checks require separate actions.</small>
+    <form id="draft-export" hidden>
+      <label>Export without installing
+        <input required id="draft-folder" placeholder="New workspace folder, e.g. releases/my-skill">
+      </label>
+      <button type="submit">Preview export</button>
+    </form>
     <div class="button-row">
       <button id="review-close">Close</button>
       <button id="review-discard" data-command="/skill discard">Discard</button>
+      <button id="review-validate" type="button" hidden>Validate skill</button>
+      <button id="review-repair" type="button" hidden>Repair and retest</button>
       <button id="review-test" data-command="/skill test">Test examples</button>
       <button id="review-apply" class="primary">Apply change</button>
+    </div>
+  </dialog>
+  <dialog id="native-dialog" aria-labelledby="native-title">
+    <h2 id="native-title">Run on this computer?</h2>
+    <p>This runs outside Docker with your account permissions. Review all code, including child processes.</p>
+    <pre id="native-source" tabindex="0"></pre>
+    <div class="button-row">
+      <button id="native-deny" type="button" autofocus>Cancel</button>
+      <button id="native-allow" type="button">Approve and run once</button>
     </div>
   </dialog>
   <dialog id="delete-session" aria-labelledby="delete-heading" aria-describedby="delete-description">

@@ -173,8 +173,18 @@ class DevelopmentTests(unittest.TestCase):
                                    excluded=lambda p: protected(p.parts) or session_file(self.root / p, db),
                                    check_cancelled=lambda: None)
         self.addCleanup(runner.close)
-        result = runner.run("python3", ["-c", "import os; print(os.getuid(), os.listdir('.'), os.listdir('/sys/class/net'))"])
+        # Some Docker Desktop kernels expose dormant tunnel devices even with network=none.
+        result = runner.run("python3", ["-c", """
+import os, socket
+from pathlib import Path
+up = [name for _, name in socket.if_nameindex()
+      if int(Path('/sys/class/net', name, 'flags').read_text(), 16) & 1]
+print(os.getuid(), os.listdir('.'), up)
+"""])
         self.assertEqual(result["stdout"].strip(), "65534 ['projet été'] ['lo']", result)
+        network = subprocess.check_output([*runner.docker, "inspect", "--format",
+                                           "{{.HostConfig.NetworkMode}}", runner.container])
+        self.assertEqual(network.strip(), b"none")
         result = runner.run("cc", ["main.c", "-o", "demo"], cwd=folder.name)
         self.assertEqual(result["exit_code"], 0, result)
         self.assertEqual(runner.run("./demo", cwd=folder.name)["exit_code"], 42)

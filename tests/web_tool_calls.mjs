@@ -359,11 +359,13 @@ get("builder-action").value = "edit";
 get("builder-choice").value = "local";
 globalThis.fetch = async url => {
   assert.equal(url, "/api/skill-builder?name=local");
-  return {ok: true, json: async () => ({name: "local", instructions: "Original", revision: "v1"})};
+  return {ok: true, json: async () => ({name: "local", instructions: "Original", revision: "v1", activate: "Review patch", skip: "Explain git"})};
 };
 await get("builder-action").onchange();
 assert.equal(get("builder-name").readOnly, true);
 assert.equal(get("builder-instructions").value, "Original");
+assert.equal(get("builder-activate").value, "Review patch");
+assert.equal(get("builder-skip").value, "Explain git");
 get("builder-instructions").value = "Updated";
 get("builder-form").elements = [];
 globalThis.fetch = async () => ({ok: false, json: async () => ({detail: "Try again"})});
@@ -373,11 +375,29 @@ assert.equal(skillBuilder.open, true);
 globalThis.fetch = async (url, options) => {
   assert.equal(JSON.parse(options.body).revision, "v1");
   assert.equal(JSON.parse(options.body).instructions, "Updated");
-  return {ok: true, json: async () => ({token: "new", preview: "+Updated", examples: true})};
+  return {ok: true, json: async () => ({token: "new", preview: "-Original\n+Updated", proposed_definition: "Updated", examples: true, can_export_draft: true, sources: ["tests/check.py"]})};
 };
 await get("builder-form").onsubmit({preventDefault() {}});
 assert.equal(get("skill-review").open, true);
-assert.equal(get("skill-diff").textContent, "+Updated");
+assert.equal(get("skill-proposal").hidden, false);
+assert.equal(get("proposed-definition").textContent, "Updated");
+assert.equal(get("skill-check").hidden, false);
+render({...view, mode: "code", workspace: "/project", skills_enabled: true, skills: codeSkills,
+        managed_skills: [{name: "local", disabled: false}],
+        skill_change: {token: "new", preview: "-Original\n+Updated", proposed_definition: "Updated", examples: true, sources: ["tests/check.py"],
+                       can_validate: true, can_export_draft: true},
+        skill_validation: {summary: "tests/check.py", report: {checks: [{status: "Failed", environment: "docker", source: 1}]}}});
+assert.equal(get("review-validate").hidden, false);
+assert.equal(get("validation-panel").hidden, false);
+assert.equal(get("review-repair").hidden, false);
+assert.equal(get("validation-counts").children[0].textContent, "1 Failed");
+assert.equal(JSON.parse(get("validation-json").value).checks[0].status, "Failed");
+assert.equal(get("skill-check").dataset.token, "new");
+assert.equal(get("check-source").children[0].value, "tests/check.py");
+assert.equal(get("draft-export").hidden, false);
+assert.equal(get("draft-export").dataset.token, "new");
+assert.equal(get("skill-diff").textContent, "-Original\n+Updated");
+assert.equal(get("proposed-definition").textContent, "Updated");
 assert.equal(get("message").value, "Keep this draft");
 get("message").value = "";
 globalThis.fetch = previousFetch;
@@ -386,7 +406,8 @@ get("manager-action").onchange();
 assert.equal(get("manager-key").children[0].textContent, "local");
 assert.equal(get("manager-path").disabled, true);
 assert.equal(get("review-skill").hidden, false);
-assert.equal(get("skill-diff").textContent, "+Updated");
+assert.equal(get("skill-diff").textContent, "-Original\n+Updated");
+assert.equal(get("proposed-definition").textContent, "Updated");
 assert.equal(get("review-apply").dataset.command, "/skill 'apply' 'new'");
 assert.equal(get("review-test").hidden, false);
 render(view);
@@ -531,3 +552,41 @@ assert.match(buildRequest.text, /Omit the optional skip example/);
 assert.match(buildRequest.text, /Inspect the diff/);
 assert.equal(skillBuilder.open, false);
 assert.equal(get("message").value, "Unsent");
+
+const nativeDialog = get("native-dialog");
+nativeDialog.showModal = () => { nativeDialog.open = true; };
+nativeDialog.close = decision => {
+  nativeDialog.returnValue = decision;
+  nativeDialog.open = false;
+  nativeDialog.onclose();
+};
+let decision;
+globalThis.fetch = async (url, options) => {
+  assert.match(url, /^\/api\/commands\/[^/]+\/probe$/);
+  decision = JSON.parse(options.body);
+  return {ok: true};
+};
+for (const approve of [false, true]) {
+  eventSource.listeners.update({data: JSON.stringify({kind: "probe_review", payload: {
+    token: "one-time", text: "review source"
+  }})});
+  assert.equal(nativeDialog.open, true);
+  assert.equal(get("native-allow").disabled, false);
+  get(approve ? "native-allow" : "native-deny").onclick();
+  assert.deepEqual(decision, {token: "one-time", approve});
+}
+globalThis.fetch = getState;
+eventSource.listeners.update({data: JSON.stringify({kind: "native_review", payload: {
+  token: "approval", text: "<script>source</script>"
+}})});
+await eventSource.listeners.done();
+assert.equal(nativeDialog.open, true);
+assert.equal(get("native-source").textContent, "<script>source</script>");
+let approval;
+globalThis.fetch = async (url, options) => {
+  approval = JSON.parse(options.body);
+  return {ok: true};
+};
+get("native-allow").onclick();
+assert.equal(approval.native_token, "approval");
+assert.equal(approval.text, "/skill run-native");

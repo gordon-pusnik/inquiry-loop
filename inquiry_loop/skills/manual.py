@@ -25,6 +25,7 @@ class Selection:
     name: str
     skill: Skill
     prompt: str
+    explicit: bool = False
 
 
 class ManualSkills:
@@ -179,14 +180,19 @@ class ManualSkills:
             raise ValueError(f"Unknown or ambiguous skill {key}. Use /skills for exact names.")
         return self.entries[key]
 
-    def command(self, command, args, mode, *, model=None):
+    def command(self, command, args, mode, *, model=None, image=None, cancellation=None):
         if command == "/skill" and args and args[0] in ACTIONS:
             if mode != "code":
                 raise ValueError("Switch to /code to manage workspace skills.")
+            if args[0] == "repair":
+                from .repair import repair
+                if len(args) != 2:
+                    raise ValueError("Use /skill repair TOKEN to share draft helpers and diagnostics with the model and retest offline.")
+                return repair(self.manager, args[1], model, image, cancellation)
             if tuple(args) == ("test",):
                 from .creator import test_examples
                 return test_examples(self.manager, model)
-            return self.manager.command(args)
+            return self.manager.command(args, image=image, cancellation=cancellation)
         if command == "/skill" and len(args) == 2 and args[0] in ("trust", "untrust"):
             action, key = args
             skill = self._lookup(key)
@@ -245,15 +251,19 @@ class ManualSkills:
         if mode not in skill.metadata.get("modes", [mode]):
             raise ValueError(f"{skill.name} is unavailable in {mode} mode.")
 
-    def prepare(self, text, mode, workflow, notify):
+    def prepare(self, text, mode, workflow, notify, *, approve_probe=None):
         task, guidance, notice = self.select(text, mode)
         if notice:
             notify(notice)
-        return task, self.bind(workflow, mode, guidance, notify)
+        return task, self.bind(workflow, mode, guidance, notify, approve_probe=approve_probe)
 
-    def bind(self, workflow, mode, guidance, notify):
+    def bind(self, workflow, mode, guidance, notify, *, approve_probe=None):
         if guidance:
             if mode == "code":
+                if guidance.explicit and guidance.skill.name == "llm-deployment-advisor" and self.workspace:
+                    from .native import advisor
+                    workflow = partial(workflow, host_probe=partial(
+                        advisor, self.manager, guidance, approve_probe, notify=notify))
                 return partial(workflow, skill_prompt=guidance.prompt,
                                selected_skill=guidance, skill_author=(self.manager, notify))
             return partial(workflow, skill_prompt=guidance.prompt)
@@ -293,4 +303,4 @@ class ManualSkills:
         )
         if mode == "code":
             guidance += f"\nActive skill identifier for companion tools: {key}."
-        return text, Selection(key, skill, guidance), f"{notice} · ~{cost(guidance)} tokens"
+        return text, Selection(key, skill, guidance, explicit=reason == "once"), f"{notice} · ~{cost(guidance)} tokens"

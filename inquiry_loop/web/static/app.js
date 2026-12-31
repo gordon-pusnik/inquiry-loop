@@ -464,12 +464,14 @@ get("builder-form").onsubmit = async event => {
     const prompt = [
       "$" + creatorKey + (revision ? " Revise the existing" : " Create a new Code-only") +
         " workspace skill named " + fields.name + ".",
-      "Expand this brief into reusable step-by-step instructions with inputs, checks and an output format.",
+      revision
+        ? "Use the edited instructions below as the source of truth. Preserve edits and deletions. Do not restore removed rules from the existing file."
+        : "Expand this brief into reusable step-by-step instructions with inputs, checks and an output format.",
       "Do not perform the workflow. Call draft_skill to preview the complete SKILL.md. Keep the exact name and examples.",
       "Description: " + fields.description,
       "Should activate: " + fields.activate,
       fields.skip ? "Should skip: " + fields.skip : "Omit the optional skip example.",
-      "Brief:\n" + fields.instructions
+      (revision ? "Edited instructions:\n" : "Brief:\n") + fields.instructions
     ].join("\n");
     if (prompt.length > 64000) return builderNotice("Shorten the brief to fit the message limit.");
     if (await send(prompt)) builder.close();
@@ -495,8 +497,117 @@ get("builder-form").onsubmit = async event => {
   }
 };
 
-function renderSkillChange(change) {
+const nativeDialog = get("native-dialog");
+function confirmNative({text, token}, runId = null) {
+  const allow = get("native-allow");
+  const deny = get("native-deny");
+  allow.disabled = deny.disabled = false;
+  allow.textContent = runId ? "Run once and share measurements" : "Approve and run once";
+  deny.textContent = runId ? "Continue without probe" : "Cancel";
+  nativeDialog.dataset.run = runId || "";
+  get("native-source").textContent = text;
+  nativeDialog.returnValue = "";
+  get("native-deny").onclick = () => nativeDialog.close("deny");
+  get("native-allow").onclick = () => nativeDialog.close("approve");
+  nativeDialog.onclose = () => {
+    get("native-source").textContent = "";
+    nativeDialog.onclose = null;
+    nativeDialog.dataset.run = "";
+    if (runId) {
+      if (nativeDialog.returnValue === "resolved") return;
+      allow.disabled = deny.disabled = true;
+      const approve = nativeDialog.returnValue === "approve";
+      fetch("/api/commands/" + runId + "/probe", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({token, approve})
+      }).then(response => {
+        if (!response.ok) note("The probe review is no longer available.", true);
+      }).catch(() => note("Could not send the probe decision. Refresh to reconnect.", true));
+      return;
+    }
+    if (nativeDialog.returnValue === "approve") send("/skill run-native", false, null, token);
+    else send("/skill cancel-native");
+  };
+  nativeDialog.showModal();
+  get("native-source").scrollTop = 0;
+}
+
+const skillCheck = get("skill-check");
+get("review-native").onclick = () => {
+  if (skillCheck.hidden || !get("check-source").value) return;
+  review.close();
+  send(command("/skill", "native", skillCheck.dataset.token, get("check-source").value));
+};
+get("check-runner").onclick = () => {
+  review.close();
+  send("/skill runner");
+};
+skillCheck.onsubmit = event => {
+  event.preventDefault();
+  if (skillCheck.hidden || !get("check-source").value) return;
+  review.close();
+  send(command("/skill", "verify", skillCheck.dataset.token, get("check-source").value));
+};
+
+const draftExport = get("draft-export");
+draftExport.onsubmit = event => {
+  event.preventDefault();
+  const path = get("draft-folder").value.trim();
+  if (!path || draftExport.hidden) return;
+  review.close();
+  send(command("/skill", "export-draft", draftExport.dataset.token, path));
+};
+
+get("review-validate").onclick = () => {
+  if (get("review-validate").hidden) return;
+  review.close();
+  send(command("/skill", "validate", skillCheck.dataset.token));
+};
+get("review-repair").onclick = () => {
+  if (get("review-repair").hidden) return;
+  review.close();
+  send(command("/skill", "repair", skillCheck.dataset.token));
+};
+get("select-report").onclick = () => {
+  get("validation-json").focus();
+  get("validation-json").select();
+};
+
+function renderSkillChange(change, validation = null) {
+  get("review-validate").hidden = get("validation-help").hidden = !change?.can_validate;
+  get("review-repair").hidden = get("repair-help").hidden = !(change?.examples &&
+    validation?.report.checks.some(row => row.status === "Failed" && ["local", "docker"].includes(row.environment) && row.source));
+  get("validation-panel").hidden = !validation;
+  get("validation-summary").textContent = validation?.summary || "";
+  get("validation-json").value = validation ? JSON.stringify(validation.report, null, 2) : "";
+  const counts = get("validation-counts");
+  counts.replaceChildren();
+  for (const status of ["Failed", "Blocked", "Untested", "Passed", "Not applicable"]) {
+    const count = validation?.report.checks.filter(row => row.status === status).length;
+    if (count) {
+      const item = node("span", count + " " + status);
+      item.dataset.status = status;
+      counts.append(item);
+    }
+  }
+  const sources = change?.sources || [];
+  skillCheck.hidden = !sources.length;
+  if (skillCheck.dataset.token !== change?.token) {
+    get("check-source").replaceChildren(...sources.map(path => new Option(path, path)));
+  }
+  skillCheck.dataset.token = change?.token || "";
+  draftExport.hidden = !change?.can_export_draft;
+  if (draftExport.dataset.token !== change?.token) get("draft-folder").value = "";
+  draftExport.dataset.token = change?.token || "";
   get("review-skill").hidden = !change;
+  const proposed = get("proposed-definition");
+  get("skill-proposal").hidden = get("skill-diff-title").hidden = !change?.proposed_definition;
+  if (proposed.dataset.token !== (change?.token || "")) {
+    proposed.dataset.token = change?.token || "";
+    proposed.textContent = change?.proposed_definition || "";
+    proposed.scrollTop = get("skill-diff").scrollTop = review.scrollTop = 0;
+    get("proposed-file").open = true;
+  }
   get("skill-diff").textContent = change?.preview || "";
   get("review-test").hidden = !change?.examples;
   get("review-apply").dataset.command = change ? command("/skill", "apply", change.token) : "";
@@ -509,7 +620,10 @@ function renderSkills(state) {
   creatorKey = skillOptions.find(s => s.creator)?.key;
   get("manage-skills").hidden = state.mode !== "code" || !state.workspace;
   get("open-builder").hidden = get("manage-skills").hidden || !!state.windows_preview;
-  renderSkillChange(state.skill_change);
+  get("review-native").hidden = !state.native_enabled;
+  get("check-environment").textContent = (state.development || "Disabled") +
+    " · Docker reports container hardware. Native runs require separate approval on the local server.";
+  renderSkillChange(state.skill_change, state.skill_validation);
   get("skill-status").textContent = state.skill_status || "Skills";
   pinnedSkill = state.skill_pin || null;
   const scope = JSON.stringify([state.backend, state.model, state.mode, state.session, pinnedSkill]);
@@ -795,6 +909,7 @@ function setBusy(busy) {
 
 function watch(id, isRunningPrompt = false) {
   stream?.close();
+  let nativeReview = null;
   let completed = false;
   const events = new EventSource("/api/commands/" + id + "/events");
   stream = events;
@@ -822,6 +937,15 @@ function watch(id, isRunningPrompt = false) {
   };
   events.addEventListener("update", ({data}) => {
     const event = JSON.parse(data);
+    if (event.kind === "probe_review") {
+      confirmNative(event.payload, id);
+      return;
+    }
+    if (event.kind === "probe_resolved") {
+      if (nativeDialog.open && nativeDialog.dataset.run === id) nativeDialog.close("resolved");
+      return;
+    }
+    if (event.kind === "native_review") nativeReview = event.payload;
     if (event.kind === "request") stopRequest.hidden = false;
     if (["outcome", "stopped", "error"].includes(event.kind)) stopRequest.hidden = true;
     showEvent(event);
@@ -837,6 +961,7 @@ function watch(id, isRunningPrompt = false) {
       note(error.message, true);
     } finally {
       setBusy(false);
+      if (nativeReview) confirmNative(nativeReview);
       results.querySelector("[data-cancel-model]")?.focus();
     }
   });
@@ -866,7 +991,7 @@ function confirmSessionDeletion(target) {
   });
 }
 
-async function send(text, confirmModel = false, image = null) {
+async function send(text, confirmModel = false, image = null, nativeToken = null) {
   if (submitting || get("delete-session").open || !text.trim()) return;
   if (text.trim() === "/connectors gmail revoke" &&
       !window.confirm("Disconnect locally and revoke Google access for this app, including other installations?")) return;
@@ -889,7 +1014,7 @@ async function send(text, confirmModel = false, image = null) {
   try {
     // Reconnection needs only the command ID and prompt type, not the image bytes.
     sessionStorage.setItem("inquiryPending", JSON.stringify(pending));
-    await submit(image ? {...pending, image} : pending);
+    await submit(nativeToken ? {...pending, native_token: nativeToken} : image ? {...pending, image} : pending);
     if (/^\/(new|resume|quit|exit)(\s|$)/.test(text) || /^(quit|exit)$/i.test(text)) clearImage();
     return true;
   } catch (error) {
@@ -897,6 +1022,11 @@ async function send(text, confirmModel = false, image = null) {
     note(error.message, true);
     setBusy(false);
   }
+}
+
+function canStop(text) {
+  return text === "/skill run-native" || isPrompt(text) || /^\/connectors\s+gmail\s+connect$/.test(text.trim()) ||
+    /^\/skill\s+['"]?(?:verify|validate|repair)['"]?\s/.test(text.trim());
 }
 
 async function submit(pending) {
@@ -909,7 +1039,7 @@ async function submit(pending) {
     error.rejected = true;
     throw error;
   }
-  watch(pending.id, isPrompt(pending.text) || /^\/connectors\s+gmail\s+connect$/.test(pending.text.trim()));
+  watch(pending.id, canStop(pending.text));
 }
 
 document.addEventListener("click", (event) => {
@@ -977,7 +1107,7 @@ try {
     setBusy(true);
     thinkingStatus.hidden = !isPrompt(pending.text);
     // Reattach to the command by ID. A missing stream after restart is not a resubmission.
-    watch(pending.id, isPrompt(pending.text) || /^\/connectors\s+gmail\s+connect$/.test(pending.text.trim()));
+    watch(pending.id, canStop(pending.text));
   } else if (active) {
     setBusy(true);
     watch(active);

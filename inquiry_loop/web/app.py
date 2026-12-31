@@ -13,7 +13,9 @@ import os
 from pathlib import Path
 import secrets
 import shlex
-from threading import Lock
+import sys
+from threading import Event, Lock
+import time
 from uuid import UUID
 
 from fastapi import FastAPI, HTTPException, Request
@@ -78,11 +80,18 @@ class Command(BaseModel):
     id: UUID
     text: str = Field(min_length=1, max_length=64_000)
     confirm_delete: bool = False
+    native_token: str | None = Field(default=None, max_length=64)
+
+
+class ProbeDecision(BaseModel):
+    token: str = Field(min_length=1, max_length=64)
+    approve: bool = Field(strict=True)
 
 
 class Jobs:
     def __init__(self, controller):
         self.controller = controller
+        self.controller.approve_probe = self.review_probe
         self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="inquiry-loop")
         self.lock = Lock()
         self.items = {}
@@ -90,8 +99,42 @@ class Jobs:
         self.state = controller.state()
         self.active = None
 
-    def submit(self, identifier, text, image=None):
-        fingerprint = sha256(json.dumps([text, image]).encode()).digest()
+    def review_probe(self, review):
+        # The inference worker waits here. The decision endpoint must never queue
+        # work on that same executor. Keep source and token out of session events.
+        ready = Event()
+        with self.lock:
+            job = self.items[self.active]
+            cancellation = job["cancellation"]
+            index = len(job["events"])
+            job["probe"] = (review.token, ready)
+            job["events"].append(json.dumps({"kind": "probe_review", "payload": {
+                "token": review.token, "text": review.text}}))
+        try:
+            while time.monotonic() < review.expires:
+                cancellation.check()
+                if ready.wait(.1):
+                    cancellation.check()
+                    return job["approved"] and time.monotonic() < review.expires
+            return False
+        finally:
+            with self.lock:
+                job.pop("probe", None)
+                resolved = json.dumps({"kind": "probe_resolved", "payload": {}})
+                job["events"][index] = resolved
+                job["events"].append(resolved)
+
+    def decide_probe(self, identifier, decision):
+        with self.lock:
+            job = self.items.get(identifier)
+            if (self.active != identifier or not job or "probe" not in job
+                    or decision.token != job["probe"][0] or job["probe"][1].is_set()):
+                raise HTTPException(409, "This hardware review is no longer pending.")
+            job["approved"] = decision.approve
+            job["probe"][1].set()
+
+    def submit(self, identifier, text, image=None, native_token=None):
+        fingerprint = sha256(json.dumps([text, image, native_token]).encode()).digest()
         with self.lock:
             if identifier in self.requests:
                 if self.requests[identifier] != fingerprint:
@@ -104,11 +147,13 @@ class Jobs:
             if len(self.items) >= 32:
                 del self.items[next(iter(self.items))]
             self.requests[identifier] = fingerprint
-            cancellable = is_prompt(text) or text.split() == ["/connectors", "gmail", "connect"]
+            words = text.split()
+            cancellable = (native_token is not None or is_prompt(text) or words == ["/connectors", "gmail", "connect"]
+                           or (len(words) > 1 and words[0] == "/skill" and words[1].strip("'\"") in ("verify", "validate", "repair")))
             cancellation = Cancellation() if cancellable else None
             self.items[identifier] = {"events": [], "done": False, "cancellation": cancellation}
             self.active = identifier
-            self.executor.submit(self._execute, identifier, text, cancellation, image)
+            self.executor.submit(self._execute, identifier, text, cancellation, image, native_token)
 
     def cancel(self, identifier):
         with self.lock:
@@ -118,14 +163,14 @@ class Jobs:
             cancellation = job["cancellation"]
             return identifier == self.active and cancellation is not None and cancellation.cancel()
 
-    def _execute(self, identifier, text, cancellation, image):
+    def _execute(self, identifier, text, cancellation, image, native_token):
         def emit(kind, payload):
             data = json.dumps({"kind": kind, "payload": payload}, ensure_ascii=False, default=str)
             with self.lock:
                 self.items[identifier]["events"].append(data)
 
         try:
-            self.controller.dispatch(text, emit, cancellation, image=image)
+            self.controller.dispatch(text, emit, cancellation, image=image, native_token=native_token)
         except Exception as exc:
             if cancellation is not None and cancellation.seal():
                 emit("stopped", {})
@@ -152,6 +197,9 @@ class Jobs:
             return (job["events"][offset:], job["done"]) if job is not None else None
 
     def close(self):
+        with self.lock:
+            if self.active and "probe" in self.items[self.active]:
+                self.items[self.active]["cancellation"].cancel()
         self.executor.submit(self.controller.close)
         self.executor.shutdown(wait=True)
 
@@ -194,6 +242,7 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
     controller = Controller(db=db, workspace=workspace, backend=backend, model=model,
                             model_path=model_path, base_url=base_url, max_steps=max_steps, dev_image=dev_image,
                             connectors=Registry() if lan_host is not None else None)
+    controller.native_enabled = lan_host is None and sys.platform in ("linux", "darwin")
     jobs = Jobs(controller)
     token = secrets.token_urlsafe(32)
 
@@ -335,12 +384,18 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
         return await asyncio.wrap_future(jobs.executor.submit(builder_request, name))
 
     @app.post("/api/skill-builder")
-    async def preview_skill(fields: dict[str, str]):
+    async def preview_skill(fields: dict[str, str | list[str]]):
         return await asyncio.wrap_future(jobs.executor.submit(builder_request, fields=fields))
 
     @app.post("/api/commands", status_code=202)
-    async def submit(command: Command):
+    async def submit(command: Command, request: Request):
         text = command.text.strip()
+        if command.native_token is not None:
+            if (not controller.native_enabled or not request.client
+                    or request.client.host not in ("127.0.0.1", "::1")):
+                raise HTTPException(403, "Native approval requires a loopback connection.")
+            if text != "/skill run-native" or command.image is not None:
+                raise HTTPException(422, "Native approval accepts only the reviewed command.")
         if not text:
             raise HTTPException(422, "Enter a command or message.")
         if text.startswith(("/session", "/model", "'/session", '"/session')):
@@ -357,8 +412,16 @@ def create_app(*, db=STATE_DIR / "web-sessions.sqlite3", workspace=None, backend
             if not is_prompt(text) or jobs.snapshot()['state']['mode'] == 'research':
                 raise HTTPException(422, 'Attach images only to Chat or Code messages.')
             image = await asyncio.to_thread(validated_image, command.image)
-        jobs.submit(identifier, text, image)
+        jobs.submit(identifier, text, image, command.native_token)
         return {"id": identifier}
+
+    @app.post("/api/commands/{identifier}/probe")
+    async def decide_probe(identifier: UUID, decision: ProbeDecision, request: Request):
+        if (not controller.native_enabled or not request.client
+                or request.client.host not in ("127.0.0.1", "::1")):
+            raise HTTPException(403, "Native approval requires a loopback connection.")
+        jobs.decide_probe(str(identifier), decision)
+        return {"accepted": True}
 
     @app.get("/api/commands/{identifier}/events")
     async def events(identifier: UUID, request: Request):

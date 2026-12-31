@@ -73,14 +73,31 @@ def _write_receipt(arguments, result, *, line_edit=False):
 
 
 def _older_observation(name, text, keep, *, active=False):
-    """Keep structured metadata and both ends of a large, successful local result."""
+    """Keep structured metadata and both ends of a large, successful result."""
     if not isinstance(text, str) or len(text) <= 2 * keep:
         return None
     try:
         data = json.loads(text, object_pairs_hook=_unique_object)
     except (ValueError, RecursionError):
         return None
-    if not isinstance(data, dict) or any(key in data for key in ("error", "status", "partial_preview")):
+    if not isinstance(data, dict) or "error" in data or "partial_preview" in data:
+        return None
+    if name == "search_web":
+        rows = data.get("results")
+        if (data.get("status") != "ok" or not isinstance(rows, list) or not rows
+                or not all(isinstance(row, dict) and all(isinstance(row.get(k), str)
+                           for k in ("title", "url", "snippet")) for row in rows)):
+            return None
+        # Preserve exact citation URLs and mark excerpts so they cannot be mistaken for full evidence.
+        per_source = keep // len(rows)
+        for row in rows:
+            title = row["title"][:per_source // 3]
+            row["title"] = title
+            row["snippet"] = row["snippet"][:per_source - len(title)]
+        data["partial_preview"] = {"field": "results", "note": "Earlier titles and snippets shortened. URLs unchanged."}
+        preview = json.dumps(data)
+        return preview if len(preview) < len(text) else None
+    if "status" in data:
         return None
     if name in ("run_shell", "run_workspace"):
         if (type(data.get("exit_code")) is not int or data["exit_code"] != 0
@@ -158,7 +175,7 @@ def compact_observations(messages, *, continuation=False, tighter=None, manual=F
         keep = 0
     turns = _completed_turns(messages, continuation)
     historical = range(turns[0][0], turns[-1][1]) if turns and keep >= 2 else range(0)
-    recent_reads = 0
+    recent_reads = {"read_file": 0, "search_web": 0}
     candidates = {}
     latest = {}
     prompt = list(messages)
@@ -189,9 +206,9 @@ def compact_observations(messages, *, continuation=False, tighter=None, manual=F
                 prompt[index - 1] = {**action, "tool_calls": [compact_call]}
             continue
         eligible = index in historical and name in ("read_file", "list_dir", "list_tree", "search_file", "run_shell", "run_workspace")
-        if active_start is not None and index >= active_start and name == "read_file" and keep >= 2:
-            recent_reads += 1
-            eligible = recent_reads > keep_reads
+        if active_start is not None and index >= active_start and name in recent_reads and keep >= 2:
+            recent_reads[name] += 1
+            eligible = recent_reads[name] > keep_reads
         if (eligible
                 and not action.get("_replay_items") and call["id"] not in replay_ids
                 and call.get("type", "function") == "function"):

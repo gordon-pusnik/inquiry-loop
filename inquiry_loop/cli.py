@@ -33,6 +33,28 @@ from inquiry_loop.token_budget import configured_max_steps, load_recovery_settin
 from inquiry_loop.session_store import DEFAULT_DB, SessionRunner, SessionStore
 
 
+def _approve_probe(review):
+    _print_skill(review.text)
+    confirmation = "RUN " + review.token[:8]
+    try:
+        return input(f"Type {confirmation} to run once and share measurements, or Enter to decline: ") == confirmation
+    except EOFError:
+        return False
+
+
+def _native_check(skills, args, mode):
+    from inquiry_loop.skills import native
+
+    if mode != "code" or len(args) < 2:
+        raise ValueError("In Code use /skill native TOKEN|@NAME PATH [ARGS...]")
+    review = native.prepare(skills.manager, args[0], args[1], args[2:])
+    _print_skill(review.text)
+    confirmation = "RUN " + review.token[:8]
+    if input(f"Type {confirmation} to approve this one native run, or Enter to cancel: ") != confirmation:
+        return native.decline(skills.manager, review)
+    return native.execute(skills.manager, review)
+
+
 def _print_skill(text):
     # External previews may contain terminal control sequences.
     print("".join(c if c.isprintable() or c in "\n\t" else "?" for c in text))
@@ -252,7 +274,12 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         _print_skill(connectors.command(arguments))
                         continue
                     if command in ('/skills', '/skill'):
-                        _print_skill(skills.command(command, shlex.split(request)[1:], mode, model=models.model))
+                        args = shlex.split(request)[1:]
+                        if command == "/skill" and args[:1] == ["native"]:
+                            result = _native_check(skills, args[1:], mode)
+                        else:
+                            result = skills.command(command, args, mode, model=models.model, image=dev_image)
+                        _print_skill(result)
                         continue
                     if command == '/help' and not arguments:
                         print(SKILL_HELP)
@@ -449,6 +476,10 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                         print(stats_runner.stats_text(arguments[0] if arguments else None))
                     else:
                         raise ValueError('Unknown command or arguments. Use /help for session commands.')
+                except KeyboardInterrupt:
+                    if command != "/skill" or arguments[:1] != ["repair"]:
+                        raise
+                    print("Repair stopped. Use /skill preview to review the retained draft.")
                 except (ImportError, ValueError, RuntimeError, sqlite3.Error, OSError) as exc:
                     print(f'Error: {exc}')
                 continue
@@ -473,7 +504,8 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                     run_fn = research_workflow if show_tool_calls else partial(research_workflow, show_tool_calls=False)
                 # A second client may have changed the saved selection while input was pending.
                 skills.connect(runner, mode, model_key, _print_skill, store=store)
-                request, run_fn = skills.prepare(request, mode, run_fn, _print_skill)
+                request, run_fn = skills.prepare(request, mode, run_fn, _print_skill,
+                                                 approve_probe=_approve_probe if sys.stdin.isatty() else None)
                 if attachment is not None:
                     _require_image_support(models.model, mode)
                     run_fn = partial(run_fn, user_image=attachment.url)
@@ -644,7 +676,8 @@ def main(argv=None) -> int:
                 skills.auto = args.auto_skills
                 if runner:
                     skills.connect(runner, mode, (runner.backend, runner.model), _print_skill)
-                request, run_fn = skills.prepare(request, mode, run_fn, _print_skill)
+                request, run_fn = skills.prepare(request, mode, run_fn, _print_skill,
+                                                 approve_probe=_approve_probe if sys.stdin.isatty() else None)
             if attachment is not None:
                 run_fn = partial(run_fn, user_image=attachment.url)
             if runner is None:

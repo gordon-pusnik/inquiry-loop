@@ -176,7 +176,9 @@ The token summary separates active reads from historical observations. Savings a
 
 Code mode uses a separate malformed-tool allowance when MoE or Strata rejects a generated tool call with HTTP 502 and code `invalid_tool_call`. With recovery enabled and room for a final answer, the agent requests one corrected operation using the existing observations. The rejected batch never runs. Other gateway errors do not trigger this retry.
 
-With automatic compaction and token recovery enabled, a confirmed context rejection before generation can trigger a tighter retry even with no previous turns to remove. Inquiry Loop first applies eligible history omissions. It then compares earlier file previews capped at 512, 256 and 128 characters locally, keeping the newest read, working notes and tool pairings. It picks the first reduction estimated to fit the prompt and reply, or the smallest available if none is predicted to fit. Counts are approximate, so a retry can still fail.
+In Code mode, after three consecutive web searches, the model is reminded to use existing evidence, flag unverified details and avoid repeated reformulations. Under context pressure, automatic compaction shortens earlier successful search results in the active request. `INQUIRY_ACTIVE_KEEP_READS` protects recent searches separately from recent file reads. The trace keeps full results.
+
+With automatic compaction and token recovery enabled, a confirmed context rejection before generation can trigger a tighter retry even with no previous turns to remove. Inquiry Loop first applies eligible history omissions. It then compares earlier file and web search previews capped at 512, 256 and 128 characters locally, keeping the newest read and search separately, working notes and tool pairings. For searches, the character limit covers title and snippet excerpts. Citation URLs stay intact. It picks the first reduction estimated to fit the prompt and reply, or the smallest available if none is predicted to fit. Counts are approximate, so a retry can still fail.
 
 The selected cap stays in effect for the rest of that request. The retry uses the existing shared recovery allowance and step budget. The app skips a file retry if the prompt cannot shrink. Set `INQUIRY_RECOVERY_CALLS=0` to disable shared retries or `INQUIRY_OBSERVATION_PREVIEW_CHARS=0` to disable file previews.
 
@@ -826,7 +828,88 @@ For the [Skill Builder](web.md#skill-builder) workflow without inference, enter 
 /skill build '{"name":"commit-summary","description":"Summarize staged changes","instructions":"Read the staged diff and write a concise subject line.","activate":"Write a commit subject","skip":"Explain git add"}'
 ```
 
-For an edit, run `/skill fields commit-summary`, keep the returned name and revision, edit the description or instructions, and add a fresh `activate` example. For both creation and editing, `skip` is optional. Omit it or leave it blank to test only the matching example. Pass that object to `/skill build`. Review with `/skill preview`, optionally run `/skill test`, then use `/skill apply TOKEN` or `/skill discard`.
+For an edit, run `/skill fields commit-summary`, keep the returned name and revision, and edit the returned fields. Applied drafts retain `activate` and optional `skip` in the local management marker. Exports omit them. For older or imported skills, enter a matching example once and apply the change. For both creation and editing, `skip` is optional. Omit it or leave it blank to test only the matching example. Pass that object to `/skill build`. Use `/skill preview` to read the complete proposed SKILL.md followed by the diff (`-` removed, `+` added), optionally run `/skill test`, then use `/skill apply TOKEN` or `/skill discard`.
+
+#### Portable drafts
+
+A minimal package contains a UTF-8 `SKILL.md` with YAML `name` and `description`, followed by Markdown instructions. Prefer lower-case hyphenated names. Resolve referenced files relative to the skill folder, even when launched elsewhere. Keep agent-specific settings optional. Document required tools, versions, dependencies, installation and test commands in `README.md`. See the [Advisor packaging fixture](../tests/fixtures/skills/llm-deployment-advisor/README.md).
+
+Both `draft_skill` and `/skill build` accept optional companion files, for example `"files":[{"path":"tests/check.py","content":"assert 1 + 1 == 2"}]`. Legacy strings with a path, newline and contents still work. A path and its contents can also be consecutive strings. Omit unchanged files to carry them forward. Use a full folder update to remove files.
+
+During model authoring, `stage_skill_file` accepts one path and its complete content per call. Staging the same path again replaces its contents. The next successful `draft_skill` combines staged files, inline overrides and existing files into one validated preview. Staging is private to the current run. Only applying the preview writes the skill.
+
+- Reference runtime files under `scripts/`, `references/` and `assets/` from the definition.
+- Tests under `tests/` and root files `README.md`, `LICENSE`, `CHANGELOG.md`, `requirements.txt`, `pyproject.toml`, `Cargo.toml`, `Cargo.lock`, `go.mod`, `go.sum` and `CMakeLists.txt` can accompany the draft without runtime references. Packaging these files never installs dependencies or runs tests.
+- Use distinct portable paths. Validation rejects case and Unicode normalization collisions, file/directory conflicts, Windows device names and names ending in dots or spaces.
+
+To export before installation, run `/skill export-draft TOKEN "portable copy"` using the draft token. Choose a new folder under an existing workspace directory outside the skill roots. Inspect the entire export and use its **new** token with `/skill apply TOKEN`. Applying or discarding the export returns to the original pending draft. Use `/skill preview` to inspect it again. A folder export is an unverified working copy.
+
+#### Validation reports
+
+Run `/skill preview` to find the current creation, revision or import token. Review the source first.
+
+- `/skill validate TOKEN` rechecks package structure and runs **all** supported standalone sources under `scripts/` and `tests/` in separate offline Docker containers. It runs without arguments. Missing Docker leaves Python syntax checks available. The summary includes local diagnostics.
+- `/skill test` checks the matching example and optional skip example with the current model. Imported folders without examples show these checks as not applicable.
+- `/skill native TOKEN PATH` requests one approved host run. A standalone run of an installed copy using `@NAME` is separate from a draft report.
+- `/skill report TOKEN` prints redacted JSON for the current draft. Save it before applying, discarding, replacing the draft or exiting. Rechecking one source updates its results for that environment.
+
+The JSON includes a schema version, package SHA-256, numbered sources, languages, test or helper roles, check names, environments, statuses, timestamps and fixed diagnostics where available. Local output also identifies the files and commands. Share only the JSON. Success in one environment does not certify another.
+
+For `hardware_probe.py`, output must be a JSON object with OS, CPU, RAM, disk and GPU information. The historical `_gb` fields mean GiB. An explicit `units` field must be `GiB`. Invalid JSON, zero total RAM, inconsistent memory values or double-counted unified memory fail validation. Missing GPU or CPU identification blocks a complete result. Generic helper outputs remain untested without a dedicated validator. Provide portable assertions in the package tests. See the [reference calculations and test command](../tests/fixtures/skills/llm-deployment-advisor/README.md).
+
+#### Verify a draft in Docker
+
+In Code, use [the offline development image](#compile-and-run-workspace-code). Set `INQUIRY_DEV_IMAGE=inquiry-loop-dev:local` or launch with `--dev-image inquiry-loop-dev:local`. The runner uses an existing local image. It does not pull images or install packages.
+
+```text
+/skill runner
+/skill preview
+/skill verify TOKEN scripts/hardware_probe.py
+/skill verify TOKEN tests/test_probe.py
+```
+
+Replace `TOKEN` with the current creation, revision or import preview token. Use the exact relative path, quoted if it contains spaces. Inspect the files first. Each verification runs one selected source with no arguments in a fresh offline Linux container. It copies only the staged skill package. The installed copy, original preview and project files stay unchanged. Use the original token to apply the draft separately.
+
+| Source under `scripts/` or `tests/` | Required toolchain and check |
+|---|---|
+| `.py` | Python 3.11+ recommended. Compile with `py_compile` and execute in isolated mode. Files named `test*.py` under `tests/` use the standard library unittest loader. Empty and fully skipped suites fail. |
+| `.rs` | `rustc` with edition 2021 support. Compile one executable with a main function. |
+| `.c` | GCC with C17 support. |
+| `.cc`, `.cpp`, `.cxx` | G++ with C++17 support. |
+| `.go` | Go 1.18+ with `go build -buildvcs=false` and a main package. |
+
+Target standalone programs using standard libraries. Project builds, dependency installation and arbitrary build commands are outside this check. Declare versions and dependencies in the skill README. Package validation and local Python syntax checks can run without Docker. No draft code executes on the host. Missing prerequisites block execution. The runner reports the package digest, image ID, tool version, command stages, bounded output and exit status. Each container command has a 60-second limit and an 8,000-byte limit per output stream. The container has two CPUs, 1 GiB of memory and no external network.
+
+A passing program exited successfully. Verify important output with assertions in tests. Hardware readings describe the container. They cannot verify a recipient's Mac or PC. Activation checks remain separate under `/skill test`.
+
+#### Repair and retest
+
+After `/skill validate TOKEN`, use `/skill repair TOKEN` for a Skill Builder draft with a failed local or Docker source check. The active tool-capable model receives up to 16,000 bytes of staged helper source, excerpts of the instructions and failing test, and bounded diagnostics. Review sensitive material before sharing. The model can propose one exact replacement per attempt within supplied `scripts/` helpers. Tests and instructions stay unchanged. The repair budget allows two attempts, up to 2,048 output tokens each and a five-minute deadline checked between operations.
+
+Each accepted change refreshes the preview token, checks package references and reruns all supported offline checks. Use `/skill preview` for the latest draft even after interruption. Review any failed or blocked checks. Recheck native behavior separately before applying. Repair never installs a skill.
+
+#### Invoke the Advisor directly
+
+From a local macOS or Linux terminal in Code mode, send `$llm-deployment-advisor Recommend local model settings`. A managed Advisor referencing `scripts/hardware_probe.py` offers one native review. Type the displayed phrase to run the probe and share selected OS, CPU, RAM, GPU and free disk fields with the active model in this request. The model may be remote and can include those readings in saved answers. Enter declines. Pinned, automatic and nonterminal use do not issue this prompt. The standalone commands below keep the results local.
+
+#### Review a native run
+
+In interactive Code on macOS or Linux, request a review for a draft, an import preview or an enabled managed copy. The first form takes the current preview token. The second takes the managed folder name prefixed with `@`.
+
+```text
+/skill native TOKEN scripts/hardware_probe.py
+/skill native @llm-deployment-advisor scripts/hardware_probe.py
+```
+
+Choose one command. For a standalone program, append arguments as separate words with shell-style quoting. Arguments are passed directly. Avoid secrets in arguments, files and output. The execution machine is the machine running the CLI, including when you use SSH. A remote inference endpoint does not move execution.
+
+Review the complete source, package fingerprint, temporary directory, compiler or interpreter, arguments and every command. **Native execution grants the program and its children your account permissions.** They can read private data, write or delete files and use the network. This includes compile-time code and subprocesses the program chooses to launch. Approve only code you trust. The tool cannot predict or independently approve every subprocess. For untrusted inputs, use Docker or decline execution.
+
+Type the displayed one-time phrase within five minutes. Press Enter to decline. A new invocation requires another review. Source changes invalidate approval. A reviewed draft runs its staged bytes. Changes to the original import folder require a new import to take effect. Native verification never applies the draft or sends the result to a model automatically.
+
+A temporary copy, a minimal process environment and closed standard input reduce incidental exposure. These measures do not sandbox code. Each phase is limited to 60 seconds and 16,000 combined output bytes. Ctrl+C interrupts execution. The runner attempts to stop the process group and remove the temporary copy. External writes and detached processes can persist.
+
+The [standalone source formats](#verify-a-draft-in-docker) also apply here. Python uses the running interpreter. Other toolchains must be installed locally. No toolchain is downloaded. Docker is never a fallback. If hardware detection is unavailable, supply the target OS, CPU, total and available RAM, GPU, memory type and free disk space manually.
 
 Use `/skill manage` to list managed copies. Each operation below prepares a preview and needs its own approval.
 
@@ -841,7 +924,7 @@ Use `/skill manage` to list managed copies. Each operation below prepares a prev
 
 The registry refreshes after approval. Only copies created or imported through the manager can be replaced, disabled or removed. External originals stay in place and may still appear in discovery. When names overlap, use the qualified key from `/skills` for selection and export, and the managed folder name for changes. Updates, disabling and removal clear affected pins and trust.
 
-Packages use UTF-8 text, up to 512 KiB total, 128 entries and ten levels. The definition can be up to 128 KiB and individual companion files up to 64 KiB. Hidden files, links and protected workspace paths are rejected. Review the entire package for private data before exporting. Portable copies include metadata and companions and omit the local management marker.
+Packages use UTF-8 text, up to 512 KiB total, 128 entries and ten levels. The definition can be up to 128 KiB and individual companion files up to 64 KiB. Finder metadata files named `.DS_Store` are omitted from package snapshots and replacements. Other hidden files, links and protected workspace paths are rejected. Review the entire package for private data before exporting. Portable copies include metadata and companions and omit the local management marker.
 
 
 ### Directory audits in Code mode

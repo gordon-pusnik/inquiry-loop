@@ -256,7 +256,7 @@ class DevelopmentRunner:
             detail = result["stderr"].strip()
             raise RuntimeError(f"Could not initialize the development runner. {detail}".strip())
 
-    def _start(self):
+    def _connect(self):
         if os.name == "nt":
             # Do not search the current project or honor remote Docker contexts.
             candidates = (Path(part) / "docker.exe" for part in os.get_exec_path() if os.path.isabs(part))
@@ -273,6 +273,26 @@ class DevelopmentRunner:
         if binary is None:
             raise RuntimeError("The development runner requires the Docker CLI and a running local Docker engine.")
         self.docker = [binary, "--host", endpoint]
+
+    def check_image(self):
+        """Resolve a local image without pulling or running its entrypoint."""
+        self._connect()
+        result = self._command(["image", "inspect", "--format", "{{.Id}}", "--", self.image], timeout=10)
+        if result["timed_out"]:
+            raise RuntimeError("Docker readiness check timed out.")
+        if result["exit_code"] or result["output_limit_exceeded"]:
+            reason = result["stderr"].strip()
+            if "no such" in reason.lower():
+                raise RuntimeError(f"Missing local Docker image {self.image}. Build it first.")
+            raise RuntimeError(f"Docker engine unavailable. {reason}")
+        identity = result["stdout"].strip()
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", identity):
+            raise RuntimeError("Could not identify the local Docker image.")
+        self.image = identity
+        return identity
+
+    def _start(self):
+        self._connect()
         self.container = f"inquiry-loop-dev-{uuid4().hex}"
         self._setup([
             "create", "--name", self.container, "--pull=never", "--network=none",

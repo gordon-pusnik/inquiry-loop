@@ -63,6 +63,37 @@ class AutoCompactionTests(unittest.TestCase):
             with patch.dict(os.environ, {"INQUIRY_ACTIVE_" + key:value}):
                 self.assertIn("skipped", prepare(messages)[1])
 
+    def test_search_only_pressure_and_context_retry(self):
+        messages = transcript(0)
+        for i in range(11):
+            query = f"model variant {i}"
+            row = dict(title="Model", url=f"https://example.org/{i}", snippet="data " * 1000)
+            messages.extend([
+                {"role": "assistant", "tool_calls": [{"id": str(i), "function": {
+                    "name": "search_web", "arguments": json.dumps({"query": query})}}]},
+                {"role": "tool", "tool_call_id": str(i), "content": json.dumps(
+                    dict(status="ok", query=query, results=[row]))}])
+        original = copy.deepcopy(messages)
+        limit = ModelTokenLimitError("overflow", cause="context", prompt_tokens=34469,
+                                     context_size=32768, max_tokens=4096)
+        model = SimpleNamespace(respond=Mock(side_effect=[limit, ModelResponse([], "ok")]))
+        context = RunContext(budget=TokenBudget())
+        self.assertEqual(context.respond(model, messages).text, "ok")
+        first, retry = [c.args[0] for c in model.respond.call_args_list]
+        for prompt in (first, retry):
+            self.assertEqual(prompt[-2:], original[-2:])
+            data = json.loads(prompt[3]["content"])
+            self.assertIn("partial_preview", data)
+            self.assertEqual(data["results"][0]["url"], "https://example.org/0")
+            self.assertEqual(data["query"], "model variant 0")
+        self.assertLess(estimate_prompt(retry, model, True), estimate_prompt(first, model, True))
+        self.assertEqual(context.recovery_calls, 1)
+        self.assertEqual(messages, original)
+        messages[3]["content"] = json.dumps({"status": "error", "error": "failed " * 500})
+        self.assertEqual(prepare(messages)[0][3], messages[3])
+        with patch.dict(os.environ, INQUIRY_ACTIVE_PREVIEW_CHARS="0"):
+            self.assertEqual(prepare(messages)[0], messages)
+
     def test_overflow_tightens_active_reads_with_one_retry(self):
         messages = transcript(0)
         for path in ("a", "b"):

@@ -75,6 +75,9 @@ class Controller:
         self.moe_options = endpoint_options if backend == "moe" else {}
         self.max_steps = max_steps
         self.store = None
+        self.native_enabled = False
+        self.approve_probe = None
+        self.native_review = None
         self.dev_image = dev_image
         factory = partial(agent.create_model, development_tools=True) if dev_image else agent.create_model
         self.models = InteractiveModels(factory, None, None)
@@ -154,8 +157,10 @@ class Controller:
                 "skill_pin": self.skills.pinned_name(self.mode),
                 "exportable_skills": list(self.skills.entries) if self.mode == "code" else [],
                 "managed_skills": self.skills.manager.inventory() if self.mode == "code" else [],
+                "skill_validation": self.skills.manager.validation_state() if self.mode == "code" else None,
                 "skill_change": self.skills.manager.state() if self.mode == "code" else None,
                 "development": development_status(self.dev_image),
+                "native_enabled": self.native_enabled and self.mode == "code" and bool(self.workspace),
                 "workspace_instructions": read_workspace_instructions(self.workspace)[1],
                 "recovery": recovery_status(), "compact_through": through,
                 "revision": revision.name if revision else None, "host": self.host,
@@ -290,7 +295,8 @@ class Controller:
         else:
             workflow = partial(_run_chat, connectors=self.connectors)
         workflow = self.skills.bind(workflow, self.mode, guidance,
-                                    lambda message: emit("notice", {"message": message}))
+                                    lambda message: emit("notice", {"message": message}),
+                                    approve_probe=self.approve_probe if self.native_enabled else None)
         if image:
             if not accepts_images(model):
                 raise ValueError('This model cannot receive images. Select a vision-capable model and retry.')
@@ -417,7 +423,17 @@ class Controller:
             details.update(files=self.partial_deletion.remaining, estimated_space=None)
         emit("model_delete_preview", {**details, "token": token})
 
-    def dispatch(self, text, emit, cancellation=None, *, image=None):
+    def dispatch(self, text, emit, cancellation=None, *, image=None, native_token=None):
+        from inquiry_loop.skills import native
+
+        review, self.native_review = self.native_review, None
+        if native_token is not None:
+            if (not self.native_enabled or self.mode != "code" or not review
+                    or text != "/skill run-native" or native_token != review.token):
+                raise ValueError("Native approval expired. Review the source again.")
+            report = native.execute(self.skills.manager, review, cancellation.check)
+            emit("notice", {"message": report})
+            return
         self.initialize()
         self._sync_skills(emit)
         text = text.strip()
@@ -429,8 +445,18 @@ class Controller:
             if args == ["gmail", "connect"]:
                 emit("notice", {"message": "Complete Gmail sign-in in the system browser on this Mac."})
             emit("notice", {"message": self.connectors.command(args, cancellation=cancellation)})
+        elif command == "/skill" and args[:1] == ["native"]:
+            if not self.native_enabled or self.mode != "code" or len(args) < 3:
+                raise ValueError("Native verification requires local Code mode. Use /skill native TOKEN|@NAME PATH [ARGS...]")
+            self.native_review = native.prepare(self.skills.manager, args[1], args[2], args[3:])
+            emit("native_review", {"token": self.native_review.token, "text": self.native_review.text})
+        elif command == "/skill" and args == ["cancel-native"]:
+            emit("notice", {"message": native.decline(self.skills.manager, review)})
         elif command in ("/skills", "/skill"):
-            emit("notice", {"message": self.skills.command(command, args, self.mode, model=self.models.model)})
+            if command == "/skill" and args[:1] == ["repair"] and self.mode == "code":
+                self._load_default()
+            emit("notice", {"message": self.skills.command(command, args, self.mode, model=self.models.model,
+                                                           image=self.dev_image, cancellation=cancellation)})
         elif command in {"/quit", "/exit", "quit", "exit"} and not args:
             self.skills = ManualSkills(self.workspace)
             self.models.close()

@@ -125,6 +125,7 @@ assets/large, assets/db, assets/binary, scripts/link.py and scripts/sample.sh.
             runner.run_skill.assert_called_once_with("print('ok')", ["two words"])
             self.assertIn("run_skill_script", model.schemas[0])
             self.assertEqual(model.results[0]["stdout"], "ok")
+            self.assertEqual(model.results[0]["environment"], "Docker container")
 
     def test_runner_stages_only_source_on_stdin(self):
         runner = DevelopmentRunner(self.project, "test", excluded=lambda p: False, check_cancelled=lambda: None)

@@ -10,6 +10,16 @@ python3 -m unittest discover -v
 python3 -m unittest tests.test_research tests.test_research_enforcement tests.test_search tests.test_benchmark_search -v
 ```
 
+To run the live [draft verification](cli.md#verify-a-draft-in-docker) fixtures with a locally built development image, start Docker and run
+
+```bash
+INQUIRY_TEST_DEV_IMAGE=inquiry-loop-dev:local python3 -m unittest tests.test_skill_verification tests.test_development -v
+```
+
+The fixtures include passing and failing Python, Rust, C++, C and Go programs, an Advisor unittest module and isolation checks. Without the variable, live Docker cases are skipped.
+
+On macOS or Linux, run `python3 -m unittest tests.test_skill_native` for permission and lifecycle tests. The optional `INQUIRY_TEST_NATIVE=1 python3 -m unittest tests.test_skill_native` additionally compiles and executes the five reviewed [language fixtures](../tests/test_skill_verification.py) directly on the host. Review them before opting in. This requires installed toolchains.
+
 Install Node.js to include the browser JavaScript checks in the Python suite. The regression suite uses mocks for provider calls and model generation. Run `python3 -m unittest tests.test_llama -v` for llama.cpp server selection, tool calls, session resume, and research coverage. The project has been exercised with live OpenAI, MLX, llama.cpp, Strata, Tavily, and TypeSafe integrations. AirLLM remains experimental.
 
 ### Engine dashboard tests

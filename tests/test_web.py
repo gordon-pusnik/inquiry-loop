@@ -104,6 +104,105 @@ class WebTests(unittest.TestCase):
         self.assertIn("No connectors registered.", str(self.run_command("/connectors")))
         self.assertIsNone(self.state()["session"])
 
+    @unittest.skipUnless(os.name == "posix", "Native checks need a POSIX host")
+    def test_native_approval_is_local_single_use_and_optional(self):
+        app = create_app(workspace=self.workspace, db=None)
+        client = self.enterContext(TestClient(app, base_url=ORIGIN, client=("127.0.0.1", 50000)))
+        client.get("/")
+        self.run_command("/code", client=client)
+        self.assertTrue(self.state(client)["native_enabled"])
+        fields = dict(name="trial", description="Test", instructions="See scripts/check.py", activate="demo",
+                      files=["scripts/check.py\nprint('executed')"])
+        change = client.post("/api/skill-builder", json=fields, headers={"Origin": ORIGIN}).json()
+        command = f"/skill native {change['token']} scripts/check.py"
+        def review():
+            event, = self.run_command(command, client=client)
+            self.assertEqual(event["kind"], "native_review")
+            self.assertIn("print('executed')", event["payload"]["text"])
+            return event["payload"]["token"]
+
+        def approve(token):
+            identifier = str(uuid4())
+            result = client.post("/api/commands", headers={"Origin": ORIGIN},
+                                 json={"id": identifier, "text": "/skill run-native", "native_token": token})
+            self.assertEqual(result.status_code, 202)
+            return updates(client.get(f"/api/commands/{identifier}/events"))
+
+        with patch("inquiry_loop.skills.native._run", return_value=(0, "executed")) as run:
+            token = review()
+            self.run_command("/skill cancel-native", client=client)
+            self.assertIn("expired", str(approve(token)))
+            run.assert_not_called()
+            token = review()
+            self.assertIn("executed", str(approve(token)))
+            self.assertIn("expired", str(approve(token)))
+            run.assert_called_once()
+        self.assertEqual(self.state(client)["skill_change"], change)
+
+    @unittest.skipUnless(os.name == "posix", "Native checks need a POSIX host")
+    def test_advisor_approval_resumes_same_request(self):
+        from inquiry_loop.web.app import Jobs
+        from tests.test_skill_management import Model
+        import time
+
+        model = Model()
+        workers = []
+
+        def jobs(controller):
+            workers.append(Jobs(controller))
+            return workers[-1]
+
+        with patch("inquiry_loop.web.app.Jobs", side_effect=jobs), patch(
+                "inquiry_loop.web.controller.agent.create_model", return_value=model):
+            app = create_app(workspace=self.workspace, db=self.db, backend="mlx")
+        client = self.enterContext(TestClient(app, base_url=ORIGIN, client=("127.0.0.1", 50000)))
+        client.get("/")
+        self.run_command("/code", client=client)
+        data = dict(os=dict(system="Darwin", release="26", machine="arm64"),
+                    cpu=dict(cores=10, model="TestProcessor"), ram=dict(total_gb=32, available_gb=20),
+                    disk=dict(free_gb=40), gpu=[dict(model="TestGPU", memory_type="unified")],
+                    private="excluded-field")
+        script = "print(" + repr(json.dumps(data)) + ")"
+        fields = dict(name="llm-deployment-advisor", description="Recommend a model",
+                      instructions="Check scripts/hardware_probe.py", activate="advise",
+                      files=["scripts/hardware_probe.py\n" + script])
+        change = client.post("/api/skill-builder", json=fields, headers={"Origin": ORIGIN}).json()
+        self.run_command("/skill apply " + change["token"], client=client)
+
+        for action in ("decline", "stop", "approve"):
+            identifier, response = self.post("$llm-deployment-advisor Advise on this Mac", client=client)
+            self.assertEqual(response.status_code, 202)
+            url = "/api/commands/" + identifier
+            for _ in range(200):
+                batch, done = workers[0].read(identifier, 0)
+                if done or any("probe_review" in event for event in batch):
+                    break
+                time.sleep(.01)
+            self.assertFalse(done, str(batch)[-600:])
+            review = next(json.loads(event)["payload"] for event in batch if "probe_review" in event)
+            self.assertIn("share OS", review["text"])
+            decision = dict(token=review["token"], approve=action == "approve")
+
+            def submit(payload):
+                return client.post(url + "/probe", json=payload, headers={"Origin": ORIGIN})
+
+            self.assertEqual(submit(dict(decision, token="wrong")).status_code, 409)
+            if action == "stop":
+                client.post(url + "/cancel", headers={"Origin": ORIGIN})
+            else:
+                self.assertEqual(submit(decision).status_code, 200)
+            events = updates(client.get(url + "/events"))
+            self.assertNotIn(review["token"], str(workers[0].read(identifier, 0)))
+            self.assertEqual(submit(decision).status_code, 409)
+            outcome = next(e["payload"] for e in events if e["kind"] == "outcome")
+            if action == "stop":
+                self.assertEqual(outcome["status"], "interrupted")
+            else:
+                self.assertEqual(outcome["status"], "completed", outcome)
+                self.assertEqual("TestProcessor" in model.prompts[-1], action == "approve")
+                self.assertNotIn("excluded-field", model.prompts[-1])
+                self.assertNotIn("run_skill_script", model.schemas[-1])
+
     def test_skill_builder(self):
         url = "/api/skill-builder"
         fields = dict(name="first", description="Review: staged changes", instructions="Read the diff.",
@@ -119,10 +218,33 @@ class WebTests(unittest.TestCase):
         self.assertEqual(preview(skip=fields["activate"]).status_code, 422)
         for key in ("name", "description", "instructions", "activate"):
             self.assertEqual(preview(**{key: " "}).status_code, 422)
-        change = preview(skip="  ").json()
+        change = preview(skip="  ", files=["README.md\nExample", "tests/check.py\nassert True"]).json()
+        self.assertIn("Added tests/check.py", change["preview"])
+        self.assertEqual(change["sources"], ["tests/check.py"])
+        self.assertTrue(change["can_validate"])
+        result = self.run_command(f"/skill validate {change['token']}")
+        self.assertIn("Validation · SHA-256", str(result))
+        validation = self.state()["skill_validation"]
+        self.assertIn("tests/check.py", validation["summary"])
+        self.assertNotIn("tests/check.py", json.dumps(validation["report"]))
+        self.assertNotIn("assert True", json.dumps(validation["report"]))
+        self.assertIn("current draft", str(self.run_command("/skill verify stale tests/check.py")))
+        with patch("inquiry_loop.skills.verification.DevelopmentRunner.check_image",
+                   side_effect=RuntimeError("Unavailable for test")):
+            result = self.run_command(f"/skill verify {change['token']} tests/check.py")
+        self.assertIn("Python syntax · Passed", str(result))
+        self.assertIn("Blocked", str(result))
+        self.assertEqual(self.state()["skill_change"], change)
         self.assertNotIn("Should skip", change["preview"])
         self.assertIn("Should activate: Review my patch", change["preview"])
         self.assertTrue(change["examples"])
+        self.assertTrue(change["can_export_draft"])
+        self.run_command(f"/skill export-draft {change['token']} 'portable copy'")
+        export = self.state()["skill_change"]
+        self.assertFalse(export["can_export_draft"])
+        self.run_command("/skill apply " + export["token"])
+        self.assertTrue((self.workspace / "portable copy/SKILL.md").is_file())
+        self.assertEqual(self.state()["skill_change"], change)
         first = self.workspace / ".skills/first/SKILL.md"
         self.assertFalse(first.exists())
         self.assertEqual(preview(name="second").status_code, 422)
@@ -133,20 +255,27 @@ class WebTests(unittest.TestCase):
         self.assertEqual(preview(name="second").status_code, 200)
         apply()
         self.assertEqual(first.read_bytes(), original)
+        self.assertEqual((first.parent / "README.md").read_text(), "Example")
         self.assertEqual(self.client.get(url, params={"name": "../first"}).status_code, 422)
         saved = self.client.get(url, params={"name": "first"}).json()
-        for key in ("name", "description", "instructions"):
+        self.assertEqual(saved["skip"], "")
+        for key in ("name", "description", "instructions", "activate"):
             self.assertEqual(saved[key], fields[key])
         companion = first.parent / "references"
         companion.mkdir()
         (companion / "notes.md").write_text("keep")
         revision = saved["revision"]
-        self.assertIn("+New steps", preview(revision=revision, instructions="New steps").json()["preview"])
+        change = preview(revision=revision, instructions="New steps").json()
+        self.assertIn("+New steps", change["preview"])
+        self.assertIn("New steps", change["proposed_definition"])
+        self.assertNotIn("Read the diff.", change["proposed_definition"])
         self.run_command("/skill discard")
         self.assertEqual(first.read_bytes(), original)
         preview(revision=revision, instructions="New steps")
         apply()
-        self.assertIn("New steps", first.read_text())
+        self.assertEqual(first.read_text(), change["proposed_definition"])
+        self.assertEqual(self.client.get(url, params={"name": "first"}).json()["instructions"], "New steps")
+        self.assertEqual(self.client.get(url, params={"name": "first"}).json()["skip"], fields["skip"])
         self.assertEqual((companion / "notes.md").read_text(), "keep")
         self.assertEqual(preview(revision=revision).status_code, 422)
         self.run_command("/skill build " + shlex.quote(json.dumps(dict(fields, name="third"))))
@@ -646,6 +775,9 @@ class WebTests(unittest.TestCase):
             self.assertEqual(client.get("/api/state", auth=("inquiry", "wrong")).status_code, 401)
             self.assertEqual(client.get("/", auth=credentials).status_code, 200)
             self.assertEqual(client.get("/api/state").status_code, 401)
+            self.assertEqual(client.post("/api/commands", auth=credentials, headers={"Origin": lan_origin},
+                                         json={"id": str(uuid4()), "text": "/skill run-native",
+                                               "native_token": "forged"}).status_code, 403)
             payload = {"id": str(uuid4()), "text": "LAN chat"}
             self.assertEqual(client.post("/api/commands", json=payload, auth=credentials,
                                          headers={"Origin": ORIGIN}).status_code, 403)

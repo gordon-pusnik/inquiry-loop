@@ -58,6 +58,12 @@ For Strata, set `STRATA_BASE_URL` in `.env` to the endpoint on this machine or a
 
 In the browser or the macOS or Linux desktop app, select a workspace, switch to **Code** and open [Skill Builder](docs/web.md#skill-builder). Enter instructions and a matching example, choose **Build with model** to expand your brief or **Preview as written** to use it directly, then review and choose **Apply change**. You can also [build skills in the CLI](docs/cli.md#creating-and-managing-skills) or ask `$skill-creator` to draft a workflow with a tool-capable model.
 
+Before installing, [validate the full draft and copy a redacted JSON report](docs/web.md#validate-skill-and-share-results) or [verify a draft in Docker](docs/web.md#verify-in-docker) from the review dialog. Run standalone Python, Rust, C++, C or Go checks against the staged package.
+
+The installed [Deployment Advisor](docs/web.md#use-the-advisor-directly) can request one approved host probe and return measurements directly to the active model. Use [Repair and retest](docs/web.md#repair-a-failed-helper) for failed draft helpers.
+
+For host-specific scripts, [review a native run](docs/web.md#verify-on-the-local-machine) on local macOS or Linux. Only approve trusted code. It runs with your account permissions.
+
 ### Run a local GGUF with llama.cpp
 
 Install the unified `llama` CLI or `llama-server` and download an instruct GGUF with a tool-aware chat template. Inquiry Loop starts a private server when it loads the GGUF and stops it when the model is unloaded or the process exits. [Installation, Hugging Face downloads, and configuration](docs/cli.md#local-gguf-models-with-llamacpp)
@@ -126,6 +132,7 @@ In `/code`, ask the agent to read a PNG, JPEG, GIF, or WebP file. In the browser
 - [Architecture](docs/architecture.md): workflows and repository layout
 - [Optional Go worker](docs/worker.md) for local llama.cpp or fixture monitoring via `--worker-status` and `/worker`
 - [Skills and automatic selection](docs/web.md#skills) and [Gmail sign-in on macOS](docs/web.md#gmail-sign-in-on-macos)
+- [Skills plan v2](docs/skill-plan-v2.md) for portable skill creation, verification and distribution
 - [Tests and benchmarks](docs/benchmarks.md): commands, findings, and recorded results
 
 ## License

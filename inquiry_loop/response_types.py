@@ -221,6 +221,9 @@ class RunContext:
             return self._respond(model, messages, metrics, retry_allowed, final_instruction, deadline,
                                  selection=selection, tool_recovery=tool_recovery, **options)
         except ModelTokenLimitError as exc:
+            if tool_recovery and tool_recovery.skill_authoring and exc.cause == "output":
+                return self._incomplete("Skill Builder reached the output limit. The interrupted response was "
+                                        "discarded. Try a shorter definition or change one companion at a time.")
             if tool_recovery and exc.response_kind in ("tool_call", "mixed"):
                 return self._incomplete("The interrupted tool batch was discarded. No calls from it were executed. "
                                         "Try a smaller operation.")
@@ -308,6 +311,8 @@ class RunContext:
                         and exc.response_kind == "unknown" and exc.regenerable
                         and any(key[0] in ("write_file", "edit_lines") for key in tool_recovery.completed)):
                     long_code_response = True
+                if tool_recovery and tool_recovery.skill_authoring and allow_tools and exc.cause == "output":
+                    long_code_response = True
                 interrupted = tool_recovery and exc.response_kind in ("tool_call", "mixed")
                 can_retry = (self.budget and retry_allowed and self.token_retries_used < self.budget.retries
                              and (interrupted or long_code_response or exc.cause == "context")
@@ -340,7 +345,7 @@ class RunContext:
                         self._read_cap = read_cap
                         diagnostic["read_preview_chars"] = read_cap
                         if metrics is not None and metrics.warn:
-                            metrics.warn(f"Context limit reached. Retrying with earlier file previews capped at {read_cap} characters.")
+                            metrics.warn(f"Context limit reached. Retrying with shorter file or search previews ({read_cap} characters of excerpt text).")
                     event = "context_retry"
                 else:
                     self.emit("model_token_limit", diagnostic)
@@ -370,7 +375,7 @@ class RunContext:
             else:
                 break
             if event == "tool_recovery":
-                if (isinstance(rejection, InvalidToolCallError)
+                if (not tool_recovery.skill_authoring and isinstance(rejection, InvalidToolCallError)
                         and getattr(model, "inspect_after_write", False) is True):
                     compact[0] = {**compact[0], "content": compact[0]["content"] + (
                         " Your previous operation could not be parsed. Start smaller. "
@@ -385,7 +390,9 @@ class RunContext:
                 after_write = (isinstance(rejection, ModelTokenLimitError)
                                and getattr(model, "inspect_after_write", False) is True
                                and any(key[0] in ("write_file", "edit_lines") for key in tool_recovery.completed))
-                if after_write:
+                if tool_recovery.skill_authoring:
+                    names = ()
+                elif after_write:
                     names = ("list_dir", "read_file", "search_file")
                 elif not isinstance(rejection, InvalidToolCallError) or tool_recovery.call_ids:
                     names = ()

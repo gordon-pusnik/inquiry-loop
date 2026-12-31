@@ -1,0 +1,3 @@
+For one dense model and one sequence, estimate weight bytes as parameter count times effective bits per weight divided by eight. KV cache bytes are twice the layer count times KV heads times head dimension times context length times bits per cache element divided by eight. Use KV heads, not query heads. Add a separate runtime reserve. Compare against the usable RAM and VRAM budgets separately. On unified memory compare once against RAM. Never sum shared pools.
+
+These estimates assume full attention and uniform cache dimensions. Check the actual architecture, quantization overhead, sliding windows, parallel sequences and cache implementation before sizing a deployment.

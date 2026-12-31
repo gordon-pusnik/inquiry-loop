@@ -2,11 +2,13 @@
 
 from dataclasses import dataclass
 from difflib import unified_diff
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import secrets
+import unicodedata
 from tempfile import TemporaryDirectory
 
 import yaml
@@ -14,14 +16,19 @@ import yaml
 from inquiry_loop.workspace_files import database_path, protected, session_file
 from .loader import MAX_BYTES, directory_handle, read_skill, _read
 from .resources import FILE_LIMIT, _relative
+from .validation import Evidence, evidence, validate
+from .verification import readiness, sources, verify
 
 
 MARKER = ".inquiry-loop-managed"
 STAMP = "inquiry-loop-v1\n"
 LIMIT = 512 * 1024
-HELP = ("/skill manage | fields NAME | build JSON | import FOLDER|@KEY | update NAME FOLDER | export KEY FOLDER | "
+PACKAGE_FILES = {"README.md", "LICENSE", "CHANGELOG.md", "requirements.txt", "pyproject.toml",
+                 "Cargo.toml", "Cargo.lock", "go.mod", "go.sum", "CMakeLists.txt"}
+RESOURCE_DIRS = {"references", "assets", "scripts"}
+HELP = ("/skill manage | validate TOKEN | repair TOKEN | report TOKEN | native TOKEN|@NAME PATH [ARGS...] | runner | verify TOKEN PATH | fields NAME | build JSON | import FOLDER|@KEY | update NAME FOLDER | export KEY FOLDER | export-draft TOKEN FOLDER | "
         "disable|enable|remove NAME | preview | test | apply TOKEN | discard")
-ACTIONS = {"fields", "build", "manage", "import", "update", "export", "disable", "enable", "remove",
+ACTIONS = {"repair", "validate", "report", "native", "verify", "runner", "export-draft", "fields", "build", "manage", "import", "update", "export", "disable", "enable", "remove",
            "preview", "apply", "discard", "test"}
 
 
@@ -34,10 +41,35 @@ def _name(value):
     return value
 
 
+def _saved_examples(folder):
+    marker = _read(folder, MARKER, LIMIT)
+    if marker == STAMP:
+        return ()
+    if not marker.startswith(STAMP):
+        raise ValueError("Invalid workspace skill marker.")
+    values = json.loads(marker[len(STAMP):])
+    if not isinstance(values, list) or len(values) not in (1, 2) or not all(
+            isinstance(value, str) and value.strip() for value in values):
+        raise ValueError("Invalid saved skill examples.")
+    return tuple(values)
+
+
+def _marker(examples):
+    data = (STAMP + (json.dumps(examples, ensure_ascii=False) if examples else "")).encode()
+    if len(data) > LIMIT:
+        raise ValueError("Skill examples exceed the workspace metadata limit.")
+    return data
+
+
+def _builder_revision(skill, examples):
+    return skill.digest + sha256(_marker(examples)).hexdigest() if examples else skill.digest
+
+
 def _managed(folder):
     try:
-        return _read(folder, MARKER, 64) == STAMP
-    except (OSError, ValueError):
+        _saved_examples(folder)
+        return True
+    except (OSError, ValueError, RecursionError):
         return False
 
 
@@ -55,6 +87,9 @@ def _snapshot(folder, db=None, *, managed=False):
                     target = directory / item.name
                     relative = target.relative_to(folder)
                     if managed and relative.as_posix() == MARKER:
+                        continue
+                    # Finder creates these when a user opens a skill directory.
+                    if item.name == ".DS_Store" and item.is_file(follow_symlinks=False):
                         continue
                     entries += 1
                     if entries > 128 or len(relative.parts) > 10:
@@ -95,12 +130,60 @@ def _write(folder, files):
         _create(target, data)
 
 
+def _check_portable_paths(paths):
+    # Check directories as well as files before writing on a case-insensitive volume.
+    seen = {}
+    for path in paths:
+        for part in path.parts:
+            stem = part.split(".", 1)[0].rstrip().casefold()
+            if (part.endswith((" ", ".")) or any(c in '<>:"|?*' for c in part)
+                    or re.fullmatch(r"con|prn|aux|nul|(?:com|lpt)[1-9¹²³]", stem)):
+                raise ValueError(f"Nonportable skill path: {path}")
+        key = unicodedata.normalize("NFC", path.as_posix()).casefold()
+        if key in seen:
+            raise ValueError(f"Conflicting skill paths: {seen[key]} and {path}")
+        seen[key] = path
+
+
+def companion_files(files):
+    """Normalize structured files, legacy path-newline-content and split pairs."""
+    if files is None:
+        return {}
+    if not isinstance(files, list):
+        raise ValueError("Provide a list of companion files with path and content.")
+    result = {}
+    items = iter(files)
+    for item in items:
+        if isinstance(item, dict) and set(item) == {"path", "content"}:
+            path, content = item["path"], item["content"]
+        elif isinstance(item, str):
+            path, separator, content = item.partition("\n")
+            if not separator:
+                content = next(items, None)
+        else:
+            raise ValueError("Each companion needs a path and content.")
+        relative = _relative(path)
+        path = relative.as_posix()
+        if path in result:
+            raise ValueError(f"Duplicate companion path: {path}")
+        if path not in PACKAGE_FILES and not (
+                2 <= len(relative.parts) <= 10 and relative.parts[0] in RESOURCE_DIRS | {"tests"}):
+            raise ValueError(f"Unsupported companion path: {path}")
+        if not isinstance(content, str) or not content or "\0" in content:
+            raise ValueError(f"Provide nonempty UTF-8 text for {path}.")
+        result[path] = content.encode()
+        if len(result[path]) > FILE_LIMIT:
+            raise ValueError(f"{path} exceeds the skill file size limit.")
+    return result
+
+
 def _validate(files, *, links=True):
     if "SKILL.md" not in files:
         raise ValueError("The folder must contain SKILL.md.")
-    entries = {parent for path in files for parent in _relative(path).parents if parent.parts}
+    entries = {parent.as_posix() for path in files for parent in _relative(path).parents if parent.parts}
     if len(entries) + len(files) > 128 or sum(map(len, files.values())) > LIMIT:
         raise ValueError("Skill package exceeds the file count or size limit.")
+    _check_portable_paths(map(_relative, [*entries, *files]))
     for path, data in files.items():
         if len(data) > (MAX_BYTES if path == "SKILL.md" else FILE_LIMIT):
             raise ValueError(f"{path} exceeds the skill file size limit.")
@@ -111,7 +194,7 @@ def _validate(files, *, links=True):
         root = Path(scratch).resolve()
         _write(root, files)
         skill, body = read_skill(root)
-        _name(skill.name)
+        _check_portable_paths([Path(_name(skill.name))])
         for link in re.findall(r"\]\(([^)\n]+)\)", body):
             path = link.split("#", 1)[0].removeprefix("./")
             if links and path and not re.match(r"^[a-zA-Z]+:", path) and path not in files:
@@ -124,10 +207,12 @@ def _diff(before, after):
     for path in sorted(before.keys() | after.keys()):
         if before.get(path) == after.get(path):
             continue
+        status = "Added" if path not in before else "Deleted" if path not in after else "Modified"
+        lines.append(f"{status} {path}")
         lines.extend(unified_diff(before.get(path, b"").decode().splitlines(),
                                   after.get(path, b"").decode().splitlines(),
                                   "old/" + path, "new/" + path, lineterm=""))
-        if not lines or before.get(path, b"").splitlines() == after.get(path, b"").splitlines():
+        if before.get(path, b"").splitlines() == after.get(path, b"").splitlines():
             lines.append(f"{path} · {len(before.get(path, b''))} → {len(after.get(path, b''))} bytes")
     return "\n".join(lines)
 
@@ -142,6 +227,13 @@ class Proposal:
     token: str
     preview: str
     examples: tuple = ()
+    source_draft: "Proposal | None" = None
+    validation: Evidence | None = None
+    prior_examples: tuple = ()
+
+    @property
+    def proposed_definition(self):
+        return self.after["SKILL.md"].decode() if self.examples else ""
 
 
 class SkillManager:
@@ -151,10 +243,19 @@ class SkillManager:
         self.root = self.workspace / ".skills" if self.workspace else None
         self.pending = None
 
+    def validation_state(self):
+        if self.pending and self.pending.validation:
+            report = evidence(self.pending)
+            return {"summary": report.summary(), "report": report.shareable()}
+
     def state(self):
         if self.pending:
             return {"token": self.pending.token, "preview": self.pending.preview,
-                    "examples": bool(self.pending.examples)}
+                    "examples": bool(self.pending.examples),
+                    "proposed_definition": self.pending.proposed_definition,
+                    "can_validate": self.pending.action in ("create", "update", "import"),
+                    "sources": sources(self.pending.after) if self.pending.action in ("create", "update", "import") else [],
+                    "can_export_draft": bool(self.pending.examples) and self.pending.action in ("create", "update")}
 
     @property
     def database(self):
@@ -229,19 +330,43 @@ class SkillManager:
             lines.append(f"Move to {self.root / (name if action == 'enable' else '.disabled-' + name)}")
         elif action == "remove":
             lines.append("Move this managed copy to a hidden archive in .skills.")
+        if action in ("create", "update", "import"):
+            lines.append(f"/skill validate {token} for offline checks · /skill report {token} for redacted JSON")
+        if action in ("create", "update", "import") and sources(after):
+            lines.append(f"/skill verify {token} PATH to check a script or test in offline Docker")
         if examples:
+            _marker(examples)
             lines.append(f"Should activate: {examples[0]}")
             if len(examples) > 1:
                 lines.append(f"Should skip: {examples[1]}")
             lines.append("/skill test to check the supplied examples")
+            lines.append(f"/skill export-draft {token} FOLDER to preview a copy without installing")
         lines.extend([_diff(before, after), f"/skill apply {token}   or   /skill discard"])
         self.pending = Proposal(action, name, target, before, after, token, "\n".join(lines), examples)
+        if action == "update":
+            self.pending.prior_examples = _saved_examples(target)
         return self.pending.preview
 
-    def command(self, args):
+    def command(self, args, *, image=None, cancellation=None):
         action, *params = args
         if not self.workspace:
             raise ValueError("Configure a workspace for skill management.")
+        if action == "runner" and not params:
+            return readiness(image)
+        if action in ("validate", "report"):
+            draft = self.pending
+            if not draft or draft.action not in ("create", "update", "import") or params != [draft.token]:
+                raise ValueError(f"Use /skill {action} TOKEN with a current draft or import preview.")
+            if action == "report":
+                return json.dumps(evidence(draft).shareable(), indent=2)
+            return validate(draft, image, cancellation.check if cancellation else lambda: None)
+        if action == "verify":
+            draft = self.pending
+            if (len(params) != 2 or not draft or draft.action not in ("create", "update", "import")
+                    or params[0] != draft.token):
+                raise ValueError("Use /skill verify TOKEN PATH with the current draft or import preview.")
+            return verify(draft.after, params[1], image, cancellation.check if cancellation else lambda: None,
+                          report=evidence(draft))
         if action == "fields" and len(params) == 1:
             return json.dumps(self.builder_fields(params[0]), ensure_ascii=False)
         if action == "build" and len(params) == 1:
@@ -249,11 +374,32 @@ class SkillManager:
         if action == "manage" and not params:
             rows = [item["name"] + (" (disabled)" if item["disabled"] else "") for item in self.inventory()]
             return "\n".join([HELP, *rows])
+        if action == "export-draft":
+            draft = self.pending
+            if (len(params) != 2 or not draft or not draft.examples or params[0] != draft.token
+                    or draft.action not in ("create", "update")):
+                raise ValueError("Review a current creation or revision draft before exporting.")
+            target = self._folder(params[1])
+            if target.relative_to(self.workspace).parts[0].casefold() in {".skills", ".agents", ".claude", ".codex"}:
+                raise ValueError("Export outside workspace skill directories.")
+            with directory_handle(target.parent):
+                pass
+            preview = self._propose("export", draft.name, target, {}, draft.after)
+            self.pending.source_draft = draft
+            return preview
         if action == "discard" and not params:
+            if self.pending and self.pending.source_draft:
+                self.pending = self.pending.source_draft
+                return "Export cancelled. Original draft retained."
             self.pending = None
             return "Pending skill change discarded."
         if action == "preview" and not params:
-            return self.pending.preview if self.pending else "No pending skill change."
+            if not self.pending:
+                return "No pending skill change."
+            if self.pending.proposed_definition:
+                return ("Proposed SKILL.md (unsaved)\n" + self.pending.proposed_definition +
+                        "\nChange details (- removed, + added)\n" + self.pending.preview)
+            return self.pending.preview
         if action == "apply" and len(params) == 1:
             return self.apply(params[0])
         self.pending = None
@@ -294,7 +440,8 @@ class SkillManager:
 
             if proposal.before:
                 current, files = self._existing(name)
-                if current != target or files != proposal.before:
+                if (current != target or files != proposal.before or
+                        (action == "update" and _saved_examples(target) != proposal.prior_examples)):
                     raise ValueError("Skill changed since preview. Prepare a new preview.")
             elif os.path.lexists(target) or (action != "export" and os.path.lexists(self.root / (".disabled-" + name))):
                 raise ValueError("Destination already exists. Nothing was replaced.")
@@ -312,7 +459,7 @@ class SkillManager:
                     staged.mkdir()
                     _write(staged, proposal.after)
                     if action != "export":
-                        _create(staged / MARKER, STAMP.encode())
+                        _create(staged / MARKER, _marker(proposal.examples or proposal.prior_examples))
                     read_skill(staged)
                     backup = f".backup-{token}"
                     if action == "update":
@@ -327,7 +474,9 @@ class SkillManager:
                         raise
                     if action == "update":
                         move(backup, Path(scratch) / "old")
-        self.pending = None
+        self.pending = proposal.source_draft
+        if self.pending:
+            return f"Exported {target}. Original draft retained."
         if action in ("update", "disable", "remove"):
             for skill in list(self.registry.entries.values()):
                 if skill.path.parent == target:
@@ -346,8 +495,10 @@ class SkillManager:
         skill, body = read_skill(target)
         if skill.name != name or "code" not in skill.metadata.get("modes", ["code"]):
             raise ValueError("Choose a managed Code skill with a matching folder name.")
+        examples = _saved_examples(target)
         return dict(name=name, description=skill.description, instructions=body,
-                    revision=skill.digest)
+                    activate=examples[0] if examples else "", skip=examples[1] if len(examples) > 1 else "",
+                    revision=_builder_revision(skill, examples))
 
     def build(self, fields):
         """Preview structured input using the same checks as draft_skill."""
@@ -365,10 +516,13 @@ class SkillManager:
         target = self.root / _name(name)
         before = {}
         metadata = {"name": name, "modes": ["code"]}
+        if not isinstance(fields.get("revision", ""), str):
+            raise ValueError("Invalid skill revision.")
         if fields.get("revision"):
             target, before = self._existing(name)
             skill = _validate(before)
-            if target.name != name or skill.name != name or skill.digest != fields["revision"]:
+            if (target.name != name or skill.name != name or
+                    _builder_revision(skill, _saved_examples(target)) != fields["revision"]):
                 raise ValueError("The skill changed. Reopen Skill Builder to reload it.")
             metadata = skill.metadata
         elif os.path.lexists(target):
@@ -377,7 +531,7 @@ class SkillManager:
         header = yaml.safe_dump(metadata, sort_keys=False, allow_unicode=True)
         definition = f"---\n{header}---\n{instructions}\n"
         examples = (activate, skip) if skip else (activate,)
-        return self._draft(definition, examples, None, (target, before))
+        return self._draft(definition, examples, fields.get("files"), (target, before))
 
     def draft(self, *, definition, activate, skip="", files=None):
         """Model-facing operation. It cannot commit or select the destination path."""
@@ -394,18 +548,11 @@ class SkillManager:
             raise ValueError("Provide SKILL.md and a matching activation example.")
         if len(examples) == 2 and examples[0].strip().casefold() == examples[1].strip().casefold():
             raise ValueError("Use different matching and nonmatching examples.")
-        if files is not None and (not isinstance(files, list) or not all(isinstance(f, str) for f in files)):
-            raise ValueError("Provide companion files as a list of strings.")
         additions = {"SKILL.md": definition.encode()}
-        for item in files or []:
-            path, separator, content = item.partition("\n")
-            relative = _relative(path)
-            if (not separator or not content or relative.parts[0] not in ("references", "assets", "scripts")
-                    or len(relative.parts) < 2 or len(relative.parts) > 10 or relative.as_posix() in additions):
-                raise ValueError("Each companion needs a unique folder/path followed by a newline and its content.")
-            if relative.as_posix() not in definition:
-                raise ValueError(f"Reference {relative} in SKILL.md or omit it.")
-            additions[relative.as_posix()] = content.encode()
+        for path, data in companion_files(files).items():
+            if path.split("/")[0] in RESOURCE_DIRS and path not in definition:
+                raise ValueError(f"Reference {path} in SKILL.md or omit it.")
+            additions[path] = data
         skill = _validate(additions, links=False)
         name = skill.name
         if len(skill.description) > 512 or "code" not in skill.metadata.get("modes", ["code"]):

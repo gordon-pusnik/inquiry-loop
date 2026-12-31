@@ -10,6 +10,8 @@ from unittest.mock import Mock, patch
 
 from inquiry_loop import agent, cli
 from inquiry_loop.interactive_models import InteractiveModels
+from inquiry_loop.response_types import ModelTokenLimitError, RunContext
+from inquiry_loop.token_budget import TokenBudget
 from inquiry_loop.skills import discover
 from inquiry_loop.skills.manual import ManualSkills
 from inquiry_loop.web.controller import Controller
@@ -40,6 +42,8 @@ class Model:
         self.schemas.append({s["function"]["name"] for s in self.tool_schemas})
         self.prompts.append(str(messages))
         call = next(self.calls, None)
+        if isinstance(call, Exception):
+            raise call
         if not call:
             return [], "Done"
         name, args = call
@@ -60,6 +64,60 @@ class ManagementTests(unittest.TestCase):
 
     def apply(self):
         self.manager.command(["apply", self.manager.pending.token])
+
+    def author(self, model):
+        self.skills.refresh()
+        _, selection, _ = self.skills.select("$skill-creator Create a review skill", "code")
+        return agent.run_agent("Create a review skill", model, selected_skill=selection,
+                               skill_author=(self.manager, Mock()), verbose=False,
+                               context=RunContext(budget=TokenBudget()))
+
+    def test_split_pair_then_incremental_update(self):
+        self.manager.draft(**{**DRAFT, "files": ["references/check.md", "original"]})
+        self.apply()
+        model = Model(("stage_skill_file", dict(path="tests/check.py", content="assert True")),
+                      ("draft_skill", dict(definition=DEFINITION + "More checks.", activate="Review")), None)
+        self.author(model)
+        self.assertEqual(self.manager.pending.after["references/check.md"], b"original")
+        self.assertEqual(self.manager.pending.after["tests/check.py"], b"assert True")
+        self.assertFalse((self.folder / "tests").exists())
+
+    def test_empty_output_recovers_with_structured_draft(self):
+        files = [dict(path="references/check.md", content="Check inputs")]
+        model = Model(ModelTokenLimitError("limit", cause="output"),
+                      ("draft_skill", {**DRAFT, "files": files}), None)
+        self.author(model)
+        self.assertIn("Omit unchanged files", model.prompts[1])
+        self.assertIn("stage_skill_file", model.schemas[1])
+        self.assertEqual(self.manager.pending.after["references/check.md"], b"Check inputs")
+        self.assertFalse(self.folder.exists())
+
+    def test_validation_failure_survives_exhausted_retry(self):
+        limit = ModelTokenLimitError("limit", cause="output")
+        model = Model(("draft_skill", {**DRAFT, "files": ["scripts/bad.py"]}), limit, limit)
+        result = self.author(model)
+        self.assertIn("scripts/bad.py", result)
+        self.assertIn("output limit", result)
+        self.assertIsNone(self.manager.pending)
+
+    def test_saved_examples_survive_restart_and_can_be_cleared(self):
+        self.manager.draft(**DRAFT)
+        self.apply()
+        manager = ManualSkills(self.root).manager
+        fields = json.loads(manager.command(["fields", "python-review"]))
+        self.assertEqual(fields["activate"], DRAFT["activate"])
+        self.assertEqual(fields["skip"], DRAFT["skip"])
+        manager.build(dict(fields, activate="Review this patch", skip=""))
+        manager.apply(manager.pending.token)
+        saved = manager.builder_fields("python-review")
+        self.assertEqual(saved["activate"], "Review this patch")
+        self.assertEqual(saved["skip"], "")
+        manager.build(dict(saved, activate="Review again"))
+        manager.apply(manager.pending.token)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            manager.build(saved)
+        (self.folder / ".inquiry-loop-managed").write_text("inquiry-loop-v1\n")
+        self.assertEqual(manager.builder_fields("python-review")["activate"], "")
 
     def test_builder_without_skip_tests_only_the_matching_request(self):
         fields = dict(name="python-review", description="Review Python", instructions="Inspect the diff.",
@@ -91,6 +149,79 @@ class ManagementTests(unittest.TestCase):
         self.assertIn(str(path), str(emit.call_args_list))
         web.dispatch("$python-review Review this Python diff", emit)
         self.assertIn("Verify exception boundaries", model.prompts[-1])
+
+    def test_portable_draft_export_and_reimport(self):
+        fixture = Path(__file__).resolve().parent / "fixtures/skills/llm-deployment-advisor"
+        def contents(folder):
+            return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*")
+                    if p.is_file() and p.name != ".inquiry-loop-managed"}
+
+        original = contents(fixture)
+        companions = [path + "\n" + data.decode() for path, data in original.items() if path != "SKILL.md"]
+        self.manager.draft(definition=original["SKILL.md"].decode(), activate="Estimate memory", files=companions)
+        draft = self.manager.pending
+        self.assertTrue(self.manager.state()["can_export_draft"])
+        self.assertIn("Added tests/test_probe.py", draft.preview)
+        self.assertEqual(draft.after, original)
+        destination = self.root / "release copy"
+        for token, path in [("stale", destination), (draft.token, self.root / ".skills" / "copy"),
+                            (draft.token, self.root / "missing" / "copy")]:
+            with self.assertRaises((ValueError, OSError)):
+                self.manager.command(["export-draft", token, str(path)])
+            self.assertIs(self.manager.pending, draft)
+        command = ["export-draft", draft.token, str(destination)]
+        self.skills.command("/skill", command, "code")
+        self.manager.command(["discard"])
+        self.assertIs(self.manager.pending, draft)
+        self.assertFalse(destination.exists())
+        self.manager.command(command)
+        self.apply()
+        self.assertIs(self.manager.pending, draft)
+        self.assertFalse(self.manager.root.exists())
+        self.assertEqual(contents(destination), original)
+        self.assertFalse((destination / ".inquiry-loop-managed").exists())
+        self.manager.command(["discard"])
+        clean = self.root / "another workspace"
+        clean.mkdir()
+        moved = destination.rename(clean / fixture.name)
+        other = ManualSkills(clean).manager
+        (moved / ".DS_Store").write_bytes(b"\0finder metadata")
+        other.command(["import", moved.name])
+        other.apply(other.pending.token)
+        installed = other.root / fixture.name
+        self.assertEqual(contents(installed), original)
+        (installed / ".DS_Store").write_bytes(b"\0finder metadata")
+        self.assertEqual(other.builder_fields(moved.name)["name"], moved.name)
+        (installed / ".DS_Store").unlink()
+        (moved / "CHANGELOG.md").unlink()
+        (moved / "README.md").write_text("Changed")
+        preview = other.command(["update", moved.name, moved.name])
+        self.assertIn("Deleted CHANGELOG.md", preview)
+        self.assertIn("Modified README.md", preview)
+        other.command(["discard"])
+        self.assertEqual(contents(installed), original)
+
+    def test_nonportable_draft_paths(self):
+        for paths in [("tests/A.py", "tests/a.py"), ("tests/Foo/a", "tests/foo/b"),
+                      ("tests/CON.txt",), ("tests/aux:stream",), ("tests/file.",),
+                      ("tests/local", "tests/local/nested"), ("tests/../bad",),
+                      ("tests/é", "tests/e\u0301"), ("tests/a", "tests/a")]:
+            with self.subTest(paths=paths), self.assertRaises(ValueError):
+                self.manager.draft(**{**DRAFT, "files": DRAFT["files"] + [p + "\ntext" for p in paths]})
+            self.assertFalse(self.folder.exists())
+
+    def test_cli_verify_draft_without_image_preserves_preview(self):
+        self.manager.draft(**{**DRAFT, "definition": DEFINITION + "\nRun scripts/smoke.py",
+                              "files": [*DRAFT["files"], "scripts/smoke.py\nprint(1)"]})
+        draft = self.manager.pending
+        args = ["verify", draft.token, "scripts/smoke.py"]
+        with self.assertRaises(ValueError):
+            self.skills.command("/skill", args, "chat")
+        result = self.skills.command("/skill", args, "code")
+        self.assertIn("Python syntax · Passed", result)
+        self.assertIn("Blocked", result)
+        self.assertIs(self.manager.pending, draft)
+        self.assertFalse(self.folder.exists())
 
     def test_round_trip(self):
         model = Model(("draft_skill", DRAFT), None, ("load_skill", {"name": "python-review"}), None, READ)

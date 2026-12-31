@@ -142,12 +142,31 @@ summary { cursor: pointer; }
 #builder-form legend { color: var(--accent); padding: 0 .4rem; font-size: .9rem; }
 #builder-error { color: #ffb8bc; }
 #builder-form .button-row { justify-content: flex-end; flex-wrap: wrap; }
-#skill-builder, #skill-manager, #skill-review { width: min(42rem, 94vw); border: 1px solid var(--line); border-radius: .8rem;
+#skill-builder, #skill-manager, #skill-review, #native-dialog { width: min(42rem, 94vw); border: 1px solid var(--line); border-radius: .8rem;
   background: var(--panel); color: inherit; padding: 1.25rem; }
-#skill-builder::backdrop, #skill-manager::backdrop, #skill-review::backdrop { background: #060b12b8; }
+#native-dialog::backdrop, #skill-builder::backdrop, #skill-manager::backdrop, #skill-review::backdrop { background: #060b12b8; }
 #manager-form { display: grid; gap: 1rem; }
 #manager-form .button-row, #skill-review .button-row { justify-content: flex-end; flex-wrap: wrap; }
-#skill-diff { overflow: auto; max-height: 60vh; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+#validation-panel { padding: .75rem; border: 1px solid var(--line); border-radius: .6rem; }
+#validation-panel h3 { font-size: 1rem; margin: 0 0 .45rem; }
+#validation-panel summary { cursor: pointer; margin-top: .4rem; }
+#validation-summary { white-space: pre-wrap; overflow-wrap: anywhere; max-height: 32vh; overflow: auto; }
+#validation-json { font: .82rem monospace; }
+#validation-counts { display: flex; flex-wrap: wrap; gap: .6rem; font-size: .875rem; }
+#validation-counts [data-status="Passed"] { color: var(--accent); }
+#validation-counts [data-status="Failed"] { color: #ffb8bc; }
+#validation-counts [data-status="Blocked"] { color: #ffd59c; }
+#validation-help:not([hidden]) { display: block; margin: .75rem 0; }
+#skill-check:not([hidden]) { display: grid; gap: .45rem; margin-bottom: 1rem; }
+#draft-export:not([hidden]) { display: flex; gap: .6rem; align-items: end; flex-wrap: wrap; margin-bottom: 1rem; }
+#draft-export label { flex: 1 1 15rem; }
+#native-dialog .button-row { justify-content: flex-end; flex-wrap: wrap; }
+#native-allow { color: #ffd59c; border-color: currentColor; }
+#native-source { max-height: 48vh; }
+#proposed-file summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+#proposed-definition { padding: .8rem; border: 1px solid var(--line); border-radius: .5rem; }
+#skill-proposal:not([hidden]) ~ #skill-diff { max-height: 24vh; }
+#native-source, #proposed-definition, #skill-diff { overflow: auto; max-height: 60vh; font-size: .85rem; white-space: pre-wrap; overflow-wrap: anywhere; }
 #review-skill { color: var(--accent); justify-self: start; }
 
 #gmail-controls .button-row { flex-wrap: wrap; gap: .35rem; }

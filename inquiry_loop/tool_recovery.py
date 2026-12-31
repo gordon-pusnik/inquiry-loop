@@ -117,6 +117,7 @@ class DiscoveryGuard:
 class ToolRecovery:
     def __init__(self, schemas):
         self.schemas = {s["function"]["name"]: s["function"]["parameters"] for s in schemas}
+        self.skill_authoring = False
         self.active = False
         self.uncertain = None
         self.completed = set()
@@ -182,6 +183,13 @@ class ToolRecovery:
                                 "one short list_dir or read_file call. Do not generate file contents yet.")
             else:
                 instruction += "For edits, prefer edit_lines on freshly read lines. Otherwise answer from the evidence."
+        if self.skill_authoring:
+            instruction = (
+                "The previous response failed. No part of it ran. Use one short valid tool call. "
+                "For a changed companion call stage_skill_file once per file. Omit unchanged files. "
+                "Otherwise call draft_skill with concise complete SKILL.md and examples, omitting files. "
+                "Correct the last validation error. If a preview already succeeded, summarize it briefly."
+            )
         if self.discovery.hint() and self.discovery.hint() not in system["content"]:
             instruction += " " + self.discovery.hint()
         return [{**system, "content": system["content"] + "\n" + instruction}, *messages[1:]]
@@ -220,7 +228,7 @@ class ToolRecovery:
                     raise ValueError
                 if expected == "string" and len(value) > spec.get("maxLength", len(value)):
                     raise ValueError
-                if expected == "array" and not all(isinstance(item, str) for item in value):
+                if expected == "array" and name != "draft_skill" and not all(isinstance(item, str) for item in value):
                     raise ValueError
             key = _effect_key(name, args) if name in _EFFECTS else None
             duplicate = key in self.completed
