@@ -88,3 +88,50 @@ class DeleteFileTests(unittest.TestCase):
             run_development_agent("Remove obsolete.py", model, root=self.root, image="fixture", verbose=False)
             self.assertTrue(factory.return_value.dirty)
         self.assertFalse(Path("obsolete.py").exists())
+
+    def test_restructure_in_both_interfaces(self):
+        for tools in (agent.TOOLS, workspace_tools(self.root, db=self.db)):
+            Path("old").mkdir()
+            Path("old/file").write_bytes(b"\xff\x00")
+            with self.assertRaises(OSError):
+                tools["remove_dir"]("old")
+            result = tools["move_file"](src="old/file", dst="new file")
+            self.assertTrue(result["moved"])
+            self.assertEqual(Path("new file").read_bytes(), b"\xff\x00")
+            tools["remove_dir"]("old")
+            self.assertFalse(Path("old").exists())
+            tools["delete_file"]("new file")
+
+    def test_move_preserves_existing_paths(self):
+        tools = workspace_tools(self.root, db=self.db)
+        Path("source").write_text("original")
+        Path("occupied").write_text("keep")
+        Path("alias").symlink_to("..")
+        Path("dangling").symlink_to("missing")
+        for dst in ("occupied", "dangling", "../escape", "alias/escape", ".env", "sessions.db",
+                    "missing/file", None, "bad\0path", str(self.root / "absolute")):
+            with self.subTest(dst=dst), self.assertRaises((OSError, ValueError)):
+                tools["move_file"]("source", dst)
+            self.assertEqual(Path("source").read_text(), "original")
+        self.assertEqual(Path("occupied").read_text(), "keep")
+        for src in ("alias", "dangling", ".", "sessions.db", ".git"):
+            for name, args in (("remove_dir", ()), ("move_file", ("new",))):
+                with self.assertRaises((OSError, ValueError)):
+                    tools[name](src, *args)
+
+    def test_development_move_and_remove(self):
+        Path("old").mkdir()
+        Path("old/file").touch()
+        model = Mock()
+        model.respond.side_effect = [
+            ModelResponse([{"id": name, "function": {"name": name, "arguments": json.dumps(args)}}], "")
+            for name, args in [("move_file", {"src": "old/file", "dst": "new"}),
+                               ("remove_dir", {"path": "old"})]
+        ] + [ModelResponse([], "Done.")]
+        with patch("inquiry_loop.web.workspace.DevelopmentRunner") as factory:
+            factory.return_value.dirty = False
+            run_development_agent("Move old/file to new and remove old", model,
+                                  root=self.root, image="fixture", verbose=False)
+            self.assertTrue(factory.return_value.dirty)
+        self.assertTrue(Path("new").is_file())
+        self.assertFalse(Path("old").exists())

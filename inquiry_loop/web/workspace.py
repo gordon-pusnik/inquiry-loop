@@ -11,7 +11,7 @@ from inquiry_loop import agent
 from inquiry_loop.line_edits import LineEditor
 from inquiry_loop.development import PROGRAMS, DevelopmentRunner
 from inquiry_loop.response_types import RunContext
-from inquiry_loop.workspace_files import database_path, deletion_tool, protected, session_file, inventory
+from inquiry_loop.workspace_files import database_path, mutation_tools, protected, session_file, inventory
 
 
 _GIT_LOG_PRETTY = {"oneline", "short", "medium", "full", "fuller", "reference", "email", "raw"}
@@ -36,8 +36,9 @@ def run_development_agent(request, model, *, root, image, db=None, context=None,
             return result
         return run
 
-    tools.update(run_workspace=development.run, write_file=mutating(tools["write_file"]),
-                 delete_file=mutating(tools["delete_file"]))
+    tools["run_workspace"] = development.run
+    for name in ("write_file", "delete_file", "move_file", "remove_dir"):
+        tools[name] = mutating(tools[name])
     try:
         return agent.run_agent(request, model, context=context, tools=tools, workspace_root=root,
                                workspace_db=db, skill_runner=development, **options)
@@ -290,7 +291,7 @@ def workspace_tools(root, *, db=None):
             invoke("search_file", path, query=query, max_results=max_results),
         "write_file": lambda path, content, old_text=None:
             invoke("write_file", path, content=content, old_text=old_text),
-        "delete_file": deletion_tool(root, db, revisions=revisions),
+        **mutation_tools(root, db, revisions=revisions),
         "run_shell": run_shell,
         "search_web": agent.search_web,
     }

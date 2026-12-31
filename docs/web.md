@@ -63,6 +63,8 @@ Create directories with `run_shell` using `mkdir -p python/capstone/testing`, th
 
   Code loads [workspace instructions](cli.md#workspace-instructions) from the root `AGENTS.md` under `--workspace` for each request. Check **Workspace instructions** in the status panel or enter `/status`.
 
+  Ask Code mode to “Move old/main.py to src/main.py and remove the empty old folder.” `move_file(src, dst)` requires a complete new filename in an existing directory on the same filesystem. Create missing folders with `mkdir -p` first. Moves reject links and existing destinations. To reorganize a folder, move individual files and explicitly request `remove_dir(path)` for each empty folder. Both tools change the host workspace without separate confirmation.
+
   To delete a file, ask `Delete tmp/old draft.txt` in Code mode. [`delete_file`](cli.md#general-agent) takes one literal path relative to `--workspace`. It rejects directories, links, paths outside the workspace and reserved files. **It permanently deletes the host file without a separate confirmation**, including when using the development container. Enable **Show tool calls** to inspect the result.
 
   Use `git log -1 --pretty=fuller HEAD` for commit details or `git log -1 --format="%H %s%n%b" HEAD` for the hash, subject, and body. For line previews, `head -25 FILE` and `head -n 25 FILE` accept any positive line count within the command's output and time limits.

@@ -209,3 +209,30 @@ def shell(root, argv, list_dir):
     text = "".join(output) if command in {"cat", "head", "tail"} else "".join(s + "\n" for s in output)
     return dict(stdout=text[:4000], stderr="", exit_code=0, output_limit_exceeded=len(text) > 4000,
                 timed_out=False)
+
+
+def move(path, destination, expected):
+    from inquiry_loop.line_edits import revision
+
+    class RenameInfo(ct.Structure):
+        _fields_ = [("replace", wt.BOOL), ("root", wt.HANDLE), ("length", wt.DWORD),
+                    ("name", wt.WCHAR * (len(str(destination).encode("utf-16-le")) // 2 + 1))]
+
+    with pin(destination.parent, rename_parent=True), regular(path, delete=True) as stream:
+        if expected and revision(os.fstat(stream.fileno())) != expected:
+            raise ValueError("File changed since read_file. Read it again before moving.")
+        info = RenameInfo(False, None, len(str(destination).encode("utf-16-le")), str(destination))
+        handle = msvcrt.get_osfhandle(stream.fileno())
+        if not kernel.SetFileInformationByHandle(handle, 3, ct.byref(info), ct.sizeof(info)):
+            raise ct.WinError(ct.get_last_error())
+
+
+def remove_dir(path):
+    with pin(path.parent):
+        handle = _open(path, DELETE, directory=True)
+        try:
+            disposition = wt.BOOL(True)
+            if not kernel.SetFileInformationByHandle(handle, 4, ct.byref(disposition), ct.sizeof(disposition)):
+                raise ct.WinError(ct.get_last_error())
+        finally:
+            kernel.CloseHandle(handle)

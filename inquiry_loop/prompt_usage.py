@@ -10,7 +10,7 @@ from inquiry_loop.tool_recovery import _unique_object
 
 
 _READ_ONLY = {"list_dir", "list_tree", "read_file", "search_file", "search_web"}
-_KNOWN_TOOLS = _READ_ONLY | {"write_file", "edit_lines", "read_file_image", "run_shell", "run_workspace"}
+_KNOWN_TOOLS = _READ_ONLY | {"move_file", "delete_file", "remove_dir", "write_file", "edit_lines", "read_file_image", "run_shell", "run_workspace"}
 _MIN_WRITE_CHARS = 1024
 _RECEIPT = json.dumps({"duplicate": "Identical result retained at the latest matching call."})
 

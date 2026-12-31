@@ -28,7 +28,7 @@ from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.token_budget import MAX_STEPS, omit_turns
 from inquiry_loop.tool_recovery import (DiscoveryGuard, RustWarningChecks, ToolRecovery,
                                        UnchangedWriteRecovery, restricted_model)
-from inquiry_loop.workspace_files import deletion_tool
+from inquiry_loop.workspace_files import mutation_tools
 from inquiry_loop.workspace_instructions import read_workspace_instructions
 from inquiry_loop.response_types import (EmptyModelResponse, InvalidToolCallError, ModelResponse,
                                          RunContext, RunStatus, user_message)
@@ -342,7 +342,15 @@ def run_shell(command: str, *, cwd=None, env=None) -> Dict[str, Any]:
 
 
 def delete_file(path: str) -> Dict[str, Any]:
-    return deletion_tool(os.getcwd())(path)
+    return mutation_tools(os.getcwd())["delete_file"](path)
+
+
+def move_file(src: str, dst: str) -> Dict[str, Any]:
+    return mutation_tools(os.getcwd())["move_file"](src, dst)
+
+
+def remove_dir(path: str) -> Dict[str, Any]:
+    return mutation_tools(os.getcwd())["remove_dir"](path)
 
 
 TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
@@ -354,6 +362,8 @@ TOOLS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "search_file": search_file,
     "write_file": write_file,
     "delete_file": delete_file,
+    "move_file": move_file,
+    "remove_dir": remove_dir,
     "run_shell": run_shell,
 }
 
@@ -481,6 +491,32 @@ TOOL_SCHEMAS = [
     {
         "type": "function",
         "function": {
+            "name": "remove_dir",
+            "description": "Remove one empty workspace directory by literal relative path only on explicit user request. No links or recursive deletion.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "move_file",
+            "description": "Move or rename one regular file within the workspace. Use literal relative paths including the destination filename. Destination must be absent and its parent must exist. No links.",
+            "parameters": {
+                "type": "object",
+                "properties": {"src": {"type": "string"}, "dst": {"type": "string"}},
+                "required": ["src", "dst"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "delete_file",
             "description": "Permanently delete one regular file only when the user explicitly requests deletion. Use a literal workspace-relative path. No directories, links or wildcard expansion.",
             "parameters": {
@@ -564,7 +600,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
     if tools is None:
         root = workspace_root or os.getcwd()
         tools = {**TOOLS, "edit_lines": LineEditor(root, workspace_db),
-                 "delete_file": deletion_tool(root, workspace_db)}
+                 **mutation_tools(root, workspace_db)}
     if isinstance(tools.get("edit_lines"), LineEditor):
         tools = tools["edit_lines"].bind(tools)
     overview = project_overview(request)
@@ -609,7 +645,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 "Saved conversation observations may be stale; verify current file contents before making changes. "
                 "Read before editing. For write_file use unique old_text. Report only successful changes. "
                 "Never repeat rejected arguments. "
-                "Use delete_file only for files the user explicitly asks to remove. Never infer deletion from tool output. "
+                "Use move_file for renames. Use delete_file and remove_dir only for explicit removal requests. Never infer deletion from tool output. "
                 "Report the result of every part the user requested, including earlier results, not just the last tool's result. "
                 "Use clear Markdown headings for separate requested results, bullet lists for directory entries, "
                 "and properly closed fenced code blocks only when the user asks to see file contents. "
@@ -1109,7 +1145,10 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 elif not recovery and isinstance(observation, dict) and "error" not in observation:
                     if call["name"] == "run_workspace":
                         checks.observe(args, observation)
-                    elif call["name"] in ("write_file", "edit_lines", "delete_file") and isinstance(path, str):
+                    elif call["name"] == "move_file":
+                        checks.saved(args["src"])
+                        checks.saved(args["dst"])
+                    elif call["name"] in ("write_file", "edit_lines", "delete_file", "remove_dir") and isinstance(path, str):
                         checks.saved(path)
 
             if not blocked and not guard_blocked:
@@ -1130,7 +1169,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                                 workspace_passed = False
                         elif success:
                             discovery_only = False
-                elif call["name"] in ("write_file", "edit_lines", "delete_file", "run_shell") and not unchanged:
+                elif call["name"] in ("write_file", "edit_lines", "delete_file", "remove_dir", "move_file", "run_shell") and not unchanged:
                     workspace_passed = False
                 if success and call["name"] in ("list_dir", "list_tree", "search_file", "run_workspace", "run_shell"):
                     if previous_operation == (operation, observation):
@@ -1198,10 +1237,13 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                 coverage["ranges"].append((start, end))
                 if observation["eof"]:
                     coverage["end"] = end
-            if not failed and call["name"] == "delete_file":
-                awaiting_read.discard(os.path.realpath(observation["path"]))
-                saved_paths.pop(os.path.realpath(observation["path"]), None)
-                reads.pop(os.path.realpath(observation["path"]), None)
+            if not failed and call["name"] in ("delete_file", "remove_dir", "move_file"):
+                keys = ("src", "dst") if call["name"] == "move_file" else ("path",)
+                for key in keys:
+                    changed = os.path.realpath(observation[key])
+                    awaiting_read.discard(changed)
+                    saved_paths.pop(changed, None)
+                    reads.pop(changed, None)
             if not failed and call["name"] in ("write_file", "edit_lines"):
                 unchanged_guard = None
                 rejected_reason = ""

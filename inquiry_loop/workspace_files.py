@@ -1,5 +1,7 @@
 """Shared workspace file protections for CLI, web and development tools."""
+from contextlib import contextmanager
 import os
+import sys
 from pathlib import Path
 import stat
 
@@ -21,17 +23,46 @@ def session_file(path, database):
     )
 
 
-def deletion_tool(root, db=None, *, revisions=None):
+def _rename_exclusive(parent, src, destination, dst):
+    """Use the OS no-replace primitive so a concurrent create cannot lose data."""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    if sys.platform == "darwin":
+        rename, flag = libc.renameatx_np, 4  # RENAME_EXCL
+    elif hasattr(libc, "renameat2"):
+        rename, flag = libc.renameat2, 1  # RENAME_NOREPLACE
+    else:
+        raise OSError("This platform lacks exclusive rename support.")
+    if rename(parent, os.fsencode(src), destination, os.fsencode(dst), flag):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error), dst)
+
+
+@contextmanager
+def _parent(root, relative):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(root, flags)
+    try:
+        for part in relative.parts[:-1]:
+            child = os.open(part, flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        yield parent
+    finally:
+        os.close(parent)
+
+
+def mutation_tools(root, db=None, *, revisions=None):
     """Bind the root and session storage outside the model-controlled arguments."""
     root = Path(root).absolute() if os.name == "nt" else Path(root).resolve()
     database = database_path(db)
 
-    def delete_file(path):
-        if not isinstance(path, str) or not path.strip() or path.endswith(("/", "/.")):
-            raise ValueError("Specify a single workspace-relative file path.")
+    def validate(path):
+        if not isinstance(path, str) or "\0" in path or not path.strip() or path.endswith(("/", "/.")):
+            raise ValueError("Specify a single workspace-relative path.")
         relative = Path(path)
         if not relative.parts or relative.anchor or ".." in relative.parts:
-            raise ValueError("Specify a workspace-relative file path without parent traversal.")
+            raise ValueError("Specify a workspace-relative path without parent traversal.")
         target = root / relative
         if protected(relative.parts):
             raise ValueError("Path is reserved for service configuration or metadata.")
@@ -40,29 +71,51 @@ def deletion_tool(root, db=None, *, revisions=None):
             raise ValueError("Path is reserved for session storage.")
 
         if os.name == "nt":
-            from inquiry_loop.windows_workspace import unlink
-            unlink(target, revisions.get(target) if revisions is not None else None)
-            if revisions is not None:
-                revisions.pop(target, None)
-            return {"path": str(target), "deleted": True}
+            from inquiry_loop.windows_workspace import relative_path
+            relative_path(root, path)
+        return relative
 
-        # Pin each parent directory. Never resolve a symlink to its target for deletion.
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
-        parent = os.open(root, flags)
-        try:
-            for part in relative.parts[:-1]:
-                child = os.open(part, flags, dir_fd=parent)
-                os.close(parent)
-                parent = child
-            info = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError("Deletion requires a regular workspace file without links.")
-            os.unlink(relative.name, dir_fd=parent)
-        finally:
-            os.close(parent)
+    def mutate(path, *, dst=None, directory=False):
+        relative = validate(path)
+        target = root / relative
+        destination = validate(dst) if dst is not None else None
+        if os.name == "nt":
+            from inquiry_loop.windows_workspace import unlink, move, remove_dir
+            expected = revisions.get(target) if revisions is not None else None
+            if directory:
+                remove_dir(target)
+            elif destination:
+                move(target, root / destination, expected)
+            else:
+                unlink(target, expected)
+        else:
+            with _parent(root, relative) as parent:
+                if directory:
+                    os.rmdir(relative.name, dir_fd=parent)
+                else:
+                    info = os.stat(relative.name, dir_fd=parent, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError("Expected a regular workspace file without links.")
+                    if destination:
+                        with _parent(root, destination) as dest_parent:
+                            _rename_exclusive(parent, relative.name, dest_parent, destination.name)
+                    else:
+                        os.unlink(relative.name, dir_fd=parent)
+        if revisions is not None:
+            revisions.pop(target, None)
+            if destination:
+                revisions.pop(root / destination, None)
+        if destination:
+            return {"src": str(target), "dst": str(root / destination), "moved": True}
         return {"path": str(target), "deleted": True}
 
-    return delete_file
+    def move_file(src, dst):
+        if dst is None:
+            raise ValueError("Specify a destination file path.")
+        return mutate(src, dst=dst)
+
+    return {"move_file": move_file, "delete_file": lambda path: mutate(path),
+            "remove_dir": lambda path: mutate(path, directory=True)}
 
 
 def inventory(root, path=".", db=None):

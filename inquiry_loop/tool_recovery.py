@@ -26,12 +26,14 @@ _LONG_RESPONSE_INSTRUCTION = (
     "Work in small sections. Read existing files before editing, then use edit_lines for a short "
     "replacement or append. Never reconstruct the discarded response or overwrite saved progress."
 )
-_EFFECTS = {"write_file", "edit_lines", "delete_file", "run_shell", "run_workspace", "run_skill_script"}
+_EFFECTS = {"write_file", "edit_lines", "delete_file", "remove_dir", "move_file", "run_shell", "run_workspace", "run_skill_script"}
 
 
 def _effect_key(name, args):
     """Compare actual operations independently of call IDs and JSON formatting."""
-    if name == "delete_file":
+    if name == "move_file":
+        return name, os.path.normpath(args["src"]), os.path.normpath(args["dst"])
+    if name in ("delete_file", "remove_dir"):
         return name, os.path.normpath(args["path"])
     if name == "run_shell":
         return name, tuple(shlex.split(args["command"]))
@@ -137,7 +139,8 @@ class ToolRecovery:
                 or (name == "run_shell" and result.get("exit_code") != 0)
                 or (name in ("run_workspace", "run_skill_script")
                     and (type(result.get("exit_code")) is not int or result["exit_code"] < 0))
-                or (name == "delete_file" and result.get("deleted") is not True)
+                or (name == "move_file" and result.get("moved") is not True)
+                or (name in ("delete_file", "remove_dir") and result.get("deleted") is not True)
                 or (name in ("write_file", "edit_lines") and type(result.get("bytes_written")) is not int)):
             self.uncertain = name
             return
@@ -149,9 +152,10 @@ class ToolRecovery:
                 self.failed_checks.add(key)
                 self.discovery.observe(args, result)
                 return
-            if name in ("write_file", "edit_lines", "delete_file"):
+            if name in ("write_file", "edit_lines", "delete_file", "remove_dir", "move_file"):
                 self.failed_checks.clear()
-                self.discovery.saved(args["path"])
+                for field in (("src", "dst") if name == "move_file" else ("path",)):
+                    self.discovery.saved(args[field])
             self.completed.add(key)
         except (AttributeError, KeyError, TypeError, ValueError):
             self.uncertain = name

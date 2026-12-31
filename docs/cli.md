@@ -267,6 +267,8 @@ These tools are available in Code mode, not Chat or Research:
 | `read_file_image` | Read a PNG, JPEG, GIF, or WebP file up to 10 MiB. |
 | `edit_lines` | Replace, delete, insert or append lines in an existing workspace file. |
 | `write_file` | Save a complete UTF-8 file or replace one exact match. |
+| `move_file` | Move or rename a regular file using workspace-relative `src` and `dst`. |
+| `remove_dir` | Permanently remove one explicitly requested empty directory. |
 | `delete_file` | Permanently remove one regular file by workspace-relative path. |
 | `run_shell` | Run an allowlisted host command, including Git. |
 | `search_web` | Look up sources with the configured search provider. |
@@ -306,6 +308,8 @@ If a targeted write fails validation before saving, the agent can still recover 
 - Use `operation="insert"` to insert before `start_line`, or `operation="append"` without line numbers to add at the end. Supply indentation for new lines. Unindented replacement blocks inherit the first replaced line’s indentation.
 - Read the complete target lines in the current request, including the anchor for insertion or the final line for append. Reread after changes. The tool rejects stale reads, unchanged replacements and exact repeats of the last successful edit on an unchanged file.
 - Use a workspace-relative path to an existing regular UTF-8 file. Links and reserved paths are excluded. Changes persist on the host, including in development mode. Use `write_file` to create files or replace a unique substring.
+
+Ask Code mode to “Move old/main.py to src/main.py and remove the empty old folder.” `move_file(src, dst)` requires a complete new filename in an existing directory on the same filesystem. Create missing folders with `mkdir -p` first. Moves reject links and existing destinations. To reorganize a folder, move individual files and explicitly request `remove_dir(path)` for each empty folder. Both tools change the host workspace without separate confirmation.
 
 To remove a file in Code mode, ask `Delete tmp/old draft.txt`. The agent is instructed to use `delete_file` only on explicit requests. **Deletion is permanent and runs without a separate confirmation.** Each call takes one literal path relative to the CLI working directory or the web workspace. Even with `--dev-image`, deletion affects the host file and the next development command refreshes its copy.
 
@@ -646,7 +650,7 @@ Use the `.gguf` snapshot path printed by `hf download` for `LLAMA_MODEL_PATH`.
 
 ## Scope and data handling
 
-With development tools disabled, CLI file tools other than `delete_file` and `edit_lines` operate with the running user’s permissions and can access paths outside the project. With a development image configured, the CLI uses the same workspace restrictions as the web app, rooted at the current working directory. Only `run_workspace` runs in Docker. `write_file` changes real files and `run_shell` runs allowed commands on the host. Use an OS sandbox if you need stronger isolation.
+With development tools disabled, CLI file tools other than `move_file`, `remove_dir`, `delete_file` and `edit_lines` operate with the running user’s permissions and can access paths outside the project. With a development image configured, the CLI uses the same workspace restrictions as the web app, rooted at the current working directory. Only `run_workspace` runs in Docker. `write_file` changes real files and `run_shell` runs allowed commands on the host. Use an OS sandbox if you need stronger isolation.
 
 With API inference, prompts and tool observations can be sent to the configured provider, including a Strata endpoint on another machine. MLX, llama.cpp, and AirLLM run on your machine. Tavily receives web queries, and TypeSafe receives the public research question and excerpts when Jev is enabled. Hosted incident benchmarks send only public runbook excerpts and synthetic case evidence. SQLite traces can retain requests, excerpts, tool output, and answers.
 
