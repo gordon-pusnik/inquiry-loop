@@ -2,6 +2,9 @@
 
 The Rust/Tauri window displays the [web interface](web.md) served by a Python process on this computer. On macOS and Linux, select a workspace and switch to **Code** to open [Skill Builder](web.md#skill-builder) beside **Skills**. Each launch reserves a loopback port. Closing the window shuts down that server. The desktop uses the checkout's `.env` and, on macOS and Linux, the web session database by default. Use `--no-trace` or a separate `--db PATH` if desired.
 
+Single-click a research citation to open it in Google Chrome on macOS, falling back to the default browser if Chrome cannot launch. Linux and Windows use the default browser. The desktop window stays on the conversation. Only HTTP and HTTPS links are passed to the browser.
+
+
 ## Rust toolchain
 
 The locked dependencies require Rust and Cargo 1.97 or newer. Older Cargo versions may report a failed download of `cargo-platform v0.3.5` when they cannot parse its manifest. On macOS and Fedora, `./desktop/install.sh` checks both versions before installing Python dependencies. If either is too old, the installer uses rustup to install a minimal Rust 1.101.0 toolchain once and selects it for this build. Existing defaults stay unchanged. Without rustup, install a compatible Rust and Cargo first.
