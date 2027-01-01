@@ -428,6 +428,10 @@ python3 agent.py --dashboard --json
 
 ## Interactive sessions
 
+Press **Esc** once while a request is running in a terminal to stop it. Interactive mode returns to the prompt and keeps the last completed conversation checkpoint. A one-shot command exits with code 130. Saved runs are marked `interrupted`. Like Stop in the web interface, cancellation can take time if a model or tool must finish its current call. It cannot undo actions already taken.
+
+**Ctrl+C** still ends the interactive session. Esc is inactive during approval prompts and when standard input is redirected.
+
 At `You>`, paste a multiline prompt, review it with the arrow keys, then press Enter to send it as one request. Terminals that support bracketed paste preserve line breaks and blank lines. Piped input still treats each line as a separate request.
 
 | Command | Behavior |
@@ -656,6 +660,10 @@ With API inference, prompts and tool observations can be sent to the configured 
 
 ## MoE Engine
 
+For a standalone Code question such as “Describe the purpose of the go folder”, Inkling uses the workspace's bounded tree listing and reads up to 1,200 characters of the root README.md if available. It summarizes the evidence in one tool-free call with a 128-token ceiling. Without a README the answer is an inference from entry names. The original conversation stays in the session. Requests with additional tasks, reviews, edits or active skills follow the ordinary Code workflow.
+
+In Code mode, ask “What tools do you have available?” to list the current tools. For MoE models, Inquiry Loop supplies their names as text and disables calls for that question. Inkling uses a separate, bounded formatting prompt for this list (128 tokens for the standard tool set). A tool-free answer retry can also use their descriptions. Normal coding requests still use callable schemas. The updated gateway advertises Inkling's 2,048-token ceiling. Native decode timings contribute to TPS even for responses that reach the output limit.
+
 For the M20.8 or M20.9 gateway, start `sh start_m209.sh` for M20.9 or `sh start_m208.sh` for M20.8 in moe-profiler
 with the other engine stopped. Use **List models** or `/models moe`.
 Choose the number beside the desired model in the latest list. The first prompt may take a few minutes while the gateway loads the selection. Switching models can affect other clients and clear the server’s prompt cache. Saved chats remain on disk. Keep any drive containing required weights attached. Without an explicit choice or `MOE_MODEL`, Inquiry Loop uses the only listed model or the single active model advertised by a multi-model server.
@@ -668,7 +676,7 @@ From Inquiry Loop, use `python3 agent.py --llm moe -i`. The interactive
 commands are `/models moe [TERM]`, `/model moe [MODEL_ID]` and `/model NUMBER`.
 Use `/chat` for text, `/code` for tools or `/research` for research.
 
-For the Gemma 4 26B worker, set `MOE_GEMMA_THINKING=true` in Inquiry Loop’s `.env` to enable reasoning. The default is false. Restart Inquiry Loop after changing it. The updated moe-profiler gateway must advertise thinking support. Short calls with explicit output limits (including working notes) keep thinking off. Gemma Code mode requests inspection after writes. Optional MOE_GEMMA_THINKING_BUDGET limits reasoning to a positive token count below the output limit. Leave it unset for automatic reasoning length. Gemma shares its 4,096-token M20.9 worker ceiling between reasoning and the visible answer. Inquiry Loop uses the lower of the advertised ceiling and `MOE_MAX_TOKENS`. If the gateway rejects a malformed tool call, Code mode disables thinking for the correction attempt only. If Gemma fails before any tool runs, that retry offers only `list_dir` and `read_file`. The next normal turn restores the full tool list and configured thinking setting. Other MoE models ignore the Gemma switch.
+For the Gemma 4 26B worker, set `MOE_GEMMA_THINKING=true` in Inquiry Loop’s `.env` to enable reasoning. The default is false. Restart Inquiry Loop after changing it. The updated moe-profiler gateway must advertise thinking support. Short calls with explicit output limits (including working notes) keep thinking off. Gemma Code mode requests inspection after writes. Set `MOE_GEMMA_MAX_TOKENS=8192` to override the shared `MOE_MAX_TOKENS` for Gemma only. The gateway ceiling still applies. Thinking uses up to 2,048 tokens by default (half the cap for smaller requests). Set `MOE_GEMMA_THINKING_BUDGET` to override it with a positive integer below the output limit. On a length stop, Inquiry Loop continues safe partial prose or regenerates an answer with tools and thinking disabled when recovery is available. If the gateway rejects a malformed tool call, Code mode disables thinking for the correction attempt only. If Gemma fails before any tool runs, that retry offers only `list_dir` and `read_file`. The next normal turn restores the full tool list and configured thinking setting. Other MoE models ignore the Gemma switch.
 
 MoE Engine has separate settings. MOE_BASE_URL defaults to
 http://127.0.0.1:8091/v1. Set MOE_MODEL to override single-model discovery.
@@ -940,3 +948,9 @@ For explicit completeness questions such as “Is the go folder learning path co
 ### Qwen4 reasoning
 
 Select Qwen4 on MoE and use `/effort off`, `/effort low`, `/effort high` or `/effort xhigh`. The alias `/reasoning` also works. The web and Tauri clients use the same Reasoning effort control. For Qwen4 and supported OpenAI models, the first request saves the current effort. Later changes save immediately in that conversation. Both `/resume ID` and `--resume ID` restore it across restarts. Older sessions use the effort recorded at the start of the latest run. If no level was recorded or the model no longer supports it, the current setting stays in effect. With tracing disabled, effort stays in memory per model. Set `MOE_QWEN4_REASONING=low` in the client .env to change the initial level from off. Reasoning shares the output budget. Explicitly short helper requests and recovery calls run with reasoning off. Older gateways must be updated for this setting.
+
+When MoE rejects an invalid tool call, Code mode announces an automatic retry if available. The first HTTP 502 diagnostic stays at debug level. If the engine rejects the retry too, the final error includes the HTTP status and reason.
+
+### Go server demos
+
+When a Docker workspace `go run` times out after announcing a running server and a Ctrl+C stop instruction, Inquiry Loop checks that Docker removed the container. After confirmed removal it keeps the output for diagnosis and allows file inspection and edits. Further workspace, shell and skill commands are blocked for that request. Verify changes in a new request. A timeout never counts as a passing check. Other timeouts retain the existing safeguards.

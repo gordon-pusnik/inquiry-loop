@@ -134,6 +134,10 @@ class ToolRecovery:
         name = call["name"]
         if name not in _EFFECTS:
             return
+        # The runner confirmed removal. Dispatch blocks all subsequent commands.
+        if (name == "run_workspace" and isinstance(result, dict) and result.get("server_stopped") is True
+                and result.get("timed_out") and not result.get("output_limit_exceeded") and "error" not in result):
+            return
         if (not isinstance(result, dict) or "error" in result or result.get("timed_out")
                 or result.get("output_limit_exceeded")
                 or (name == "run_shell" and result.get("exit_code") != 0)

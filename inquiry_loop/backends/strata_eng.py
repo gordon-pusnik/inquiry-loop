@@ -106,10 +106,13 @@ def _request(operation, *, max_tokens=None, label="Strata", prefix="STRATA"):
                 message += f" ({diagnostic})"
             if safe_detail:
                 message += f". {safe_detail}"
-            _LOGGER.warning("%s request failed: HTTP %s%s%s", label, exc.status_code,
+            invalid_call = exc.status_code == 502 and code == "invalid_tool_call" and max_tokens is not None
+            # MoE recovery reports its own progress. Terminal errors retain the HTTP details.
+            log = _LOGGER.debug if prefix == "MOE" and invalid_call else _LOGGER.warning
+            log("%s request failed: HTTP %s%s%s", label, exc.status_code,
                             f" ({diagnostic})" if diagnostic else "",
                             f": {safe_detail}" if safe_detail else "")
-            if exc.status_code == 502 and code == "invalid_tool_call" and max_tokens is not None:
+            if invalid_call:
                 raise InvalidToolCallError(message) from exc
         raise RuntimeError(message) from exc
     except openai.APIError as exc:
@@ -163,6 +166,17 @@ def available_models(term, *, base_url=None):
                       if term in model.casefold())
 
 
+def _decode_stats(timings):
+    if not isinstance(timings, dict):
+        return {}
+    milliseconds = timings.get("predicted_ms")
+    return {
+        "generation_tokens": timings.get("predicted_n"),
+        "generation_tps": timings.get("predicted_per_second"),
+        "generation_seconds": milliseconds / 1000 if type(milliseconds) in (int, float) else None,
+    }
+
+
 class LocalChatModel:
     """Shared validation, tool handling and timing for local chat completions."""
 
@@ -205,6 +219,7 @@ class LocalChatModel:
                 prompt_tokens=getattr(usage, "prompt_tokens", None),
                 completion_tokens=getattr(usage, "completion_tokens", None), max_tokens=limit,
                 text=text, length_stop=True, **reasoning_usage(usage),
+                decode_stats=_decode_stats(getattr(response, "timings", None)),
                 has_tools=raw_tool or getattr(message, "tool_calls", None) or getattr(message, "function_call", None))
         if finish not in ("stop", "tool_calls"):
             raise ValueError(f"{self.label} did not complete normally (finish_reason={finish!r}).")
@@ -235,14 +250,8 @@ class LocalChatModel:
             raise ValueError(f"{self.label} reported tool calls without providing any.")
         timings = getattr(response, "timings", None)
         if isinstance(timings, dict):
-            milliseconds = timings.get("predicted_ms")
-            self.last_stats = {
-                # Native decode counts can differ from API-visible output.
-                "completion_tokens": None,
-                "generation_tokens": timings.get("predicted_n"),
-                "generation_tps": timings.get("predicted_per_second"),
-                "generation_seconds": milliseconds / 1000 if type(milliseconds) in (int, float) else None,
-            }
+            # Native decode counts can differ from API-visible output.
+            self.last_stats = {"completion_tokens": None, **_decode_stats(timings)}
         usage = getattr(response, 'usage', None)
         self.last_stats.update(reasoning_usage(usage))
         for field, key in (('prompt_tokens', 'prompt_tokens'), ('completion_tokens', 'completion_tokens')):

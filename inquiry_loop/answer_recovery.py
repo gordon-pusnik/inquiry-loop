@@ -1,5 +1,6 @@
 """Tool-free answer recovery. All text here is transient until the answer is complete."""
 from dataclasses import dataclass
+import json
 import re
 
 from inquiry_loop.token_budget import omit_turns
@@ -13,6 +14,16 @@ _CONTINUE = ("Continue the unfinished answer directly from its last character. R
              "ending, including any necessary leading whitespace. Do not repeat the answer or use tools.")
 _REGENERATE = ("Give a brief final answer using only the available information. Do not use tools. "
                "State what remains unknown or unfinished. Do not claim unverified actions.")
+
+
+def asks_for_tools(messages):
+    """Only standalone inventory questions, never a request to perform a task."""
+    if not messages or messages[-1].get("role") != "user":
+        return False
+    text = messages[-1].get("content")
+    return isinstance(text, str) and bool(re.fullmatch(
+        r"(?i)(?:please )?(?:(?:what|which) tools (?:do you have(?: available)?|"
+        r"are available(?: to you)?|can you use)|(?:list|show)(?: me)? (?:your (?:available )?|(?:the )?available )tools)[?.!]*", " ".join(text.split())))
 
 
 def prose(text):
@@ -66,6 +77,20 @@ class AnswerRecovery:
             instruction += " Only report work supported by the existing observations."
         return [*prompt, {"role": "assistant", "content": self.prefix[-2048:]},
                 {"role": "user", "content": instruction}]
+
+    @staticmethod
+    def with_tool_inventory(messages, schemas):
+        if not asks_for_tools(messages) or not isinstance(schemas, (list, tuple)):
+            return messages
+        catalog = [{k: fn[k] for k in ("name", "description") if k in fn}
+                   for tool in schemas if isinstance(tool, dict)
+                   and isinstance(fn := tool.get("function"), dict) and fn.get("name")]
+        if not catalog:
+            return messages
+        # Keep metadata as data, never register executable tools on a retry.
+        note = ("Tool inventory for the original request (reference only, no calls): "
+                + json.dumps(catalog, ensure_ascii=False))
+        return [*messages[:-1], dict(messages[-1], content=messages[-1]["content"] + "\n" + note)]
 
     def assemble(self, ending):
         if not prose(ending):

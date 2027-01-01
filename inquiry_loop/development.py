@@ -343,7 +343,17 @@ class DevelopmentRunner:
             else:
                 result = self._command(command)
             if result["timed_out"] or result["output_limit_exceeded"]:
-                self.close()
+                removed = self.close()
+                # A startup banner alone cannot prove the command was stopped.
+                if (removed and result["timed_out"] and not result["output_limit_exceeded"]
+                        and program == "go" and args[:1] == ["run"]
+                        and re.search(r"(?i)\bservers? (?:are running|started|listening)\b",
+                                      result["stdout"])
+                        and re.search(r"(?i)press ctrl\s*\+\s*c to (?:stop|quit|exit)", result["stdout"])):
+                    result = {**result, "server_stopped": True,
+                              "guidance": "Server timed out and its temporary container was removed. "
+                              "Use the captured diagnostics to inspect files and make requested fixes. "
+                              "Commands are disabled for the rest of this request. Report any unverified changes."}
             return result
         except BaseException:
             self.close()
@@ -353,4 +363,7 @@ class DevelopmentRunner:
         if self.container is not None:
             name, self.container = self.container, None
             self.dirty = True
-            self._command(["rm", "-fv", name], check=False, timeout=10)
+            cleanup = self._command(["rm", "-fv", name], check=False, timeout=10)
+            return (cleanup.get("exit_code") == 0 and cleanup.get("timed_out") is False
+                    and cleanup.get("output_limit_exceeded") is False)
+        return False

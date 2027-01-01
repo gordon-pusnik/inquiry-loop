@@ -15,6 +15,35 @@ from inquiry_loop.response_types import ModelTokenLimitError
 
 
 class MoeTests(unittest.TestCase):
+    @patch.dict(os.environ, MOE_GEMMA_THINKING="true", MOE_GEMMA_THINKING_BUDGET="",
+                MOE_MAX_TOKENS="4096", MOE_GEMMA_MAX_TOKENS="8192")
+    def test_gemma_continues_visible_review_without_thinking(self):
+        from inquiry_loop.response_types import RunContext
+        from inquiry_loop.token_budget import TokenBudget
+        name = "gemma-4-26b-a4b-it-mlx-4bit-moe"
+        calls = []
+
+        def serve(request):
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": name, "supports_thinking": True,
+                                                           "max_output_tokens": 8192}]})
+            calls.append(json.loads(request.content))
+            first = len(calls) == 1
+            return httpx.Response(200, json={"choices": [{"finish_reason": "length" if first else "stop",
+                "message": {"role": "assistant", "content": "Review found" if first else " one issue."}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 8192 if first else 3}})
+
+        with patch.object(self, "respond", serve):
+            model = moe_eng.MoeModel(tool_schemas=[], model=name)
+            self.addCleanup(model.close)
+            result = RunContext(budget=TokenBudget()).respond(
+                model, [{"role": "user", "content": "Review core"}], answer_mode="code")
+        self.assertEqual(result.text, "Review found one issue.")
+        self.assertEqual([c["max_tokens"] for c in calls], [8192, 8192])
+        self.assertEqual([c["chat_template_kwargs"] for c in calls],
+                         [{"enable_thinking": True, "thinking_budget": 2048}, {"enable_thinking": False}])
+        self.assertNotIn("tools", calls[1])
+
     @patch.dict(os.environ, MOE_GEMMA_THINKING="false")
     def test_gemma_unchanged_write_keeps_declarations_but_blocks_repeat(self):
         from inquiry_loop import agent
@@ -111,7 +140,7 @@ class MoeTests(unittest.TestCase):
             return httpx.Response(200, json={"choices": [{"message": message,
                 "finish_reason": "tool_calls" if len(calls) == 2 else "stop"}]})
 
-        with patch.object(self, "respond", serve), self.assertLogs(level="WARNING"):
+        with patch.object(self, "respond", serve), self.assertNoLogs("inquiry_loop.backends.strata_eng", level="WARNING"):
             model = moe_eng.MoeModel(tool_schemas=agent.TOOL_SCHEMAS, model=name)
             self.addCleanup(model.close)
             agent.run_agent("Complete the Capstone", model, context=RunContext(budget=TokenBudget()),
@@ -230,7 +259,7 @@ class MoeTests(unittest.TestCase):
                                                           "message": "Malformed tool call"}})
             return original(request)
 
-        with patch.object(self, "respond", serve), self.assertLogs(level="WARNING"):
+        with patch.object(self, "respond", serve), self.assertNoLogs("inquiry_loop.backends.strata_eng", level="WARNING"):
             model = moe_eng.MoeModel(tool_schemas=agent.TOOL_SCHEMAS)
             self.addCleanup(model.close)
             agent.run_agent("Inspect tests", model, context=RunContext(budget=TokenBudget()),
@@ -246,10 +275,73 @@ class MoeTests(unittest.TestCase):
         self.addCleanup(model.close)
         for code in ("invalid_tool_call", "other_error"):
             error = httpx.Response(502, json={"error":{"code":code, "message":"Rejected"}})
-            with patch.object(self, "respond", return_value=error), self.assertLogs(level="WARNING"):
+            logs = self.assertNoLogs if code == "invalid_tool_call" else self.assertLogs
+            with patch.object(self, "respond", return_value=error), logs(level="WARNING"):
                 with self.assertRaises(RuntimeError) as caught:
                     model.respond([{"role":"user","content":"fix"}])
+                self.assertIn("HTTP 502", str(caught.exception))
                 self.assertEqual(isinstance(caught.exception, InvalidToolCallError), code == "invalid_tool_call")
+
+    @patch.dict(os.environ, MOE_MAX_TOKENS="4096")
+    def test_inkling_inventory_retry_and_decode_metrics(self):
+        from inquiry_loop.request_metrics import RequestMetrics
+        from inquiry_loop.response_types import RunContext
+        from inquiry_loop.token_budget import TokenBudget
+
+        name = "inkling-2-mini-mlx-8bit-moe"
+        tools = [{"type": "function", "function": {"name": "list_dir", "description": "List directory entries"}}]
+        calls = []
+
+        def serve(request):
+            if request.url.path == "/v1/models":
+                return httpx.Response(200, json={"data": [{"id": name, "max_output_tokens": 2048}]})
+            calls.append(json.loads(request.content))
+            limited = always_limit or len(calls) == 1
+            count = calls[-1]["max_tokens"] if limited else 8
+            return httpx.Response(200, json={
+                "choices": [{"finish_reason": "length" if limited else "stop",
+                             "message": {"role": "assistant", "content": "" if limited else "list_dir"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": count},
+                "timings": {"predicted_n": count, "predicted_ms": count * 1000 / 16 if limited else 1000}})
+
+        with patch.object(self, "respond", serve):
+            model = moe_eng.MoeModel(tool_schemas=tools, model=name)
+            self.addCleanup(model.close)
+            always_limit = False
+            self.assertEqual(model.max_tokens, 2048)
+            original = [{"role": "system", "content": "Call one tool at a time."},
+                        {"role": "user", "content": "What tools do you have available?"}]
+            metrics = RequestMetrics()
+            result = RunContext(budget=TokenBudget()).respond(model, original, answer_mode="code", metrics=metrics)
+            self.assertEqual(result.text, "list_dir")
+            self.assertEqual(original[-1]["content"], "What tools do you have available?")
+            self.assertEqual(len(calls[0]["messages"]), 1)
+            self.assertEqual(len(calls), 2)
+            for call in calls:
+                self.assertNotIn("tools", call)
+                self.assertEqual(call["max_tokens"], 128)
+                self.assertIn("list_dir", call["messages"][-1]["content"])
+            self.assertIn("List directory entries", calls[1]["messages"][-1]["content"])
+            self.assertEqual(metrics.measured_calls, 2)
+            self.assertEqual(metrics.attempts[0]["cause"], "output")
+            self.assertAlmostEqual(metrics.as_dict()["tokens_per_second"], 136 / 9)
+            for question in ("List tools", "List your tools and read README.md", "What tools are in this folder?"):
+                model.respond([{"role": "user", "content": question}])
+                self.assertEqual(calls[-1]["tools"], tools)
+            model.respond(original, allow_tools=False)
+            self.assertEqual(calls[-1]["messages"], original)
+            self.assertNotIn("tools", calls[-1])
+
+            always_limit = True
+            metrics = RequestMetrics()
+            context = RunContext(budget=TokenBudget())
+            context.respond(model, [{"role": "user", "content": "Explain this code"}],
+                            answer_mode="code", metrics=metrics)
+            self.assertEqual([call["max_tokens"] for call in calls[-2:]], [2048, 2048])
+            self.assertEqual(context.status.value, "incomplete")
+            self.assertEqual(metrics.measured_calls, 2)
+            self.assertEqual(metrics.as_dict()["tokens_per_second"], 16)
+            self.assertIn("16.00", metrics.summary(273.45, "moe"))
 
     def setUp(self):
         self.enterContext(patch.dict(os.environ, {

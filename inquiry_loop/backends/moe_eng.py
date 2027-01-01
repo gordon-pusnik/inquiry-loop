@@ -7,6 +7,7 @@ import os
 import time
 
 from inquiry_loop.backends.strata_eng import LocalChatModel, _advertises_images, _base_url, _client, _model_ids, _model_rows, _request
+from inquiry_loop.answer_recovery import asks_for_tools
 from inquiry_loop.line_edits import contains_receipt
 from inquiry_loop.paths import ENV_FILE
 from inquiry_loop.response_types import ModelTokenLimitError
@@ -146,10 +147,15 @@ class MoeModel(LocalChatModel):
                     self.reasoning_effort = level
                 elif level != "off":
                     raise ValueError("Update the MoE gateway to enable Qwen4 reasoning.")
+            self.retry_answer_without_thinking = self.model == "gemma-4-26b-a4b-it-mlx-4bit-moe"
+            if self.retry_answer_without_thinking:
+                self.max_tokens = int(os.getenv("MOE_GEMMA_MAX_TOKENS", self.max_tokens))
+                if self.max_tokens < 1:
+                    raise ValueError("MOE_GEMMA_MAX_TOKENS must be positive.")
             ceiling = getattr(selected, "max_output_tokens", None)
             if type(ceiling) is int and ceiling > 0:
                 self.max_tokens = min(self.max_tokens, ceiling)
-            if self.model == "gemma-4-26b-a4b-it-mlx-4bit-moe":
+            if self.retry_answer_without_thinking:
                 self.first_tool_retry_names = ("list_dir", "read_file")
                 thinking = os.getenv("MOE_GEMMA_THINKING", "false").strip().lower()
                 if thinking not in ("true", "false"):
@@ -160,6 +166,8 @@ class MoeModel(LocalChatModel):
                     if not budget.isdecimal() or not 0 < int(budget) < self.max_tokens:
                         raise ValueError("MOE_GEMMA_THINKING_BUDGET must be positive and below the output limit.")
                     self.thinking_budget = int(budget)
+                elif self.enable_thinking and self.max_tokens > 1:
+                    self.thinking_budget = min(2048, self.max_tokens // 2)
                 if self.enable_thinking and getattr(selected, "supports_thinking", None) is not True:
                     raise ValueError("Restart the updated MoE gateway to enable Gemma thinking, "
                                      "or set MOE_GEMMA_THINKING=false.")
@@ -185,6 +193,21 @@ class MoeModel(LocalChatModel):
         return self.enable_thinking or getattr(self, "reasoning_effort", "off") != "off"
 
     def respond(self, messages, *, allow_tools=True, retry_timeout=None, output_limit=None):
+        if allow_tools and self.tool_schemas and asks_for_tools(messages):
+            names = [schema["function"]["name"] for schema in self.tool_schemas]
+            if self.model == "inkling-2-mini-mlx-8bit-moe":
+                # Isolate the fixed formatting request from Code's instruction to call a tool.
+                # No user history, workspace data or callable schemas go to this turn.
+                instruction = ("Available tools: " + ", ".join(names) + "\n"
+                               "List the names of your available tools, comma-separated. Do not call any tools.")
+                messages = [{"role": "user", "content": instruction}]
+                output_limit = min(output_limit if output_limit is not None else self.max_tokens,
+                                   max(128, 8 * len(names)))
+            else:
+                instruction = ("List only the following available tool names, comma-separated. "
+                               "Do not call any tools. " + ", ".join(names))
+                messages = [*messages[:-1], dict(messages[-1], content=instruction)]
+            allow_tools = False
         if "qwen" in self.model.lower():
             messages = _qwen_write_history(messages)
         limit = self.max_tokens if output_limit is None else min(self.max_tokens, output_limit)

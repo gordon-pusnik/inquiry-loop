@@ -23,7 +23,7 @@ from inquiry_loop.providers.web_search import search_web
 from inquiry_loop.prompt_usage import prior_skill_receipts
 from inquiry_loop.line_edits import (CompactionPlaceholder, EditRejected, LineEditor,
                                      check_write_content, numbered_page, revision)
-from inquiry_loop.overview import OVERVIEW_GUIDANCE, project_overview, read_progress
+from inquiry_loop.overview import OVERVIEW_GUIDANCE, folder_prompt, project_overview, purpose_folder, read_progress
 from inquiry_loop.request_metrics import RequestMetrics
 from inquiry_loop.token_budget import MAX_STEPS, omit_turns
 from inquiry_loop.tool_recovery import (DiscoveryGuard, RustWarningChecks, ToolRecovery,
@@ -747,6 +747,7 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         from inquiry_loop.development import DEVELOPMENT_SCHEMA
 
         recovery = ToolRecovery([*TOOL_SCHEMAS, DEVELOPMENT_SCHEMA, *extra_schemas])
+    server_stopped = False
     checks = recovery.discovery if recovery else DiscoveryGuard()
     discovery = None
     discovery_only = True
@@ -776,7 +777,12 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
         "using the observations already available, explicitly noting unread content, errors, "
         "and any work you could not complete.")}
     sampled_audit = False
-    if audit_folder and not selected_skill and not user_image and not re.search(
+    purpose = None
+    if (getattr(model, "model", None) == "inkling-2-mini-mlx-8bit-moe"
+            and not (selected_skill or user_image or skill_prompt or skill_author or auto_budget or host_probe)
+            and {"list_tree", "read_file"} <= tools.keys()):
+        purpose = purpose_folder(request)
+    if (purpose or audit_folder) and not selected_skill and not user_image and not re.search(
             r"\b(?:only|without|avoid|skip|exclude|never|do not|don't|no|every|exhaustive|full review)\b", request, re.I):
         from uuid import uuid4
 
@@ -798,6 +804,36 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                  "function": {"name": name, "arguments": call["arguments"]}}]},
                 {"role": "tool", "tool_call_id": call["id"], "content": json.dumps(result, ensure_ascii=False)}])
             return result
+
+        if purpose:
+            # Inkling can exhaust its reply budget before requesting its first tool.
+            # Use the same bounded, traced workspace reads as structural audits.
+            tree = audit_read("list_tree", path=purpose)
+            if "error" in tree:
+                return context.finish(RunStatus.INCOMPLETE, f"Could not inspect {purpose}: {tree['error']}", messages)
+            entries = [item.rstrip("/") for item in tree["entries"] if "/" not in item.rstrip("/")]
+            if not entries:
+                return context.finish(RunStatus.INCOMPLETE,
+                                      f"No visible entries in {purpose}. I could not determine its purpose.", messages)
+            readme = next((item for item in tree["entries"] if item.lower() == "readme.md"), None)
+            excerpt = ""
+            if readme:
+                doc = audit_read("read_file", path=f"{purpose}/{readme}", limit=1200)
+                if "error" in doc:
+                    return context.finish(RunStatus.INCOMPLETE, f"Could not read {readme}: {doc['error']}", messages)
+                excerpt = doc["content"]
+                if metrics is not None:
+                    metrics.file_reads += 1
+            prompt = folder_prompt(purpose, entries, excerpt, rules)
+            context.emit("model_started", {"step": 1, "message_count": len(prompt)})
+            reply = context.respond(model, prompt, metrics=metrics, allow_tools=False, output_limit=128,
+                                    retry_allowed=False, answer_mode="code")
+            result = ModelResponse.coerce(reply, getattr(model, "last_stats", None))
+            if result.tool_calls:
+                raise ValueError("Unexpected tool call during a read-only folder summary.")
+            if context.status == RunStatus.INCOMPLETE:
+                return result.text
+            return context.finish(RunStatus.COMPLETED, result.text, messages)
 
         tree = audit_read("list_tree", path=audit_folder)
         entries = tree.get("entries", [])
@@ -1021,6 +1057,10 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
             if call["name"] == "run_workspace" and isinstance(args, dict):
                 args.setdefault("args", [])
 
+            if server_stopped and call["name"] in ("run_workspace", "run_shell", "run_skill_script"):
+                observation = {"error": "Command blocked after server timeout. Inspect or edit files only. "
+                                        "Report that runtime verification is pending.", "executed": False}
+
             if creator_batch and call["name"] != "load_skill":
                 observation = {"error": "Load skill-creator separately before authoring."}
 
@@ -1084,6 +1124,9 @@ def run_agent(request: str, model, max_steps: int = MAX_STEPS, verbose: bool = T
                             raise EditRejected("Read the entire file before a full replacement or use unique old_text.")
                         dispatch_args = dict(args, old_text=unchanged_guard.original)
                     observation = tools[call["name"]](**dispatch_args)
+                    if (call["name"] == "run_workspace" and isinstance(observation, dict)
+                            and observation.get("server_stopped") is True):
+                        server_stopped = True
                 except (FileNotFoundError, NotADirectoryError, IsADirectoryError) as exc:
                     observation = {"error": f"{type(exc).__name__}: {exc}"}
                     if call["name"] == "list_dir" and isinstance(path, str) and isinstance(exc, FileNotFoundError):

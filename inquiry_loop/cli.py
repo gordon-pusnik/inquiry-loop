@@ -11,6 +11,8 @@ import shlex
 import sqlite3
 import time
 
+from inquiry_loop.cli_stop import RequestStop
+from inquiry_loop.cancellation import RequestCancelled
 from inquiry_loop.connectors import HELP as CONNECTOR_HELP, configured_registry
 from inquiry_loop.skills.manual import HELP as SKILL_HELP, ManualSkills
 from inquiry_loop.actions import (
@@ -200,6 +202,8 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
         # Bracketed paste inserts the entire clipboard before Enter submits it.
         read_request = PromptSession(completer=SkillCompleter()).prompt
 
+    if sys.stdin.isatty():
+        print("Press Esc during a request to stop it.")
     if runner is None:
         print("Interactive mode: /models, /model, /effort, /tool_calls, /chat, /code, /research, /search, /download, /new, /status, /help, /quit. Each task starts fresh (tracing disabled).")
     else:
@@ -504,27 +508,37 @@ def _interactive_loop(models, initial_request, max_steps, runner, endpoint_optio
                     run_fn = research_workflow if show_tool_calls else partial(research_workflow, show_tool_calls=False)
                 # A second client may have changed the saved selection while input was pending.
                 skills.connect(runner, mode, model_key, _print_skill, store=store)
+                stop = RequestStop()
                 request, run_fn = skills.prepare(request, mode, run_fn, _print_skill,
-                                                 approve_probe=_approve_probe if sys.stdin.isatty() else None)
+                                                 approve_probe=stop.approval(_approve_probe))
                 if attachment is not None:
                     _require_image_support(models.model, mode)
                     run_fn = partial(run_fn, user_image=attachment.url)
                     attachment = None
-                if runner is None:
-                    answer = run_fn(request, models.model, max_steps=max_steps, metrics=metrics)
-                else:
-                    previous_sid = runner.sid
-                    settings = research_settings if mode == 'research' else None
-                    result = runner.run(request, models.model, run_fn, metrics, max_steps, run_settings=settings)
-                    if runner.sid != previous_sid:
-                        print(f'Session {runner.sid}')
-                    print(f'Run {result.run_id} [{result.status.value}]')
-                    if result.error:
-                        _print_token_usage(metrics)
-                        print(f'Error: {result.error}')
-                        continue
-                    answer = result.answer
+                with stop.watching():
+                    if runner is None:
+                        context = RunContext(cancellation=stop.token)
+                        answer = run_fn(request, models.model, max_steps=max_steps, metrics=metrics, context=context)
+                        if stop.token.seal():
+                            raise RequestCancelled
+                    else:
+                        previous_sid = runner.sid
+                        settings = research_settings if mode == 'research' else None
+                        result = runner.run(request, models.model, run_fn, metrics, max_steps, run_settings=settings, cancellation=stop.token)
+                        if runner.sid != previous_sid:
+                            print(f'Session {runner.sid}')
+                        print(f'Run {result.run_id} [{result.status.value}]')
+                        if result.status == RunStatus.INTERRUPTED:
+                            raise RequestCancelled
+                        if result.error:
+                            _print_token_usage(metrics)
+                            print(f'Error: {result.error}')
+                            continue
+                        answer = result.answer
                 elapsed = time.perf_counter() - started
+            except RequestCancelled:
+                print("Request stopped. Tool actions may already have taken effect.")
+                continue
             except Exception as exc:
                 _print_token_usage(metrics)
                 print(f"Error: {exc}")
@@ -671,32 +685,41 @@ def main(argv=None) -> int:
             elif args.resume and runner.mode == 'research':
                 run_fn = _research_workflow(evidence_checks.append, 'shadow')
                 run_settings = _research_settings('shadow')
+            stop = RequestStop()
             if request.startswith("$") or args.auto_skills or args.resume:
                 skills = ManualSkills(Path.cwd())
                 skills.auto = args.auto_skills
                 if runner:
                     skills.connect(runner, mode, (runner.backend, runner.model), _print_skill)
                 request, run_fn = skills.prepare(request, mode, run_fn, _print_skill,
-                                                 approve_probe=_approve_probe if sys.stdin.isatty() else None)
+                                                 approve_probe=stop.approval(_approve_probe))
             if attachment is not None:
                 run_fn = partial(run_fn, user_image=attachment.url)
-            if runner is None:
-                context = RunContext()
-                answer = run_fn(request, model, max_steps=args.max_steps, metrics=metrics, context=context)
-            else:
-                result = runner.run(request, model, run_fn, metrics, args.max_steps, run_settings=run_settings)
-                print(f'Session {result.session_id}; run {result.run_id} [{result.status.value}]')
-                if result.error:
-                    _print_token_usage(metrics)
-                    print(f'Error: {result.error}')
-                    return 1
-                answer = result.answer
+            with stop.watching():
+                if runner is None:
+                    context = RunContext(cancellation=stop.token)
+                    answer = run_fn(request, model, max_steps=args.max_steps, metrics=metrics, context=context)
+                    if stop.token.seal():
+                        raise RequestCancelled
+                else:
+                    result = runner.run(request, model, run_fn, metrics, args.max_steps, run_settings=run_settings, cancellation=stop.token)
+                    print(f'Session {result.session_id}; run {result.run_id} [{result.status.value}]')
+                    if result.status == RunStatus.INTERRUPTED:
+                        raise RequestCancelled
+                    if result.error:
+                        _print_token_usage(metrics)
+                        print(f'Error: {result.error}')
+                        return 1
+                    answer = result.answer
             elapsed = time.perf_counter() - started
             _print_run_output(answer, evidence_checks, metrics, elapsed, backend)
             if runner is None and context.status == RunStatus.INCOMPLETE:
                 return 2
             if runner is not None and result.status != RunStatus.COMPLETED:
                 return 2
+    except RequestCancelled:
+        print("Request stopped. Tool actions may already have taken effect.")
+        return 130
     except KeyboardInterrupt:
         print("\nInterrupted.")
         return 130

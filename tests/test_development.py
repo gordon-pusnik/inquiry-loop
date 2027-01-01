@@ -202,6 +202,19 @@ print(os.getuid(), os.listdir('.'), up)
         remaining = subprocess.check_output([*runner.docker, "ps", "-a", "--filter", "name=" + name, "-q"])
         self.assertFalse(remaining.strip())
 
+    def test_go_server_timeout_requires_confirmed_cleanup(self):
+        runner = DevelopmentRunner(self.root, "fixture", excluded=lambda _: False, check_cancelled=lambda: None)
+        output = "GET localhost:9003/ -> ERROR\nServers are running. Press Ctrl+C to stop."
+        for code, text, expected in [(0, output, True), (1, output, False), (0, "still compiling", False)]:
+            runner.container, runner.dirty = "fixture", False
+            timeout = dict(stdout=text, stderr="", exit_code=-9, timed_out=True, output_limit_exceeded=False)
+            cleanup = dict(exit_code=code, timed_out=False, output_limit_exceeded=False)
+            with patch.object(runner, "_command", side_effect=[timeout, cleanup]):
+                result = runner.run("go", ["run", "main.go"])
+            self.assertEqual(result.get("server_stopped", False), expected)
+            self.assertEqual(result["stdout"], text)
+            self.assertTrue(result["timed_out"])
+
     def test_runner_keeps_same_container_until_closed(self):
         runner = DevelopmentRunner(self.root, "dev-image", excluded=lambda path: False,
                                    check_cancelled=lambda: None)

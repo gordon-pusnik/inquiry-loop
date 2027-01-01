@@ -49,7 +49,7 @@ class ModelTokenLimitError(ValueError):
 
     def __init__(self, message, *, prompt_tokens=None, completion_tokens=None, max_tokens=None,
                  context_size=None, cause="unknown", text=None, has_tools=False, budget_stats=None,
-                 length_stop=False, structured=False, reasoning_tokens=None):
+                 length_stop=False, structured=False, reasoning_tokens=None, decode_stats=None):
         super().__init__(message)
         self.token_usage = token_counts(prompt_tokens, completion_tokens, max_tokens, context_size)
         count = self.token_usage["completion_tokens"]
@@ -58,6 +58,7 @@ class ModelTokenLimitError(ValueError):
         self.budget_stats = {key: value for key, value in (budget_stats or {}).items()
                              if key in ("history_turns_omitted", "configured_max_tokens", "max_tokens")
                              and type(value) is int}
+        self.decode_stats = decode_stats or {}
         self.cause = cause
         self.length_stop = length_stop or cause == "output"
         if type(reasoning_tokens) is int and reasoning_tokens >= 0:
@@ -238,11 +239,21 @@ class RunContext:
             if (not retry_allowed or self.recovery_calls != before or self.token_retries_used >= self.budget.retries
                     or deadline is not None and time.monotonic() >= deadline):
                 return self._incomplete(recovery.prefix)
+            inventory_limit = None
+            if answer_mode == "code" and options.get("allow_tools", True):
+                informed = recovery.with_tool_inventory(messages, getattr(model, "tool_schemas", None))
+                if informed is not messages and getattr(model, "prefix", None) == "MOE":
+                    inventory_limit = exc.token_usage["max_tokens"]
+                messages = informed
             prompt = recovery.prompt(messages, exc)
             self.check_cancelled()
             self.emit("answer_recovery", {"action": "continue" if recovery.prefix else "regenerate"})
             self.check_cancelled()
             retry = {"allow_tools": False}
+            if getattr(model, "retry_answer_without_thinking", False) is True:
+                retry["output_limit"] = exc.token_usage.get("max_tokens") or model.max_tokens
+            elif inventory_limit:
+                retry["output_limit"] = inventory_limit
             if deadline is not None:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -299,7 +310,7 @@ class RunContext:
                 observe_prompt(self._prompt_samples, prompt, model, allow_tools, exc.diagnostic())
                 diagnostic = {**exc.diagnostic(), **omitted}
                 if metrics is not None:
-                    metrics.record_attempt(model, diagnostic, messages, prompt,
+                    metrics.record_attempt(model, {**exc.decode_stats, **diagnostic}, messages, prompt,
                                            already_omitted=bool(omitted), continuation=continuation, preflight=preflight)
                     diagnostic["summary"] = metrics.token_summary()
                 self.check_cancelled()
@@ -417,14 +428,16 @@ class RunContext:
                 if metrics is not None and metrics.warn:
                     mode = " with thinking disabled" if diagnostic.get("thinking_disabled") else ""
                     if isinstance(rejection, InvalidToolCallError):
-                        reason = "The model returned an invalid tool call."
                         action = "a read-only inspection" if diagnostic.get("inspection_only") else "one corrected operation"
                         if diagnostic.get("short_operation"):
                             action = "one short corrected operation"
                     else:
                         reason = "Output limit reached."
                         action = "a read-only inspection" if diagnostic.get("inspection_only") else "one smaller operation"
-                    metrics.warn(f"{reason} Requesting {action}{mode}.")
+                    if isinstance(rejection, InvalidToolCallError):
+                        metrics.warn(f"Retrying with {action}{mode}.")
+                    else:
+                        metrics.warn(f"{reason} Requesting {action}{mode}.")
                     diagnostic["notice_sent"] = True
             self.emit(event, {**diagnostic, **omitted})
             self.check_cancelled()

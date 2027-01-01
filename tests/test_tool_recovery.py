@@ -467,6 +467,22 @@ class ToolRecoveryTests(unittest.TestCase):
                      interrupted(), operation(call("ls", "list_dir")), self.done)
         self.assertEqual(self.context.status, RunStatus.COMPLETED)
 
+    def test_stopped_demo_allows_inspection_and_fix_but_no_commands(self):
+        workspace = self.tools["run_workspace"] = Mock(return_value={
+            "exit_code": -9, "timed_out": True, "server_stopped": True,
+            "stdout": "unsupported protocol scheme", "output_limit_exceeded": False})
+        shell = self.tools["run_shell"] = Mock()
+        self.execute(interrupted(),
+                     operation(call("server", "run_workspace", program="go", args=["run", "main.go"])),
+                     operation(call("read", "read_file", path="draft.txt")),
+                     operation(self.edit),
+                     operation(call("again", "run_workspace", program="go", args=["run", "."])),
+                     operation(call("shell", "run_shell", command="go run .")), self.done)
+        self.assertIn("unsupported protocol scheme", str(self.model.respond.call_args_list[2]))
+        self.assertIn("New", self.path.read_text())
+        workspace.assert_called_once()
+        shell.assert_not_called()
+
     def test_uncertain_command_stops_before_recovery(self):
         shell = self.tools["run_shell"] = Mock(return_value={"timed_out": True})
         with self.assertRaisesRegex(ValueError, "outcome of an earlier run_shell is uncertain"):
